@@ -202,7 +202,7 @@ html[data-window-chrome="mac"] .desktop-room-header :is(button, a, input, select
    in class names of things inside a drag area. */
 html[data-window-chrome="mac"] :is(
   [role="menu"], [role="dialog"], [role="listbox"], [aria-modal="true"], dialog,
-  [class*="backdrop"], [class*="scrim"], .room-selection-popover, .work-filter-menu
+  [class*="backdrop"], [class*="scrim"], .room-selection-popover, .work-filter-menu, .app-agent
 ) {
   -webkit-app-region: no-drag;
 }
