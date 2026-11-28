@@ -332,6 +332,7 @@ function tick(now: number) {
 }
 function run() {
   cancelAnimationFrame(frame);
+  frame = 0;
   window.clearTimeout(movedTimer);
   lastTick = 0;
   wokeAt = performance.now();
