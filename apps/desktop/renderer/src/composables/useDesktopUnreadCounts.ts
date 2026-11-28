@@ -77,6 +77,18 @@ export function useDesktopUnreadCounts(options: {
   const snapshots = ref<Record<string, RoomUnreadSnapshot>>({});
   /** The server's answer, by room key; null until read, or when the server has no such route. */
   const server = ref<Record<string, DesktopServerRoomUnread> | null>(null);
+  /** False from a reset until the server has answered, or failed to, once: cloud rooms show no local count meanwhile. */
+  const serverSettled = ref(false);
+  /**
+   * The last read point the server gave for a room it now answers no count for
+   * (its access check cannot say yes right now), by room key. Such a room is
+   * counted here from the later of this point and this device's confirmed read.
+   */
+  /** The server's last counts for those rooms, shown until the local count from the read point has loaded. */
+  const staleCounts = ref<Record<string, { count: number; github: number; mentions: number }>>({});
+  const staleReads = ref<Record<string, string>>({});
+  /** The newest read other devices or the web reported, by room key (from `room_read` frames). */
+  const elsewhereReads = ref<Record<string, number>>({});
   /** The highest message number this device reported per room, so a report is sent once. */
   const reported = new Map<string, number>();
   /** This device's reports: each comes back at most once as a `room_read` frame naming the same room and message. */
@@ -85,6 +97,16 @@ export function useDesktopUnreadCounts(options: {
   /** Set by the debounce timer: only then does a refresh talk to the server. */
   let serverDue = false;
   let revision = 0;
+  /** Moves only when the account or the storage settings change: an answer from before that is dropped, any other answer is applied. */
+  let generation = 0;
+  /** A slow or silent server hides cloud badges at most this long. */
+  const GATE_FALLBACK_MS = 5_000;
+  let gateTimer: ReturnType<typeof setTimeout> | null = null;
+  function armGate(): void {
+    if (gateTimer) clearTimeout(gateTimer);
+    gateTimer = setTimeout(() => { gateTimer = null; serverSettled.value = true; }, GATE_FALLBACK_MS);
+  }
+  armGate();
   let disposed = false;
   let running: Promise<void> | null = null;
   let refreshPending = false;
@@ -92,6 +114,14 @@ export function useDesktopUnreadCounts(options: {
   let firstChangeAt: number | null = null;
   const historyMode = (roomIdentifier: string) => options.historyMode?.(roomIdentifier) ?? "cloud";
   const confirmed = (key: string) => messageNumber(options.confirmedReads?.value[key]);
+
+  /** Where the local count of a room starts: its own marker, or, for a room the server stopped counting, the later of the last server read point and a confirmed read. */
+  function localMarker(key: string): string | undefined {
+    const stale = staleReads.value[key];
+    if (!stale) return options.readMarkers.value[key];
+    const best = Math.max(messageNumber(stale) ?? 0, confirmed(key) ?? 0, elsewhereReads.value[key] ?? 0);
+    return `msg_${best}`;
+  }
 
   /** The server's entry for a room it counts, or null when the room is counted here. */
   function serverRoom(room: DesktopRoomLatestMessage): DesktopServerRoomUnread | null {
@@ -116,18 +146,21 @@ export function useDesktopUnreadCounts(options: {
     return savedNumber > (messageNumber(remote.readMessageId) ?? 0) ? saved : null;
   }
 
-  const roomCounts = computed(() => {
+  /** Each room's unread count, and how many of those messages mention the account, in one pass. */
+  const roomState = computed(() => {
     const counts: Record<string, number> = {};
-    if (!options.account.value) return counts;
+    const mentions: Record<string, number> = {};
+    const result = { counts, mentions };
+    if (!options.account.value) return result;
     void githubEventsVisibilityRevision.value;
     const reading = roomReadKey(options.readingRoom?.() ?? null);
     for (const room of options.rooms.value) {
       const key = roomReadKey(room.roomIdentifier);
       if (!key) continue;
-      const marker = options.readMarkers.value[key];
+      const marker = localMarker(key);
       const remote = serverRoom(room);
       if (remote) {
-        if (key === reading) { counts[key] = 0; continue; }
+        if (key === reading) { counts[key] = 0; mentions[key] = 0; continue; }
         // Seen here just now and not yet on the server: nothing is unread.
         const seen = confirmed(key);
         const latest = messageNumber(room.latestMessageId);
@@ -137,16 +170,33 @@ export function useDesktopUnreadCounts(options: {
         const saved = legacyMarkerFor(room);
         const fromHere = saved && snapshot?.readMessageId === saved
           ? (saved === room.latestMessageId ? 0 : snapshot.count) : null;
-        counts[key] = seen !== null && latest !== null && seen >= latest ? 0
-          : fromHere === null ? fromServer : Math.min(fromServer, fromHere);
+        const seenAll = seen !== null && latest !== null && seen >= latest;
+        counts[key] = seenAll ? 0 : fromHere === null ? fromServer : Math.min(fromServer, fromHere);
+        // A server that sends no mention count (older) shows none.
+        const mentionsFromServer = remote.mentionUnreadCount ?? 0;
+        mentions[key] = seenAll ? 0
+          : fromHere === null ? mentionsFromServer : Math.min(mentionsFromServer, snapshot?.mentionCount ?? mentionsFromServer);
+        continue;
+      }
+      // A cloud room waits for the server's first answer instead of flashing a local count.
+      if (historyMode(room.roomIdentifier) === "cloud" && !serverSettled.value && desktopIpc.room?.getAccountUnread) {
+        counts[key] = 0;
+        mentions[key] = 0;
         continue;
       }
       const snapshot = snapshots.value[key];
-      counts[key] = marker && marker !== room.latestMessageId && snapshot?.readMessageId === marker
-        ? snapshot.count : 0;
+      const last = staleCounts.value[key];
+      const unread = Boolean(marker && marker !== room.latestMessageId);
+      const fromSnapshot = unread && snapshot?.readMessageId === marker ? snapshot : null;
+      const fromLast = unread && !fromSnapshot ? last : undefined;
+      counts[key] = fromSnapshot ? fromSnapshot.count
+        : fromLast ? fromLast.count + (readGitHubEventsVisible(room.roomIdentifier) ? fromLast.github : 0) : 0;
+      mentions[key] = fromSnapshot ? fromSnapshot.mentionCount ?? 0 : fromLast?.mentions ?? 0;
     }
-    return counts;
+    return result;
   });
+  const roomCounts = computed(() => roomState.value.counts);
+  const roomMentionCounts = computed(() => roomState.value.mentions);
   const totalCount = computed(() => Object.values(roomCounts.value).reduce((sum, count) => sum + count, 0));
 
   /**
@@ -182,7 +232,7 @@ export function useDesktopUnreadCounts(options: {
           const latest = messageNumber(room.latestMessageId);
           if (latest !== null && seen >= latest) {
             // Read to the end: nothing is unread, without asking again.
-            server.value = { ...server.value, [key]: { ...current, readMessageId: seenId, unreadCount: 0, githubUnreadCount: 0 } };
+            server.value = { ...server.value, [key]: { ...current, readMessageId: seenId, unreadCount: 0, githubUnreadCount: 0, mentionUnreadCount: 0 } };
           } else {
             // Read part of the way: only the server knows how many are left. Ask once.
             server.value = { ...server.value, [key]: { ...current, readMessageId: seenId } };
@@ -198,20 +248,40 @@ export function useDesktopUnreadCounts(options: {
   }
 
   /** Reads the server's counts when they may have changed, then reports the reads this device proved. */
-  async function syncServer(isCurrent: () => boolean): Promise<void> {
+  async function syncServer(isCurrent: () => boolean, sameGeneration: () => boolean): Promise<void> {
     const accountId = options.account.value?.id;
     if (!accountId) return;
     const read = desktopIpc.room?.getAccountUnread;
-    if (!read) { server.value = null; return; }
+    if (!read) { server.value = null; serverSettled.value = true; return; }
     if (serverDirty) {
       serverDirty = false;
       const answer = await read();
-      if (!isCurrent()) return;
-      if (!answer) { server.value = null; return; }
-      server.value = Object.fromEntries(answer.rooms.flatMap((room) => {
+      // A different account or storage setting: this answer is dropped. Rooms or markers
+      // that moved meanwhile do not drop it; the server is asked again for them.
+      if (!sameGeneration()) { serverDirty = true; return; }
+      if (!isCurrent()) serverDirty = true;
+      if (!answer) { server.value = null; serverSettled.value = true; return; }
+      const previous = server.value;
+      const nextStale: Record<string, string> = {};
+      const nextCounts: Record<string, { count: number; github: number; mentions: number }> = {};
+      const nextServer = Object.fromEntries(answer.rooms.flatMap((room) => {
         const key = roomReadKey(room.roomId);
-        return key ? [[key, room]] : [];
+        if (!key) return [];
+        // No count right now (the access check could not say yes): keep the last server entry, not a local count.
+        if (room.unreadCount === null) {
+          const point = room.readMessageId ?? (previous?.[key]?.unreadCount !== null ? previous?.[key]?.readMessageId : null) ?? staleReads.value[key];
+          if (point) nextStale[key] = point;
+          const before = previous?.[key];
+          const last = before && before.unreadCount !== null
+            ? { count: before.unreadCount, github: before.githubUnreadCount ?? 0, mentions: before.mentionUnreadCount ?? 0 } : staleCounts.value[key];
+          if (last) nextCounts[key] = last;
+        }
+        return [[key, room]];
       }));
+      staleReads.value = nextStale;
+      staleCounts.value = nextCounts;
+      server.value = nextServer;
+      serverSettled.value = true;
     }
     const sends = pendingReports(isCurrent, accountId);
     // At most four at a time.
@@ -229,13 +299,16 @@ export function useDesktopUnreadCounts(options: {
         const loadPage = desktopIpc.room?.getMessagesAfter;
         if (!account) continue;
         const isCurrent = () => !disposed && revision === currentRevision;
+        const currentGeneration = generation;
+        const sameGeneration = () => !disposed && generation === currentGeneration;
         if (serverDue) {
           serverDue = false;
           try {
-            await syncServer(isCurrent);
+            await syncServer(isCurrent, sameGeneration);
           } catch {
             // Keep the last answer; the next change asks again.
             serverDirty = true;
+            if (sameGeneration()) serverSettled.value = true;
           }
         }
         if (!loadPage || !isCurrent()) continue;
@@ -246,7 +319,7 @@ export function useDesktopUnreadCounts(options: {
           await Promise.all(rooms.slice(index, index + 4).map(async (room) => {
             const key = roomReadKey(room.roomIdentifier);
             if (!key || !room.latestMessageId) return;
-            const readMessageId = legacyMarkerFor(room) ?? options.readMarkers.value[key];
+            const readMessageId = legacyMarkerFor(room) ?? localMarker(key);
             if (!readMessageId) return;
             const previous = snapshots.value[key];
             if (previous?.readMessageId === readMessageId && previous.latestMessageId === room.latestMessageId) return;
@@ -256,6 +329,7 @@ export function useDesktopUnreadCounts(options: {
                 latestMessageId: room.latestMessageId,
                 previous,
                 ownSenderNames: [account.login, account.displayName || ""],
+                mentionLogin: account.login,
                 githubEventsVisible: readGitHubEventsVisible(room.roomIdentifier),
                 loadPage: (after) => sharedRoomMessagePages.load({
                   accountId: account.id, reader: "unread", roomIdentifier: room.roomIdentifier, afterMessageId: after,
@@ -289,10 +363,20 @@ export function useDesktopUnreadCounts(options: {
     }, wait);
   }
 
-  watch(() => [options.account.value?.id, options.storageMode.value, githubEventsVisibilityRevision.value], () => {
+  // A GitHub-events toggle only recounts the local snapshots (below).
+  watch(() => githubEventsVisibilityRevision.value, () => { revision += 1; snapshots.value = {}; }, { flush: "sync" });
+  // A GitHub-events toggle is not here: the server's entry holds both counts, and
+  // each local snapshot knows the visibility it was counted with.
+  watch(() => [options.account.value?.id, options.storageMode.value], () => {
     revision += 1;
+    generation += 1;
     snapshots.value = {};
     server.value = null;
+    staleReads.value = {};
+    staleCounts.value = {};
+    elsewhereReads.value = {};
+    serverSettled.value = false;
+    armGate();
     reported.clear();
     ownReports.length = 0;
   }, { flush: "sync" });
@@ -319,7 +403,15 @@ export function useDesktopUnreadCounts(options: {
     for (const read of reads) {
       const echo = read ? ownReports.findIndex((own) => own.key === roomReadKey(read.roomId) && own.messageId === read.lastMessageId) : -1;
       if (echo >= 0) ownReports.splice(echo, 1);
-      else news = true;
+      else {
+        news = true;
+        // A read elsewhere in a room the server cannot count right now moves its read point.
+        const key = read ? roomReadKey(read.roomId) : null;
+        const number = messageNumber(read?.lastMessageId);
+        if (key && number !== null && number > (elsewhereReads.value[key] ?? 0)) {
+          elsewhereReads.value = { ...elsewhereReads.value, [key]: number };
+        }
+      }
     }
     if (!news) return;
     serverDirty = true;
@@ -345,7 +437,8 @@ export function useDesktopUnreadCounts(options: {
     }
     disposed = true;
     revision += 1;
+    if (gateTimer) clearTimeout(gateTimer);
     if (debounceTimer) clearTimeout(debounceTimer);
   });
-  return { roomCounts, totalCount, refresh, flushReports };
+  return { roomCounts, roomMentionCounts, totalCount, refresh, flushReports };
 }
