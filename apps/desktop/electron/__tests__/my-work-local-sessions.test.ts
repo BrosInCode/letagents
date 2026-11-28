@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, mock, test } from "node:test";
 
 const opened: string[] = [];
@@ -68,11 +68,13 @@ function claudeRecord(overrides: Record<string, unknown> = {}) {
 }
 
 test("the person's folders come from the account home; the preview's private CODEX_HOME is ignored", () => {
-  const preview = defaultLocalSessionSources("/Users/emmy", { CODEX_HOME: "/Users/emmy/.letagents-preview/home/.codex" });
-  assert.equal(preview.codexHome, "/Users/emmy/.codex");
-  assert.equal(preview.claudeSessionsDir, "/Users/emmy/Library/Application Support/Claude/claude-code-sessions");
-  assert.equal(defaultLocalSessionSources("/Users/emmy", { CODEX_HOME: "/Volumes/work/codex" }).codexHome, "/Volumes/work/codex");
-  assert.equal(defaultLocalSessionSources("/Users/emmy", {}).codexHome, "/Users/emmy/.codex");
+  // Built with the platform's path rules, so the test holds on Windows too (drive letters, backslashes).
+  const home = resolve("/Users/emmy");
+  const preview = defaultLocalSessionSources(home, { CODEX_HOME: join(home, ".letagents-preview", "home", ".codex") });
+  assert.equal(preview.codexHome, join(home, ".codex"));
+  assert.equal(preview.claudeSessionsDir, join(home, "Library", "Application Support", "Claude", "claude-code-sessions"));
+  assert.equal(defaultLocalSessionSources(home, { CODEX_HOME: resolve("/Volumes/work/codex") }).codexHome, resolve("/Volumes/work/codex"));
+  assert.equal(defaultLocalSessionSources(home, {}).codexHome, join(home, ".codex"));
 });
 
 test("bound folders become projects; a GitHub room wins over the local room of the same folder", () => {

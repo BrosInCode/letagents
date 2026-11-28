@@ -64,12 +64,13 @@ export function defaultLocalSessionSources(
   home = userInfo().homedir,
   env: NodeJS.ProcessEnv = process.env,
 ): LocalSessionSources {
-  const previewRoot = join(home, ".letagents-preview");
+  // Resolve every folder the same way as CODEX_HOME, so the preview check compares like with like.
+  const previewRoot = resolve(home, ".letagents-preview");
   const envCodexHome = normalizeFolder(env.CODEX_HOME);
   return {
-    claudeSessionsDir: join(home, "Library", "Application Support", "Claude", "claude-code-sessions"),
-    codexHome: envCodexHome && !isInside(envCodexHome, previewRoot) ? envCodexHome : join(home, ".codex"),
-    letagentsHomes: [join(home, ".letagents"), previewRoot],
+    claudeSessionsDir: resolve(home, "Library", "Application Support", "Claude", "claude-code-sessions"),
+    codexHome: envCodexHome && !isInside(envCodexHome, previewRoot) ? envCodexHome : resolve(home, ".codex"),
+    letagentsHomes: [resolve(home, ".letagents"), previewRoot],
   };
 }
 
