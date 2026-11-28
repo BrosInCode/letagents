@@ -86,7 +86,7 @@
   width: min(100%, var(--room-chat-content-max));
   margin: 8px 0 10px;
   place-items: center;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-size: 0.68rem;
   font-weight: 850;
 }
@@ -98,15 +98,16 @@
   right: 0;
   top: 50%;
   height: 1px;
-  background: rgba(255, 255, 255, 0.075);
+  background: var(--border);
 }
 
+/* Theme colours, so the chip reads in light and dark mode alike. */
 .room-date-separator span {
   position: relative;
   padding: 0 10px;
-  border: 1px solid rgba(255, 255, 255, 0.075);
+  border: 1px solid var(--border-strong);
   border-radius: 999px;
-  background: rgba(10, 10, 10, 0.92);
+  background: var(--bg-elevated);
   line-height: 1.9;
 }
 
