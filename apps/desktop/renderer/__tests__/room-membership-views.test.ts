@@ -207,6 +207,25 @@ test("a retry whose answer is GitHub not answering starts the 30 s backoff", asy
   } finally { app.unmount(); }
 });
 
+test("a retry keeps the failed room's card on screen and says it is retrying", async () => {
+  Object.assign(globalThis, { window: { setInterval: () => 0, clearInterval: () => undefined, matchMedia: () => ({ matches: false }) } });
+  const access = Vue.ref<DesktopRoomAccess>({ ...githubUnavailable(), title: "Room unavailable", code: null, httpStatus: 502 });
+  const pending = Vue.ref(false);
+  const { root, app } = mount(AuthOnboardingView, () => ({ access: access.value, authStatus, busy: false, feedback: null,
+    snapshotPending: pending.value, roomLabel: "github.com/acme/app", sidebarMode: "expanded" }));
+  const byTestId = (id: string) => descendants(root).find((node) => node.props["data-testid"] === id);
+  try {
+    await flush();
+    assert.ok(byTestId("auth-access-panel"), "the failure shows its card");
+    pending.value = true;
+    await flush();
+    assert.ok(byTestId("auth-access-panel"), "the retry does not swap the card for the first-load ink");
+    assert.equal(byTestId("ink-room-loader"), undefined);
+    assert.match(text(root), /This room didn.t load/);
+    assert.match(text(root), /Retrying…/);
+  } finally { app.unmount(); }
+});
+
 test("the Join room window opens a members-only room, so its card can ask to join", async () => {
   const { useDesktopNewRoomModal } = await vite.ssrLoadModule("/renderer/src/composables/useDesktopNewRoomModal.ts") as typeof import("../src/composables/useDesktopNewRoomModal");
   const refused = { roomIdentifier: "design-room", access: membershipAccess(null), room: null };
@@ -631,5 +650,51 @@ test("the account activity feed asks a join card to check on a reconnect, not on
     await connect(false);
     await connect(true);
     assert.equal(reconnects.length, 1, "a reconnect asks once");
+  } finally { scope.stop(); }
+});
+
+test("a folder-derived local- id is cloud only when the server lists it and no local record shares the id", async () => {
+  const module = await vite.ssrLoadModule("/renderer/src/composables/app/useAppSidebarMessages.ts") as {
+    useAppSidebarMessages(app: unknown): {
+      roomHistoryMode(id: string): "cloud" | "local";
+      withRoomUnreadState(entry: Record<string, unknown>): { localOnly?: boolean };
+    };
+  };
+  const { sidebarRoomIsLocalOnly } = await vite.ssrLoadModule("/renderer/src/domain/sidebar-rooms.ts") as {
+    sidebarRoomIsLocalOnly(entry: Record<string, unknown>): boolean;
+  };
+  const serverRoom = "local-autodownloader-7d47027e95";
+  const listedWithRecord = "local-project-0123456789";
+  const accountRooms = Vue.ref([
+    { roomIdentifier: serverRoom, source: "account", focusRooms: [] },
+    { roomIdentifier: listedWithRecord, source: "account", localRecord: true, focusRooms: [] },
+    { roomIdentifier: "local_5c489963-1111-2222-3333-444444444444", source: "account", focusRooms: [] },
+    { roomIdentifier: "git-room:local:abc123", source: "account", focusRooms: [] },
+    { roomIdentifier: "Local-Mixed-0123456789", source: "account", focusRooms: [] },
+  ]);
+  const app = {
+    accountRooms, authStatus: Vue.ref(authStatus), chatStorageSettings: Vue.ref({ mode: "cloud", roomOverrides: {} }),
+    readRoomMessageIds: Vue.ref({}), selectedSnapshot: Vue.ref(null), sessionGeneration: Vue.ref(1),
+    sidebarLatestMessages: Vue.ref({}), sidebarMetadataRefresh: {}, windowFocused: Vue.ref(true), windowHidden: Vue.ref(false),
+    activeEntry: Vue.ref({ type: "system" }), projectEntries: Vue.ref([]),
+    accountActivity: { index: Vue.ref(new Map()) }, unreadRoomCounts: Vue.ref({}), unreadRoomMentionCounts: Vue.ref({}),
+  };
+  const scope = Vue.effectScope();
+  const sidebar = scope.run(() => module.useAppSidebarMessages(app))!;
+  try {
+    assert.equal(sidebar.roomHistoryMode(serverRoom), "cloud");
+    const entry = sidebar.withRoomUnreadState({ roomIdentifier: serverRoom });
+    assert.equal(entry.localOnly, false);
+    assert.equal(sidebarRoomIsLocalOnly(entry as never), false, "the sidebar menu offers notification settings");
+    for (const local of [listedWithRecord, "local_5c489963-1111-2222-3333-444444444444", "git-room:local:abc123", "Local-Mixed-0123456789", "local-unlisted-abcdef0123"]) {
+      assert.equal(sidebar.roomHistoryMode(local), "local", local);
+      const row = sidebar.withRoomUnreadState({ roomIdentifier: local });
+      assert.equal(row.localOnly, true, local);
+      assert.equal(sidebarRoomIsLocalOnly(row as never), true, local);
+    }
+    // A row that never passed the app's unread state falls back to the id prefix and the git room mode.
+    assert.equal(sidebarRoomIsLocalOnly({ roomIdentifier: "local_x" }), true);
+    assert.equal(sidebarRoomIsLocalOnly({ roomIdentifier: "github.com/a/b", gitRoom: { accessMode: "local" } }), true);
+    assert.equal(sidebarRoomIsLocalOnly({ roomIdentifier: "github.com/a/b" }), false);
   } finally { scope.stop(); }
 });
