@@ -13,6 +13,7 @@ import {
 import { supervisorDaemonClient } from "./supervisor-daemon.js";
 import { supervisorGrantCoordinator } from "./supervisor-grant-coordinator.js";
 import { DesktopUpdateDiagnosticLog } from "./update-diagnostics.js";
+import { onDesktopReleaseAnnounced } from "./release-announcements.js";
 import { emitToMainWindow, focusMainWindow } from "./window.js";
 
 const electronRuntime = electron as Partial<typeof import("electron")>;
@@ -23,6 +24,7 @@ let initialized = false;
 let scheduledUpdateCheck: NodeJS.Timeout | null = null;
 let notifiedReleaseName: string | null = null;
 let updateDiagnostics: DesktopUpdateDiagnosticLog | null = null;
+let stopReleaseAnnouncements: (() => void) | null = null;
 
 function desktopAutoUpdater() {
   return electronUpdaterModule.autoUpdater;
@@ -205,6 +207,10 @@ export function initializeDesktopUpdates(): void {
     releaseName: info.releaseName || `LetAgents ${info.version}`,
     releaseNotes: releaseNotes(info),
   }));
+  // The server names its current release on the account stream when the
+  // stream opens and when a newer one publishes: a newer one is checked for
+  // at once. The timed check below stays for a signed-out app.
+  stopReleaseAnnouncements = onDesktopReleaseAnnounced((version) => desktopUpdater.announceRelease(version));
 
   void desktopUpdater.check();
   scheduledUpdateCheck = setInterval(() => {
@@ -216,6 +222,8 @@ export function initializeDesktopUpdates(): void {
 export function stopDesktopUpdates(): void {
   if (scheduledUpdateCheck) clearInterval(scheduledUpdateCheck);
   scheduledUpdateCheck = null;
+  stopReleaseAnnouncements?.();
+  stopReleaseAnnouncements = null;
   updateDiagnostics?.close();
   updateDiagnostics = null;
 }

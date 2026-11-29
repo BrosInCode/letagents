@@ -7,6 +7,7 @@ import { startRoomHistoryWorker } from "./history-summary/worker.js";
 import { startReplyTurnHoldSweep, stopReplyTurnHoldSweep } from "./server/reply-turn-holds.js";
 import { startAttachmentUploadCleanup, stopAttachmentUploadCleanup } from "./server/attachment-upload-cleanup.js";
 import { startLiveActivityCleanup, stopLiveActivityCleanup } from "./server/live-activity-cleanup.js";
+import { startDesktopReleaseWatch, stopDesktopReleaseWatch } from "./releases/desktop-release-watch.js";
 import { startDesktopPushWorker } from "./notifications/worker.js";
 import { startWakeRuleScheduler } from "./wake-rules/scheduler.js";
 import { startTrackerSyncWorker } from "./connectors/sync.js";
@@ -43,6 +44,8 @@ startReplyTurnHoldSweep();
 startAttachmentUploadCleanup();
 // Removes live sessions whose agent stopped publishing (same opt-in rule).
 startLiveActivityCleanup();
+// Reads the current desktop release so account streams can announce it (same opt-in rule).
+startDesktopReleaseWatch();
 const stopDesktopPushWorker = startDesktopPushWorker();
 const stopJevRoutingWorker = startJevRoutingWorker();
 // Writes room history summaries when the server holds a summarizer key.
@@ -71,7 +74,7 @@ const stopIntake = () => closeHttpServerIntake(server);
 const shutdown = createGracefulShutdownController({
   stopIntake,
   stopWorkers: async () => {
-    await Promise.all([stopLivenessSweep(), stopReplyTurnHoldSweep(), stopAttachmentUploadCleanup(), stopLiveActivityCleanup(), stopDesktopPushWorker(), stopJevRoutingWorker(), stopRoomHistoryWorker(), stopWakeRuleScheduler(), stopTrackerSyncWorker()]);
+    await Promise.all([stopLivenessSweep(), stopReplyTurnHoldSweep(), stopAttachmentUploadCleanup(), stopLiveActivityCleanup(), stopDesktopReleaseWatch(), stopDesktopPushWorker(), stopJevRoutingWorker(), stopRoomHistoryWorker(), stopWakeRuleScheduler(), stopTrackerSyncWorker()]);
   },
   stopBridge: stopRoomEventBridge,
   closeBroker: async () => {

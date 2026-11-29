@@ -3,6 +3,16 @@ import type { DesktopUpdateProgress, DesktopUpdateStatus } from "../ipc-types.js
 const supportedDesktopUpdateArchitectures = new Set(["arm64", "x64"]);
 const supportedWindowsUpdateArchitectures = new Set(["x64"]);
 const DEFAULT_DOWNLOAD_ATTEMPT_LIMIT = 3;
+/**
+ * Checks that a release announcement asks for start at most this often, so a
+ * stream that reconnects again and again cannot loop on the update feed.
+ */
+const ANNOUNCED_CHECK_SPACING_MS = 60_000;
+/**
+ * The server announces a new release to every open app at once. Each app
+ * waits a random part of this before it reads the feed, so the reads spread out.
+ */
+const ANNOUNCED_CHECK_MAX_JITTER_MS = 30_000;
 
 /**
  * macOS feeds are named by architecture (`feeds/arm64`, `feeds/x64`); the
@@ -46,6 +56,7 @@ export interface DesktopUpdateCheckResult extends DesktopAvailableUpdate {
 
 export type DesktopUpdateDiagnosticEvent = {
   event:
+    | "release_announced"
     | "check_started"
     | "check_retry_scheduled"
     | "check_failed"
@@ -82,6 +93,8 @@ export interface DesktopUpdaterControllerOptions {
   diagnostic?: (event: DesktopUpdateDiagnosticEvent) => void;
   transportAttemptLimit?: number;
   retryDelayMs?: (nextAttempt: number) => number;
+  /** The random wait before a check that a release announcement asks for. Defaults to 0–30 s. */
+  announcementDelayMs?: () => number;
   sleep?: (delayMs: number) => Promise<void>;
   now?: () => Date;
 }
@@ -95,6 +108,10 @@ function defaultSleep(delayMs: number): Promise<void> {
 
 function defaultRetryDelayMs(nextAttempt: number): number {
   return nextAttempt <= 2 ? 1_000 : 4_000;
+}
+
+function defaultAnnouncementDelayMs(): number {
+  return Math.floor(Math.random() * ANNOUNCED_CHECK_MAX_JITTER_MS);
 }
 
 function normalizeProgress(progress: DesktopUpdateProgress): DesktopUpdateProgress {
@@ -178,6 +195,10 @@ export class DesktopUpdaterController {
   private installRecoveryOperation: Promise<DesktopUpdateStatus> | null = null;
   /** A check of the feed while a downloaded update waits for a restart. */
   private recheckingReady = false;
+  /** The newest announced release that waits for its check. */
+  private announcedVersion: string | null = null;
+  private announcementRun: Promise<void> | null = null;
+  private lastAnnouncedCheckAt: number | null = null;
 
   constructor(options: DesktopUpdaterControllerOptions) {
     this.options = options;
@@ -229,6 +250,24 @@ export class DesktopUpdaterController {
       this.checkOperation = null;
     });
     return this.checkOperation;
+  }
+
+  /**
+   * The server names `version` as its current release. When this app is
+   * behind it, and no update of that version or newer is already downloading
+   * or downloaded, check the feed soon. Announcements that arrive while a
+   * check waits join it. The timed check stays for apps that hear none.
+   */
+  announceRelease(version: string): void {
+    if (!this.options.supported) return;
+    const announced = version.trim();
+    if (!releaseVersionParts(announced) || !this.announcementNeedsCheck(announced)) return;
+    if (this.announcedVersion && !isNewerReleaseVersion(announced, this.announcedVersion)) return;
+    this.announcedVersion = announced;
+    this.report({ event: "release_announced", stage: "check", version: announced });
+    this.announcementRun ??= this.checkAnnouncedReleases().finally(() => {
+      this.announcementRun = null;
+    });
   }
 
   install(): Promise<DesktopUpdateStatus> {
@@ -413,6 +452,40 @@ export class DesktopUpdaterController {
     return this.downloadAvailableUpdate();
   }
 
+  /**
+   * Runs the checks that announcements ask for: each after a random wait, so
+   * apps that hear the same announcement do not all read the feed at once,
+   * and at least ANNOUNCED_CHECK_SPACING_MS after the last one.
+   */
+  private async checkAnnouncedReleases(): Promise<void> {
+    const sleep = this.options.sleep ?? defaultSleep;
+    const announcementDelayMs = this.options.announcementDelayMs ?? defaultAnnouncementDelayMs;
+    while (this.announcedVersion) {
+      const sinceLastCheck = this.lastAnnouncedCheckAt === null
+        ? Number.POSITIVE_INFINITY
+        : this.nowMs() - this.lastAnnouncedCheckAt;
+      await sleep(Math.max(0, announcementDelayMs(), ANNOUNCED_CHECK_SPACING_MS - sinceLastCheck));
+      // A check that is already running may have read the feed before the release.
+      await this.checkOperation?.catch(() => undefined);
+      const version = this.announcedVersion;
+      this.announcedVersion = null;
+      if (!version || !this.announcementNeedsCheck(version)) continue;
+      this.lastAnnouncedCheckAt = this.nowMs();
+      await this.check().catch(() => undefined);
+    }
+  }
+
+  /** Whether a check could still find `version`: this app and any update it holds are older, and nothing installs. */
+  private announcementNeedsCheck(version: string): boolean {
+    if (!isNewerReleaseVersion(version, this.options.currentVersion)) return false;
+    const { phase, availableVersion } = this.status;
+    if (phase === "installing" || phase === "unsupported") return false;
+    if ((phase === "downloading" || phase === "ready") && availableVersion) {
+      return isNewerReleaseVersion(version, availableVersion);
+    }
+    return true;
+  }
+
   private async checkFeedWithRetries(): Promise<
     | { ok: true; result: DesktopUpdateCheckResult | null }
     | { ok: false; error: unknown; attempt: number; attemptLimit: number }
@@ -573,6 +646,10 @@ export class DesktopUpdaterController {
 
   private now(): string {
     return this.options.now?.().toISOString() || new Date().toISOString();
+  }
+
+  private nowMs(): number {
+    return this.options.now?.().getTime() ?? Date.now();
   }
 
   private transportAttemptLimit(): number {

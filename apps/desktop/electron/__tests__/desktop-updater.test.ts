@@ -304,6 +304,151 @@ test("a ready update keeps checking the feed and stages a newer release", async 
   assert.equal(second.canCheck, true);
 });
 
+/** Lets queued promise callbacks and immediates run. */
+async function settle(rounds = 5): Promise<void> {
+  for (let round = 0; round < rounds; round += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+async function until(check: () => boolean, label: string): Promise<void> {
+  for (let round = 0; round < 200; round += 1) {
+    if (check()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+
+test("an announced newer release is checked for after a short random wait", async () => {
+  const sleeps: number[] = [];
+  const diagnostics: string[] = [];
+  let feedVersion = "0.1.0";
+  const { updater, events } = controller({
+    checkForUpdates: async () => {
+      events.push(`check ${feedVersion}`);
+      return feedVersion === "0.1.0" ? { isUpdateAvailable: false } : { isUpdateAvailable: true, version: feedVersion };
+    },
+    downloadUpdate: async () => {
+      events.push(`download ${feedVersion}`);
+      updater.markDownloaded({ releaseName: `LetAgents ${feedVersion}` });
+    },
+    announcementDelayMs: () => 1_234,
+    sleep: async (delayMs) => { sleeps.push(delayMs); },
+    diagnostic: (event) => { diagnostics.push(`${event.event} ${event.version ?? ""}`.trim()); },
+  });
+
+  // This app's own version, an older one and a malformed one ask for nothing.
+  updater.announceRelease("0.1.0");
+  updater.announceRelease("0.0.9");
+  updater.announceRelease("latest");
+  await settle();
+  assert.deepEqual(events, []);
+
+  feedVersion = "0.2.0";
+  updater.announceRelease("0.2.0");
+  await until(() => updater.getStatus().phase === "ready", "the announced release to download");
+  assert.deepEqual(events, ["check 0.2.0", "download 0.2.0"]);
+  assert.deepEqual(sleeps, [1_234], "one random wait before the feed is read");
+  assert.equal(updater.getStatus().availableVersion, "0.2.0");
+
+  // The stream reconnects and names the same release: it is already downloaded.
+  updater.announceRelease("0.2.0");
+  await settle();
+  assert.deepEqual(events, ["check 0.2.0", "download 0.2.0"]);
+  assert.deepEqual(diagnostics.filter((entry) => entry.startsWith("release_announced")), ["release_announced 0.2.0"]);
+});
+
+test("announcements join a waiting check, and announced checks are a minute apart", async () => {
+  let nowMs = Date.parse("2026-08-10T12:00:00.000Z");
+  const sleeps: number[] = [];
+  let offline = true;
+  const { updater, events } = controller({
+    now: () => new Date(nowMs),
+    checkForUpdates: async () => {
+      events.push("check");
+      if (offline) throw new Error("net::ERR_INTERNET_DISCONNECTED");
+      return { isUpdateAvailable: true, version: "0.2.0" };
+    },
+    transportAttemptLimit: 1,
+    announcementDelayMs: () => 0,
+    sleep: async (delayMs) => { sleeps.push(delayMs); nowMs += delayMs; },
+  });
+
+  updater.announceRelease("0.2.0");
+  updater.announceRelease("0.2.0");
+  await until(() => updater.getStatus().phase === "error", "the offline check to fail");
+  assert.deepEqual(events, ["check"], "two announcements, one check");
+
+  // The network comes back 5 s later; the stream opens again and names the release.
+  offline = false;
+  nowMs += 5_000;
+  updater.announceRelease("0.2.0");
+  await until(() => updater.getStatus().phase === "ready", "the second check to download");
+  assert.deepEqual(events, ["check", "check", "download"]);
+  assert.deepEqual(sleeps, [0, 55_000], "the second check waits out the rest of the minute");
+});
+
+test("an announcement during a check waits for it; a downloaded update is replaced only by a newer release", async () => {
+  let feedVersion = "0.2.0";
+  let openFeed!: () => void;
+  const feedOpened = new Promise<void>((resolve) => { openFeed = resolve; });
+  let firstRead = true;
+  const { updater, events } = controller({
+    checkForUpdates: async () => {
+      const version = feedVersion;
+      events.push(`check ${version}`);
+      if (firstRead) {
+        firstRead = false;
+        await feedOpened;
+      }
+      return { isUpdateAvailable: true, version };
+    },
+    downloadUpdate: async () => {
+      const version = updater.getStatus().availableVersion;
+      events.push(`download ${version}`);
+      updater.markDownloaded({ releaseName: `LetAgents ${version}` });
+    },
+    announcementDelayMs: () => 0,
+    sleep: async () => {},
+  });
+
+  // The timed check read the feed just before 0.3.0 was published.
+  const timedCheck = updater.check();
+  await settle();
+  feedVersion = "0.3.0";
+  updater.announceRelease("0.3.0");
+  await settle();
+  assert.deepEqual(events, ["check 0.2.0"], "the announced check waits for the running one");
+  openFeed();
+  await timedCheck;
+  await until(() => updater.getStatus().availableVersion === "0.3.0" && updater.getStatus().phase === "ready", "0.3.0 to replace 0.2.0");
+  assert.deepEqual(events, ["check 0.2.0", "download 0.2.0", "check 0.3.0", "download 0.3.0"]);
+
+  // An older or equal announcement does not touch the downloaded 0.3.0.
+  updater.announceRelease("0.2.0");
+  updater.announceRelease("0.3.0");
+  await settle();
+  assert.equal(events.length, 4);
+});
+
+test("an unsupported build and an installing update ignore announcements", async () => {
+  const unsupported = controller({ supported: false, sleep: async () => {}, announcementDelayMs: () => 0 });
+  unsupported.updater.announceRelease("0.2.0");
+  await settle();
+  assert.deepEqual(unsupported.events, []);
+
+  const installing = controller({
+    checkForUpdates: async () => { installing.events.push("check"); return { isUpdateAvailable: true, version: "0.2.0" }; },
+    prepareForInstall: () => new Promise<void>(() => {}),
+    sleep: async () => {},
+    announcementDelayMs: () => 0,
+  });
+  await installing.updater.check();
+  void installing.updater.install();
+  assert.equal(installing.updater.getStatus().phase, "installing");
+  installing.updater.announceRelease("0.3.0");
+  await settle();
+  assert.deepEqual(installing.events, ["check", "download"]);
+});
+
 test("a ready update is kept when the feed has no newer release or cannot be read", async () => {
   let feed: () => Promise<{ isUpdateAvailable: boolean; version?: string }> = async () => ({ isUpdateAvailable: true, version: "0.2.0" });
   const { updater, events } = controller({
