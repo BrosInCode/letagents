@@ -1,3 +1,5 @@
+import type { AgentAvatar } from "./agent-avatar.mjs";
+
 export type TicketState = "todo" | "in_progress" | "in_review" | "done";
 export type TrackerProvider = "jira" | "linear" | "github";
 /** `github_app`: no stored token; reads use the LetAgents GitHub App installation. */
@@ -326,6 +328,8 @@ export interface MyWorkCard {
     status: string | null;
     status_text: string | null;
     last_heartbeat_at: string | null;
+    /** The agent's chosen picture (a robot character, initials or a small image); absent when none is set or on older servers. */
+    avatar?: AgentAvatar | null;
   } | null;
   threads: { count: number; last_activity_at: string | null };
   pull_requests: MyWorkPullRequest[];

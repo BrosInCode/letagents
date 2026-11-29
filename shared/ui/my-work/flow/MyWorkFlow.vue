@@ -68,14 +68,8 @@
                   ></span
                 >
                 <span v-else class="flow-code" />
-                <span class="flow-who" data-tip="who" :data-working="cardSession(card)?.state === 'working'">
-                  <ChatAvatar
-                    :name="flowOwner(card).kind === 'you' ? meName || 'You' : flowOwner(card).name"
-                    :avatar-url="flowOwner(card).kind === 'you' ? meAvatarUrl : null"
-                    :agent="flowOwner(card).kind === 'agent'"
-                    :agent-key="card.agent?.agent_key"
-                    :provider="card.agent?.provider"
-                  />
+                <span class="flow-who" data-tip="who">
+                  <FlowAvatar :card="card" :state="liveState(card)" :me-name="meName" :me-avatar-url="meAvatarUrl" />
                 </span>
                 <WorkIcon name="right" class="flow-go" />
               </div>
@@ -132,14 +126,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import type { MyWorkCard, MyWorkLocalSession, MyWorkPullRequest } from "../../../ticket-connectors.mjs";
-import ChatAvatar from "../../ChatAvatar.vue";
 import WorkIcon from "../WorkIcon.vue";
 import type { MyWorkApi } from "../types";
 import { useMyWork } from "../useMyWork";
 import { myWorkCardKey, sessionProviderLabel, sessionsForCards } from "../model";
+import FlowAvatar from "./FlowAvatar.vue";
 import FlowPanel from "./FlowPanel.vue";
 import {
-  agentNote,
+  agentState,
   flowKey,
   flowNeeds,
   flowOwner,
@@ -153,6 +147,7 @@ import {
   prsByUrgency,
   rowCi,
   rowPullRequest,
+  sessionState,
   type FlowGroup,
   type FlowWho,
 } from "./model";
@@ -236,6 +231,10 @@ async function openSession(session: MyWorkLocalSession) {
   }
 }
 
+/** The colour on an avatar: the agent's live state, or the person's session on this computer. */
+function liveState(card: MyWorkCard) {
+  return flowOwner(card).kind === "agent" ? agentState(card, now.value) : sessionState(cardSession(card));
+}
 function lineState(pr: MyWorkPullRequest) {
   const mood = prMood(pr);
   return mood === "merged" || mood === "closed" ? mood : mood === "draft" ? "draft" : "open";
@@ -449,15 +448,9 @@ function tipContent(el: HTMLElement): string {
       .join("");
   }
   if (kind === "who") {
-    const owner = flowOwner(card), session = cardSession(card);
+    const owner = flowOwner(card), state = liveState(card);
     const name = owner.kind === "you" ? "You" : escapeHtml(owner.name);
-    const line = session
-      ? session.state === "working"
-        ? `<span class="flow-tip-sub" data-working="true">Working now in ${escapeHtml(sessionProviderLabel(session.provider))}</span>`
-        : `<span class="flow-tip-sub">${escapeHtml(sessionProviderLabel(session.provider))} · ${session.state === "needs_you" ? "waits for you" : "idle"}</span>`
-      : owner.kind === "agent"
-        ? `<span class="flow-tip-sub">${escapeHtml(agentNote(card))}</span>`
-        : "";
+    const line = state ? `<span class="flow-tip-sub" data-tone="${state.tone}">${escapeHtml(state.label)}</span>` : "";
     return `<b>${name}</b>${line}`;
   }
   return "";

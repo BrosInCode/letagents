@@ -98,11 +98,28 @@
 .flow-ci[data-ci="run"] { color: var(--work-ink-run); }
 .flow-spin { animation: flow-spin 900ms linear infinite; transform-origin: 50% 50%; }
 @keyframes flow-spin { to { transform: rotate(360deg); } }
-.flow-who { position: relative; display: grid; place-items: center; }
-.flow-who .chat-avatar { width: 22px; height: 22px; flex-basis: 22px; align-self: center; font-size: 9px; }
-.flow-who .chat-avatar.is-agent { border-radius: 6px; }
-.flow-who .chat-avatar.is-agent img { width: 16px; height: 16px; }
-.flow-who[data-working="true"]::after { content: ""; position: absolute; right: -2px; bottom: -2px; width: 7px; height: 7px; border-radius: 50%; background: var(--flow-mint); box-shadow: 0 0 0 2px var(--work-bg); animation: flow-breathe 2.4s ease-in-out infinite; }
+.flow-who { display: grid; place-items: center; }
+
+/* Avatar: the person's GitHub picture, or the agent's own picture or provider icon. A dot in the
+   agent inspector's colours shows the live state; an agent's own picture carries its provider. */
+.flow-avatar { --size: 22px; position: relative; display: inline-grid; place-items: center; width: var(--size); height: var(--size); flex: none; }
+.flow-avatar[data-size="panel"] { --size: 28px; }
+/* Doubled class: wins over the shared avatar's own size rules. */
+.flow-avatar .chat-avatar.chat-avatar { width: var(--size); height: var(--size); flex: 0 0 var(--size); align-self: center; font-size: calc(var(--size) * 0.4); }
+.flow-avatar .chat-avatar.chat-avatar.is-agent { border-radius: calc(var(--size) * 0.28); }
+.flow-avatar .chat-avatar.chat-avatar.is-agent img { width: calc(var(--size) * 0.72); height: calc(var(--size) * 0.72); }
+.flow-avatar-state { position: absolute; right: -2px; bottom: -2px; width: 8px; height: 8px; border-radius: 50%; background: var(--state-tone); box-shadow: 0 0 0 2px var(--work-bg); }
+.flow-avatar[data-size="panel"] .flow-avatar-state { width: 9px; height: 9px; }
+.flow-avatar-state[data-tone="blue"] { animation: flow-breathe 2.4s ease-in-out infinite; }
+.flow-avatar-badge { position: absolute; right: -4px; top: -4px; display: grid; place-items: center; width: 12px; height: 12px; border-radius: 4px; background: var(--bg-elevated); box-shadow: 0 0 0 1.5px var(--work-bg); }
+.flow-avatar[data-size="panel"] .flow-avatar-badge { width: 14px; height: 14px; }
+.flow-avatar-badge img { width: 9px; height: 9px; object-fit: contain; }
+.flow-avatar[data-size="panel"] .flow-avatar-badge img { width: 11px; height: 11px; }
+.flow-tokens [data-tone="green"] { --state-tone: light-dark(#16804a, #56c78b); }
+.flow-tokens [data-tone="blue"] { --state-tone: light-dark(#2563b8, #85b5f3); }
+.flow-tokens [data-tone="amber"] { --state-tone: light-dark(#946011, #d9ad63); }
+.flow-tokens [data-tone="red"] { --state-tone: light-dark(#b93242, #ee7f89); }
+.flow-tokens [data-tone="neutral"] { --state-tone: var(--work-faint); }
 @keyframes flow-breathe { 50% { opacity: 0.45; } }
 .flow-go { width: 14px; height: 14px; color: var(--work-faint); justify-self: end; opacity: 0; transform: translateX(-3px); transition: opacity 150ms ease, transform 150ms var(--ease-out); }
 .flow-row[data-selected="true"] .flow-go { opacity: 1; transform: none; }
@@ -229,7 +246,7 @@
 .flow-tip-line b[data-mood="merged"] { color: var(--flow-purple); }
 .flow-tip-line b[data-mood="closed"] { color: var(--flow-closed); }
 .flow-tip-sub { display: inline-flex; align-items: center; gap: 6px; color: var(--work-muted); font-size: 11.5px; white-space: nowrap; }
-.flow-tip-sub[data-working="true"]::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--flow-mint); }
+.flow-tip-sub[data-tone]::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--state-tone); }
 .flow-tip-needs { color: var(--flow-amber); font-weight: 500 !important; white-space: nowrap; }
 .flow-tip-copied { display: inline-flex; align-items: center; gap: 6px; color: var(--flow-green); white-space: nowrap; }
 .flow-tip-copied svg { width: 13px; height: 13px; }
@@ -257,6 +274,6 @@
   .flow-panel, .flow-panel[data-show="true"] { transform: none; }
   .flow-tip, .flow-tip[data-show="true"] { transform: translate(-50%, calc(-100% - 8px)); }
   .flow-tip[data-below="true"], .flow-tip[data-below="true"][data-show="true"] { transform: translate(-50%, 8px); }
-  .flow-panel[data-stagger="true"] .flow-panel-body > *, .flow-needs-dot, .flow-who[data-working="true"]::after, .flow-session small[data-working="true"]::before, .flow-spin, .flow-draw path, .flow-draw circle { animation: none; stroke-dashoffset: 0; }
+  .flow-panel[data-stagger="true"] .flow-panel-body > *, .flow-needs-dot, .flow-avatar-state, .flow-session small[data-working="true"]::before, .flow-spin, .flow-draw path, .flow-draw circle { animation: none; stroke-dashoffset: 0; }
   .flow-row:active, .flow-button:active, .flow-icon-button:active, .flow-text-button:active { transform: none; }
 }

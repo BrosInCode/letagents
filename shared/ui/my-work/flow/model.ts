@@ -190,13 +190,36 @@ export function agentProviderLabel(card: MyWorkCard): string | null {
   return AGENT_PROVIDERS[provider] ?? null;
 }
 
+/** How long a heartbeat counts as live, as the room's agent presence uses it. */
+export const AGENT_LIVE_MS = 90_000;
+/** A heartbeat older than this means the agent is gone, not just late. */
+export const AGENT_GONE_MS = 15 * 60_000;
+export type FlowStateTone = "green" | "blue" | "amber" | "red" | "neutral";
+
 /**
- * The line under an agent's name. Everything here is the person's or their agents' work, so
- * "your agent" adds nothing: say what it is doing now, else what it runs on.
+ * An agent's live state as a colour, the way the agent inspector shows it: offline (no presence,
+ * or no heartbeat for 15 minutes) is grey, a heartbeat older than 90 seconds is amber, blocked is red, working or reviewing is blue,
+ * anything else is green (online).
  */
-export function agentNote(card: MyWorkCard): string {
-  const status = card.agent?.status ? workState(card.agent.status) : null;
-  return [status, agentProviderLabel(card)].filter(Boolean).join(" · ") || "Agent";
+export function agentState(card: MyWorkCard, now: number): { tone: FlowStateTone; label: string } | null {
+  const agent = card.agent;
+  if (!agent || flowOwner(card).kind !== "agent") return null;
+  if (!agent.status) return { tone: "neutral", label: "Offline" };
+  const beat = agent.last_heartbeat_at ? Date.parse(agent.last_heartbeat_at) : NaN;
+  if (!Number.isFinite(beat) || now - beat > AGENT_GONE_MS) return { tone: "neutral", label: "Offline" };
+  if (now - beat > AGENT_LIVE_MS) return { tone: "amber", label: "Updates delayed" };
+  if (agent.status === "blocked") return { tone: "red", label: "Needs attention" };
+  if (agent.status === "working") return { tone: "blue", label: "Working" };
+  if (agent.status === "reviewing") return { tone: "blue", label: "Reviewing" };
+  return { tone: "green", label: "Online" };
+}
+
+/** The same colours for a session on this computer: working is blue, waiting for you is amber. */
+export function sessionState(session: MyWorkLocalSession | null): { tone: FlowStateTone; label: string } | null {
+  if (!session) return null;
+  if (session.state === "working") return { tone: "blue", label: "Working now" };
+  if (session.state === "needs_you") return { tone: "amber", label: "Waits for you" };
+  return null;
 }
 
 export function flowMatchesWho(card: MyWorkCard, who: FlowWho): boolean {

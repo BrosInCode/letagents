@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { MyWorkCard, MyWorkPullRequest } from "../../../../shared/ticket-connectors.mjs";
 import {
-  agentNote,
+  agentState,
   FLOW_DONE_RECENT_MS,
   FLOW_QUIET_MS,
   flowGroup,
@@ -95,8 +95,7 @@ test("the owner is the person, or their agent when a native card has one", () =>
   assert.deepEqual(flowOwner(card({ assigned_via: "tracker" })), { kind: "you", name: "You" });
   const agent = card({ agent: { label: "LunarForest | EmmyMay's agent | Agent", agent_key: "EmmyMay/lunarforest", display_name: null, status: null, status_text: null, last_heartbeat_at: null, provider: "antigravity" } });
   assert.deepEqual(flowOwner(agent), { kind: "agent", name: "LunarForest" });
-  assert.equal(agentNote(agent), "Antigravity", "no \"your agent\": every item here is the person's or their agents'");
-  assert.equal(agentNote({ ...agent, agent: { ...agent.agent!, status: "working" } }), "Working · Antigravity");
+
   const sections = flowSections([card(), agent], "agent", NOW);
   assert.deepEqual(sections.flatMap((section) => section.cards), [agent], "My agents shows only agent work");
 });
@@ -151,4 +150,16 @@ test("the last change says how long ago, in words", () => {
   assert.equal(sinceText(new Date(NOW - 5 * 3_600_000).toISOString(), NOW), "5 hours ago");
   assert.equal(sinceText(new Date(NOW - 20_000).toISOString(), NOW), "just now");
   assert.equal(sinceText(null, NOW), "");
+});
+
+test("an agent's live state uses the agent inspector's colours", () => {
+  const base = card({ agent: { label: "CrestFox", agent_key: "EmmyMay/crestfox", display_name: null, status: "idle", status_text: "Connected — listening", last_heartbeat_at: new Date(NOW - 10_000).toISOString(), provider: "codex" } });
+  const as = (patch: Partial<NonNullable<MyWorkCard["agent"]>>) => agentState({ ...base, agent: { ...base.agent!, ...patch } }, NOW);
+  assert.deepEqual(as({}), { tone: "green", label: "Online" }, "idle and listening is online");
+  assert.deepEqual(as({ status: "working" }), { tone: "blue", label: "Working" });
+  assert.deepEqual(as({ status: "blocked" }), { tone: "red", label: "Needs attention" });
+  assert.deepEqual(as({ last_heartbeat_at: new Date(NOW - 5 * 60_000).toISOString() }), { tone: "amber", label: "Updates delayed" });
+  assert.deepEqual(as({ last_heartbeat_at: new Date(NOW - 10 * day).toISOString() }), { tone: "neutral", label: "Offline" }, "a heartbeat from days ago is offline, not late");
+  assert.deepEqual(as({ status: null, last_heartbeat_at: null }), { tone: "neutral", label: "Offline" });
+  assert.equal(agentState(card({ assigned_via: "tracker" }), NOW), null, "the person's own work has no agent state");
 });

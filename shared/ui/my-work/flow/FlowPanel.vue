@@ -19,19 +19,12 @@
       <section class="flow-section" aria-label="Assigned to">
         <h3>Assigned to</h3>
         <div class="flow-person">
-          <ChatAvatar
-            :name="owner.kind === 'you' ? meName || 'You' : owner.name"
-            :avatar-url="owner.kind === 'you' ? meAvatarUrl : null"
-            :agent="owner.kind === 'agent'"
-            :agent-key="card.agent?.agent_key"
-            :provider="card.agent?.provider"
-          />
+          <FlowAvatar :card="card" :state="state" :me-name="meName" :me-avatar-url="meAvatarUrl" size="panel" />
           <div>
             <b>{{ owner.kind === "you" ? "You" : owner.name }}</b
-            ><small>{{ ownerNote }}</small>
+            ><small v-if="owner.kind === 'you'">{{ ownerNote }}</small>
           </div>
         </div>
-        <p v-if="owner.kind === 'agent' && card.agent?.status_text" class="flow-muted">{{ card.agent.status_text }}</p>
       </section>
       <section v-if="session" class="flow-section" aria-label="Session on this computer" data-testid="my-work-panel-session">
         <h3>Session on this Mac</h3>
@@ -74,7 +67,8 @@ import ChatAvatar from "../../ChatAvatar.vue";
 import WorkIcon from "../WorkIcon.vue";
 import { safeWorkUrl, sessionProviderLabel, sessionTitle, workDate } from "../model";
 import PrStateCard from "./PrStateCard.vue";
-import { agentNote, flowKey, flowNeeds, flowOwner, flowStatus, flowTone, sinceText } from "./model";
+import { agentState, flowKey, flowNeeds, flowOwner, flowStatus, flowTone, sessionState, sinceText } from "./model";
+import FlowAvatar from "./FlowAvatar.vue";
 
 const props = defineProps<{
   card: MyWorkCard;
@@ -97,10 +91,11 @@ const labels: Readonly<Record<string, string>> = TRACKER_PROVIDER_LABELS;
 const trackerName = computed(() => (props.card.provider ? labels[props.card.provider] ?? props.card.provider : ""));
 const source = computed(() => (props.card.provider ? `${trackerName.value} ticket` : "Board task"));
 const owner = computed(() => flowOwner(props.card));
+/** The colour on the avatar: the agent's live state, or the person's session on this computer. */
+const state = computed(() => (owner.value.kind === "agent" ? agentState(props.card, props.now) : sessionState(props.session)));
 const needs = computed(() => flowNeeds(props.card));
 const ticketUrl = computed(() => (props.card.provider ? safeWorkUrl(props.card.ticket_url) : null));
 const ownerNote = computed(() => {
-  if (owner.value.kind === "agent") return agentNote(props.card);
   return props.card.assigned_via === "tracker" ? `${trackerName.value || "Tracker"} assignee` : "Assigned on the board";
 });
 const sessionLine = computed(() => {
