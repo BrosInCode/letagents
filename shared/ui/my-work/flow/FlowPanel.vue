@@ -8,16 +8,13 @@
     </header>
     <div class="flow-panel-body">
       <div class="flow-source">
-        {{ source }}<span aria-hidden="true">·</span>{{ flowKey(card) }}
+        <span>{{ source }}</span><span aria-hidden="true">·</span><span>{{ flowKey(card) }}</span
+        ><span aria-hidden="true">·</span><span class="flow-state" :data-tone="flowTone(card)">{{ flowStatus(card) }}</span>
       </div>
       <h2 :id="titleId">{{ card.title }}</h2>
-      <div class="flow-state" :data-tone="flowTone(card)">
-        {{ flowStatus(card) }}
-      </div>
       <div v-if="needs && !(needs.ci && card.pull_requests.length)" class="flow-attention">{{ needs.text }}</div>
       <PrStateCard v-if="card.pull_requests.length" :prs="card.pull_requests" />
-      <section class="flow-section" aria-label="Assigned to">
-        <h3>Assigned to</h3>
+      <section class="flow-section" :aria-label="`Assigned to ${owner.kind === 'you' ? 'you' : owner.name}`">
         <div class="flow-person">
           <FlowAvatar :card="card" :state="state" :me-name="meName" :me-avatar-url="meAvatarUrl" size="panel" />
           <div>
