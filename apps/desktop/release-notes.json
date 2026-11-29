@@ -23,7 +23,7 @@
         {
           "kind": "improved",
           "title": "See which button has keyboard focus",
-          "body": "When you move with the Tab key, buttons show a blue ring, so you can see where Enter will go."
+          "body": "When you move with the Tab key, the main and secondary buttons show a blue ring, so you can see where Enter will go."
         }
       ]
     },
