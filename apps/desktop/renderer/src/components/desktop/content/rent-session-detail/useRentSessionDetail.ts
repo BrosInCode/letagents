@@ -10,6 +10,7 @@ import type {
 import type { RentSessionDetailTab } from "./tabs";
 import { canCancelSessionStatus, countPendingContextRequests } from "./presentation";
 import { desktopIpc } from "../../../../ipc/index.js";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 type RentalBridge = NonNullable<typeof desktopIpc.rental>;
 
@@ -128,9 +129,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       ]);
     } catch (error) {
       errorMessage.value =
-        error instanceof Error
-          ? error.message
-          : `Could not ${decision} the access request.`;
+        safeUserVisibleErrorDetail(error, `Could not ${decision} the access request.`);
     } finally {
       contextActionBusyFor.value = null;
     }
@@ -154,7 +153,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       }
       await loadPatches(session.id, bridge);
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : "Could not approve the patch.";
+      errorMessage.value = safeUserVisibleErrorDetail(error, "Could not approve the patch.");
     } finally {
       patchActionBusyFor.value = null;
       patchActionKind.value = null;
@@ -186,7 +185,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       }
       await loadPatches(session.id, bridge);
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : "Could not request changes.";
+      errorMessage.value = safeUserVisibleErrorDetail(error, "Could not request changes.");
     } finally {
       patchActionBusyFor.value = null;
       patchActionKind.value = null;
@@ -214,7 +213,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       options.onSessionUpdated(result);
       options.onClose();
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : "Could not cancel the session.";
+      errorMessage.value = safeUserVisibleErrorDetail(error, "Could not cancel the session.");
     } finally {
       cancelBusy.value = false;
     }
@@ -226,7 +225,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       const result = await bridge.getUsage(sessionId);
       if (!isDisabledResult(result)) usage.value = result;
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : "Could not load usage.";
+      errorMessage.value = safeUserVisibleErrorDetail(error, "Could not load usage.");
     } finally {
       loadingUsage.value = false;
     }
@@ -239,7 +238,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       if (isDisabledResult(result)) return;
       activity.value = Array.isArray(result) ? result : [];
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : "Could not load activity.";
+      errorMessage.value = safeUserVisibleErrorDetail(error, "Could not load activity.");
     } finally {
       loadingActivity.value = false;
     }
@@ -252,7 +251,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       if (isDisabledResult(result)) return;
       patches.value = Array.isArray(result) ? result : [];
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : "Could not load patches.";
+      errorMessage.value = safeUserVisibleErrorDetail(error, "Could not load patches.");
     } finally {
       loadingPatches.value = false;
     }
@@ -265,7 +264,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       if (isDisabledResult(result)) return;
       contextRequests.value = Array.isArray(result) ? result : [];
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : "Could not load access requests.";
+      errorMessage.value = safeUserVisibleErrorDetail(error, "Could not load access requests.");
     } finally {
       loadingContextRequests.value = false;
     }
@@ -278,7 +277,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       if (isDisabledResult(result)) return;
       exposures.value = Array.isArray(result) ? result : [];
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : "Could not load exposures.";
+      errorMessage.value = safeUserVisibleErrorDetail(error, "Could not load exposures.");
     } finally {
       loadingExposures.value = false;
     }

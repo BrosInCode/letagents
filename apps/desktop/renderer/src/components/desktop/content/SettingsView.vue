@@ -250,6 +250,7 @@ import {
 } from "../settings/navigation";
 import type { DesktopMcpWizardStep } from "../setup/types";
 import type { AttentionNavigationIntent } from "./room-shell/types";
+import { desktopIpc } from "../../../ipc/index.js";
 
 const props = defineProps<{
   saveCompanyTheme?: (id: string, theme: RoomThemeId | null) => Promise<void>;
@@ -376,8 +377,8 @@ watch(activePane, (pane) => { lastSettingsPane.value = pane; }, { immediate: tru
 
 const connectorsPage = ref<InstanceType<typeof ConnectorsPage>>();
 const connectorsApi = {
-  trackers: window.letagentsDesktop.connectors,
-  remote: window.letagentsDesktop.mcpConnections,
+  trackers: desktopIpc.connectors,
+  remote: desktopIpc.mcpConnections,
 };
 function openAgentSetup(id: DesktopMcpInstallTargetId) {
   emit("back-mcp");

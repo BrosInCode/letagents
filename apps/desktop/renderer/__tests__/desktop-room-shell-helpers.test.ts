@@ -804,7 +804,7 @@ async function withWindowAsync(value: object, callback: () => Promise<void>): Pr
 
 async function flushPromises(): Promise<void> {
   await nextTick();
-  await Promise.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   await nextTick();
 }
 

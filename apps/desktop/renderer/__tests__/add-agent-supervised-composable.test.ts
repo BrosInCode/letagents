@@ -968,8 +968,7 @@ test("a runtime that disappears becomes a dismissible terminal failure", async (
   assert.equal(launch.conflict.value?.id, "supervised_launch-1");
 
   feed.entries.value = [];
-  await Promise.resolve();
-  await Promise.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   await nextTick();
 
   assert.equal(reads, 1, "one confirming read precedes the lost-launch report");

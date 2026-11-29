@@ -621,7 +621,7 @@ const timeLabel = (at: string) =>
 const errorText = (error: unknown) =>
   error instanceof Error
     ? error.message.replace(
-        /^Error invoking remote method '[^']+': (?:Error: )?/,
+        /^Error invoking remote method '[^']+': (?:Error: |DesktopIpcError\[[^\]]*\]: )?/,
         "",
       )
     : "Something went wrong. Try again.";
