@@ -169,6 +169,23 @@ export function flowOwner(card: MyWorkCard): { kind: "you" | "agent"; name: stri
   return { kind: "you", name: "You" };
 }
 
+const AGENT_PROVIDERS: Record<string, string> = { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", cursor: "Cursor", antigravity: "Antigravity", "open-model": "Open model" };
+
+/** What an agent runs on, e.g. "Codex"; null when the server does not say. */
+export function agentProviderLabel(card: MyWorkCard): string | null {
+  const provider = (card.agent?.provider || "").split(":")[0] || "";
+  return AGENT_PROVIDERS[provider] ?? null;
+}
+
+/**
+ * The line under an agent's name. Everything here is the person's or their agents' work, so
+ * "your agent" adds nothing: say what it is doing now, else what it runs on.
+ */
+export function agentNote(card: MyWorkCard): string {
+  const status = card.agent?.status ? workState(card.agent.status) : null;
+  return [status, agentProviderLabel(card)].filter(Boolean).join(" · ") || "Agent";
+}
+
 export function flowMatchesWho(card: MyWorkCard, who: FlowWho): boolean {
   return who === "all" || flowOwner(card).kind === who;
 }

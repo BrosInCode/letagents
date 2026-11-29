@@ -139,6 +139,7 @@ import { useMyWork } from "../useMyWork";
 import { myWorkCardKey, sessionProviderLabel, sessionsForCards } from "../model";
 import FlowPanel from "./FlowPanel.vue";
 import {
+  agentNote,
   flowKey,
   flowNeeds,
   flowOwner,
@@ -449,12 +450,14 @@ function tipContent(el: HTMLElement): string {
   }
   if (kind === "who") {
     const owner = flowOwner(card), session = cardSession(card);
-    const name = owner.kind === "you" ? "You" : `${escapeHtml(owner.name)} · your agent`;
+    const name = owner.kind === "you" ? "You" : escapeHtml(owner.name);
     const line = session
       ? session.state === "working"
         ? `<span class="flow-tip-sub" data-working="true">Working now in ${escapeHtml(sessionProviderLabel(session.provider))}</span>`
         : `<span class="flow-tip-sub">${escapeHtml(sessionProviderLabel(session.provider))} · ${session.state === "needs_you" ? "waits for you" : "idle"}</span>`
-      : "";
+      : owner.kind === "agent"
+        ? `<span class="flow-tip-sub">${escapeHtml(agentNote(card))}</span>`
+        : "";
     return `<b>${name}</b>${line}`;
   }
   return "";

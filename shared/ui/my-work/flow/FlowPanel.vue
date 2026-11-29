@@ -74,7 +74,7 @@ import ChatAvatar from "../../ChatAvatar.vue";
 import WorkIcon from "../WorkIcon.vue";
 import { safeWorkUrl, sessionProviderLabel, sessionTitle, workDate } from "../model";
 import PrStateCard from "./PrStateCard.vue";
-import { flowKey, flowNeeds, flowOwner, flowQuiet, flowStatus, flowTone } from "./model";
+import { agentNote, flowKey, flowNeeds, flowOwner, flowQuiet, flowStatus, flowTone } from "./model";
 
 const props = defineProps<{
   card: MyWorkCard;
@@ -93,7 +93,6 @@ const emit = defineEmits<{
   "open-session": [session: MyWorkLocalSession];
 }>();
 
-const PROVIDER_LABELS: Record<string, string> = { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", cursor: "Cursor", antigravity: "Antigravity", "open-model": "Open model" };
 const labels: Readonly<Record<string, string>> = TRACKER_PROVIDER_LABELS;
 const trackerName = computed(() => (props.card.provider ? labels[props.card.provider] ?? props.card.provider : ""));
 const source = computed(() => (props.card.provider ? `${trackerName.value} ticket` : "Board task"));
@@ -102,10 +101,7 @@ const needs = computed(() => flowNeeds(props.card));
 const quiet = computed(() => flowQuiet(props.card, props.now));
 const ticketUrl = computed(() => (props.card.provider ? safeWorkUrl(props.card.ticket_url) : null));
 const ownerNote = computed(() => {
-  if (owner.value.kind === "agent") {
-    const provider = (props.card.agent?.provider || "").split(":")[0] || "";
-    return `Your agent${PROVIDER_LABELS[provider] ? ` · ${PROVIDER_LABELS[provider]}` : ""}`;
-  }
+  if (owner.value.kind === "agent") return agentNote(props.card);
   return props.card.assigned_via === "tracker" ? `${trackerName.value || "Tracker"} assignee` : "Assigned on the board";
 });
 const sessionLine = computed(() => {

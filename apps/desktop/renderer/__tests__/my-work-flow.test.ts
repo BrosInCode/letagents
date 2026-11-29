@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { MyWorkCard, MyWorkPullRequest } from "../../../../shared/ticket-connectors.mjs";
 import {
+  agentNote,
   FLOW_DONE_RECENT_MS,
   FLOW_QUIET_MS,
   flowGroup,
@@ -93,6 +94,8 @@ test("the owner is the person, or their agent when a native card has one", () =>
   assert.deepEqual(flowOwner(card({ assigned_via: "tracker" })), { kind: "you", name: "You" });
   const agent = card({ agent: { label: "LunarForest | EmmyMay's agent | Agent", agent_key: "EmmyMay/lunarforest", display_name: null, status: null, status_text: null, last_heartbeat_at: null, provider: "antigravity" } });
   assert.deepEqual(flowOwner(agent), { kind: "agent", name: "LunarForest" });
+  assert.equal(agentNote(agent), "Antigravity", "no \"your agent\": every item here is the person's or their agents'");
+  assert.equal(agentNote({ ...agent, agent: { ...agent.agent!, status: "working" } }), "Working · Antigravity");
   const sections = flowSections([card(), agent], "agent", NOW);
   assert.deepEqual(sections.flatMap((section) => section.cards), [agent], "My agents shows only agent work");
 });
