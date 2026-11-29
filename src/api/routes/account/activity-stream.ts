@@ -5,6 +5,8 @@ import type { Express } from "express";
 import { ROOM_INVITE_EVENT } from "../../../../shared/room-invites.mjs";
 import { ROOM_JOIN_REQUEST_DECISION_EVENT, ROOM_JOIN_REQUEST_EVENT } from "../../../../shared/room-join-requests.mjs";
 import { ROOM_MENTION_EVENT } from "../../../../shared/room-mention-events.mjs";
+import { DESKTOP_RELEASE_EVENT } from "../../../../shared/desktop-release-announcement.mjs";
+import { desktopReleaseAnnouncer, type DesktopReleaseAnnouncer } from "../../releases/desktop-release-watch.js";
 import type { AccountActivityHub, AccountRoomActivity } from "../../account-activity/hub.js";
 import type { getAccountRoomsForAccount } from "../../account-room-membership/list.js";
 import { getRoomMemberRole } from "../../db/room-members.js";
@@ -62,6 +64,8 @@ export interface AccountActivityStreamDeps {
   openRoomAuthorization?(req: AuthenticatedRequest, roomId: string): Promise<LiveRoomAuthorizationLease | null>;
   /** Whether the stream's own credential still names the same account. Defaults to a fresh credential read. */
   credentialStillValid?(req: AuthenticatedRequest): Promise<boolean>;
+  /** The current desktop release and newer ones as they publish. Defaults to the server's release watch. */
+  desktopReleases?: DesktopReleaseAnnouncer;
 }
 
 /**
@@ -332,6 +336,21 @@ export function registerAccountActivityStreamRoute(app: Express, deps: AccountAc
       connection.addCleanup(() => watch.close());
       if (connection.closed) return;
       await connection.write(frame("snapshot", { rooms: watch.snapshot }));
+      // The current desktop release, then each newer one, so a desktop app
+      // that is behind reads its update feed at once. The version is public
+      // (the download page names it), so no room check applies. A stream
+      // opens again after sleep or a network change, so this also covers an
+      // app that missed the release while it was offline.
+      const releases = deps.desktopReleases ?? desktopReleaseAnnouncer;
+      const announceRelease = (version: string) => {
+        if (connection.closed) return;
+        void connection.write(frame(DESKTOP_RELEASE_EVENT, { version })).catch((error) => {
+          console.warn("[account activity] desktop release write failed", error);
+        });
+      };
+      connection.addCleanup(releases.subscribe(announceRelease));
+      const latestRelease = releases.latest();
+      if (latestRelease) announceRelease(latestRelease);
     } catch (error) {
       console.error("[account activity] could not start the stream", error);
       connection.close();
