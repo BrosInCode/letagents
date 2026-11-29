@@ -266,7 +266,7 @@ export function useDesktopAccountRoomSettings(options: DesktopAccountRoomSetting
         return;
       }
       const reason = failures[0].reason;
-      const detail = reason instanceof Error ? reason.message : `Could not update ${displayName}.`;
+      const detail = safeUserVisibleErrorDetail(reason, `Could not update ${displayName}.`);
       reportSidebarRoomAction(
         failures.length === results.length
           ? detail

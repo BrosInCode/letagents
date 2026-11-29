@@ -10,6 +10,7 @@ import {
   type RoomJoinRequestEvent,
 } from "../../../../../shared/room-join-requests.mjs";
 import { desktopIpc } from "../ipc/index.js";
+import { safeUserVisibleErrorDetail } from "../domain/user-visible-error";
 
 /** What a new request asks of the app: a sound now, or not (the window is hidden and one played a moment ago). */
 export interface JoinRequestArrival {
@@ -46,7 +47,7 @@ function createRoomJoinRequests() {
     try {
       result = await desktopIpc.roomMembers?.listAccountJoinRequests();
     } catch (cause) {
-      if (request === latest) error.value = cause instanceof Error ? cause.message : "Join requests could not be checked.";
+      if (request === latest) error.value = safeUserVisibleErrorDetail(cause, "Join requests could not be checked.");
       return;
     }
     if (request !== latest || !result) return;

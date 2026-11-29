@@ -88,6 +88,7 @@ import InboxResponse from '../../../../../../../shared/ui/inbox/InboxResponse.vu
 import ChatAvatar from '../../../../../../../shared/ui/ChatAvatar.vue';
 import './room-knowledge.css';
 import './room-inbox/inbox-view.css';
+import { safeUserVisibleErrorDetail } from "../../../domain/user-visible-error";
 
 const props = withDefaults(defineProps<{ data: DesktopNeedsYou | null; attention?: AgentAttentionItem[]; loading: boolean; error: string; rentals?: DesktopRentalRequest[]; rentalError?: string; joinRequests?: readonly DesktopAccountRoomJoinRequest[]; rooms?: string[]; section?: InboxSection; storageKey?: string }>(), { attention: () => [], rentals: () => [], rentalError: '', joinRequests: () => [], rooms: () => [], section: 'needs-you', storageKey: 'local' });
 const emit = defineEmits<{ refresh: []; openRoom: [intent: AttentionNavigationIntent]; openRental: []; 'update:section': [section: InboxSection]; 'update:rooms': [rooms: string[]]; 'threads-loaded': [room: string, page: DesktopRoomThreadInboxPage] }>();
@@ -305,7 +306,7 @@ async function decideJoinRequest(decision: 'approve' | 'decline') {
     const label = !result.ok ? 'Another admin already decided' : decision === 'approve' ? 'Approved' : 'Declined';
     if (!moveOnFrom(item, list, label, true)) joinDecision.value = { key: item.key, label };
     void nextTick(() => requestHeading.value?.focus({ preventScroll: true }));
-  } catch (error) { if (alive) { sendError.value = error instanceof Error ? error.message : 'Unable to record your decision.'; decided.value = null; } }
+  } catch (error) { if (alive) { sendError.value = safeUserVisibleErrorDetail(error, 'Unable to record your decision.'); decided.value = null; } }
   finally { if (alive) sending.value = false; }
 }
 function refreshApproval() { if (selected.value?.roomIdentifier) void refreshHostApprovals(selected.value.roomIdentifier); }
@@ -332,7 +333,7 @@ async function respond() {
     if (selectedKey.value !== item.key) return; // Moved on while it was sending.
     if (moveOnFrom(item, list, 'Answer sent', true)) { void nextTick(() => requestHeading.value?.focus({ preventScroll: true })); return; }
     emit('update:section', 'answered'); void nextTick(() => layout.value?.focusHeading());
-  } catch (error) { if (alive) sendError.value = error instanceof Error ? error.message : 'Unable to send your response.'; }
+  } catch (error) { if (alive) sendError.value = safeUserVisibleErrorDetail(error, 'Unable to send your response.'); }
   finally { if (alive) sending.value = false; }
 }
 
@@ -399,7 +400,7 @@ async function acceptTask() {
     void nextTick(() => requestHeading.value?.focus({ preventScroll: true }));
   } catch (error) {
     if (alive && account === props.storageKey) {
-      const detail = error instanceof Error ? error.message : 'Please retry.';
+      const detail = safeUserVisibleErrorDetail(error, 'Please retry.');
       sendError.value = acceptedTaskFor(item) ? `Task accepted, but the inbox answer could not be saved. ${detail}` : detail;
     }
   } finally { if (alive && account === props.storageKey) sending.value = false; }
@@ -419,7 +420,7 @@ async function closeRequest() {
     if (selectedKey.value !== item.key) return; // Moved on while it was closing.
     if (moveOnFrom(item, list, 'Closed', true)) { void nextTick(() => requestHeading.value?.focus({ preventScroll: true })); return; }
     emit('update:section', 'answered'); void nextTick(() => layout.value?.focusHeading());
-  } catch (error) { if (alive) sendError.value = error instanceof Error ? error.message : 'Unable to close this request.'; }
+  } catch (error) { if (alive) sendError.value = safeUserVisibleErrorDetail(error, 'Unable to close this request.'); }
   finally { if (alive) sending.value = false; }
 }
 </script>

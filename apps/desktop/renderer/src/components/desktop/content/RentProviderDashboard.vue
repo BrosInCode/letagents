@@ -38,6 +38,7 @@ import { desktopIpc } from "../../../ipc/index.js";
 import { loadRentalProviderDashboard, useRentalProviderEvents } from "../../../composables/useRentalProviderEvents";
 import RentRequestReviewSheet from "./RentRequestReviewSheet.vue";
 import { thisComputerLabel } from "../../../domain/supervised-agents-support";
+import { safeUserVisibleErrorDetail } from "../../../domain/user-visible-error";
 
 const dashboard = ref<DesktopRentalProviderDashboard>(emptyDashboard()); const settings = ref<DesktopRentalProviderSettings | null>(null); const loading = ref(true); const error = ref<string | null>(null); const reviewingRequest = ref<DesktopRentalRequest | null>(null); const reviewSession = ref<DesktopRentalSession | null>(null); const reviewError = ref<string | null>(null); const launching = ref(false);
 let reviewRequestToken = 0;
@@ -46,7 +47,7 @@ const availableSlots = computed(() => Math.max(0, (settings.value?.maxConcurrent
 const statusCopy = computed(() => settings.value?.blockers.length ? settings.value.blockers[0] : settings.value?.enabled ? `${availableSlots.value} slot${availableSlots.value === 1 ? '' : 's'} available from ${thisComputerLabel()}.` : 'Turn on availability in Settings → Renting when you are ready.');
 onMounted(() => { void refresh(); });
 useRentalProviderEvents(() => { void refresh(false); });
-async function refresh(showLoading = true): Promise<void> { if (showLoading) loading.value = true; error.value = null; try { const bridge = desktopIpc.rental; if (!bridge) throw new Error('Restart LetAgents Desktop to use renting.'); const [nextDashboard, nextSettings] = await Promise.all([loadRentalProviderDashboard(), bridge.getProviderSettings()]); dashboard.value = nextDashboard; settings.value = nextSettings; } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Could not load provider availability.'; } finally { if (showLoading) loading.value = false; } }
+async function refresh(showLoading = true): Promise<void> { if (showLoading) loading.value = true; error.value = null; try { const bridge = desktopIpc.rental; if (!bridge) throw new Error('Restart LetAgents Desktop to use renting.'); const [nextDashboard, nextSettings] = await Promise.all([loadRentalProviderDashboard(), bridge.getProviderSettings()]); dashboard.value = nextDashboard; settings.value = nextSettings; } catch (cause) { error.value = safeUserVisibleErrorDetail(cause, 'Could not load provider availability.'); } finally { if (showLoading) loading.value = false; } }
 async function openReview(request: DesktopRentalRequest): Promise<void> {
   const token = ++reviewRequestToken;
   reviewingRequest.value = request;
@@ -59,7 +60,7 @@ async function openReview(request: DesktopRentalRequest): Promise<void> {
     reviewSession.value = session;
   } catch (cause) {
     if (token !== reviewRequestToken || reviewingRequest.value?.id !== request.id) return;
-    reviewError.value = cause instanceof Error ? cause.message : 'Could not inspect this request.';
+    reviewError.value = safeUserVisibleErrorDetail(cause, 'Could not inspect this request.');
   }
 }
 function closeReview(): void { reviewRequestToken += 1; reviewingRequest.value = null; reviewSession.value = null; reviewError.value = null; }
@@ -74,7 +75,7 @@ async function launch(configuration: DesktopRentalLaunchConfiguration): Promise<
     if (token === reviewRequestToken && reviewingRequest.value?.id === request.id) closeReview();
     await refresh();
   } catch (cause) {
-    if (token === reviewRequestToken && reviewingRequest.value?.id === request.id) reviewError.value = cause instanceof Error ? cause.message : 'Could not launch this rental.';
+    if (token === reviewRequestToken && reviewingRequest.value?.id === request.id) reviewError.value = safeUserVisibleErrorDetail(cause, 'Could not launch this rental.');
   } finally { launching.value = false; }
 }
 async function decline(): Promise<void> {
@@ -87,7 +88,7 @@ async function decline(): Promise<void> {
     if (token === reviewRequestToken && reviewingRequest.value?.id === request.id) closeReview();
     await refresh();
   } catch (cause) {
-    if (token === reviewRequestToken && reviewingRequest.value?.id === request.id) reviewError.value = cause instanceof Error ? cause.message : 'Could not decline this request.';
+    if (token === reviewRequestToken && reviewingRequest.value?.id === request.id) reviewError.value = safeUserVisibleErrorDetail(cause, 'Could not decline this request.');
   } finally { launching.value = false; }
 }
 function initials(value: string): string { return value.split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase(); }

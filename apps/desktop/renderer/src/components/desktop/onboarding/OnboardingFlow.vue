@@ -45,6 +45,7 @@ import {
   useOnboardingFirstRoom,
   type FirstRoomTask,
 } from "./useOnboardingFirstRoom";
+import { safeUserVisibleErrorDetail } from "../../../domain/user-visible-error";
 
 const props = defineProps<{
   authStatus: DesktopAuthStatus | null;
@@ -169,7 +170,7 @@ async function setUpCompany() {
     }
     enterAgentStep();
   } catch (cause) {
-    companyError.value = cause instanceof Error ? cause.message : "Couldn’t set up the company.";
+    companyError.value = safeUserVisibleErrorDetail(cause, "Couldn’t set up the company.");
   } finally {
     companyBusy.value = false;
   }
@@ -237,7 +238,7 @@ async function startSetup() {
     await pause(420);
     if (stage.value !== "setup") return;
     let failure: string | null;
-    try { failure = await props.openRoom(room.roomIdentifier); } catch (cause) { failure = cause instanceof Error ? cause.message : String(cause); }
+    try { failure = await props.openRoom(room.roomIdentifier); } catch (cause) { failure = safeUserVisibleErrorDetail(cause, ""); }
     if (failure !== null) {
       if (stage.value === "setup") setupFailure.value = { task: null, message: failure || "Couldn’t open your Welcome room. Try again." };
       return;
@@ -260,7 +261,7 @@ async function skipSetup() {
   finishError.value = null;
   try {
     let failure: string | null;
-    try { failure = await props.finish(); } catch (cause) { failure = cause instanceof Error ? cause.message : String(cause); }
+    try { failure = await props.finish(); } catch (cause) { failure = safeUserVisibleErrorDetail(cause, ""); }
     // The error shows on the agent screen; Skip for now tries again.
     if (failure !== null) finishError.value = failure || "Couldn’t close setup. Try again.";
     else firstRoom.forget();

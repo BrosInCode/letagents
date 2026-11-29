@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { parse, compileScript } from "@vue/compiler-sfc";
 import ts from "typescript";
 import * as Vue from "vue";
+import * as userVisibleError from "../src/domain/user-visible-error";
 import type { DesktopSupervisorManifestEntry, DesktopSupervisorServiceSnapshot, DesktopSupervisorStateSnapshot } from "../../electron/ipc-types";
 import type { DesktopApi } from "../../electron/ipc-types/api";
 import { projectServiceHealth, updateServiceEvents } from "../src/domain/service-health";
@@ -33,6 +34,7 @@ async function component(supervisor: Partial<DesktopApi["supervisor"]> | undefin
   const modules: Record<string, any> = {
     vue: Vue,
     "@lucide/vue": Object.fromEntries(["ChevronRight"].map(name => [name, { render: () => null }])),
+    "../../../../domain/user-visible-error": userVisibleError,
     "../../../../ipc/index.js": { desktopIpc: { supervisor } },
     "../../../../domain/service-health": { projectServiceHealth, updateServiceEvents },
     // Ticket connectors PR6: the Jev metrics section reads its own bridge; not part of this test.

@@ -74,6 +74,7 @@ import { MEMORY_CATEGORIES, type KnowledgeInput, type KnowledgePage, type Knowle
 import { desktopBridgeUpgradeMessage, desktopIpc } from '../../../ipc/index.js';
 import DesktopDialogShell from './DesktopDialogShell.vue';
 import './room-knowledge.css';
+import { safeUserVisibleErrorDetail } from "../../../domain/user-visible-error";
 const props = defineProps<{ roomIdentifier: string }>();
 const emit = defineEmits<{ openMessage: [id: string] }>();
 const page = ref<KnowledgePage>({ records: [], truncated: false }); const loading = ref(false); const error = ref(''); const notice = ref('');
@@ -104,7 +105,7 @@ function sourceLabel(value: string) { try { return new URL(value).hostname; } ca
 async function refresh() {
   const current = ++epoch; loading.value = true;
   try { if (!desktopIpc.room.getKnowledge) throw new Error(desktopBridgeUpgradeMessage()); const result = await desktopIpc.room.getKnowledge(props.roomIdentifier, 'memory'); if (current === epoch) { page.value = result; error.value = ''; } }
-  catch (cause) { if (current === epoch) error.value = cause instanceof Error ? cause.message : 'Unable to load memory.'; }
+  catch (cause) { if (current === epoch) error.value = safeUserVisibleErrorDetail(cause, 'Unable to load memory.'); }
   finally { if (current === epoch) loading.value = false; }
 }
 watch(() => props.roomIdentifier, () => { editor.value = null; page.value = { records: [], truncated: false }; notice.value = ''; search.value = ''; category.value = ''; showArchived.value = false; historyEpoch++; void refresh(); }, { immediate: true });
@@ -125,14 +126,14 @@ async function save(archived?: boolean) {
     if (draft.record) { if (!desktopIpc.room.reviseKnowledge) throw new Error(desktopBridgeUpgradeMessage()); await desktopIpc.room.reviseKnowledge(roomId, 'memory', draft.record.id, { expected_version: draft.record.version, ...(archived === undefined ? draft.input : { archived }) }); }
     else { if (!desktopIpc.room.createKnowledge) throw new Error(desktopBridgeUpgradeMessage()); await desktopIpc.room.createKnowledge(roomId, 'memory', { ...draft.input, client_id: draft.clientId }); }
     if (roomId === props.roomIdentifier) { editor.value = null; search.value = ''; category.value = ''; showArchived.value = archived ?? draft.record?.archived ?? false; notice.value = archived === true ? 'Memory archived. Its history is preserved.' : 'Memory saved for the room.'; await refresh(); completed = true; }
-  } catch (cause) { if (roomId === props.roomIdentifier) editError.value = cause instanceof Error ? cause.message : 'Unable to save memory.'; }
+  } catch (cause) { if (roomId === props.roomIdentifier) editError.value = safeUserVisibleErrorDetail(cause, 'Unable to save memory.'); }
   finally { saving.value = false; if (completed && roomId === props.roomIdentifier) restoreEditorFocus(true); }
 }
 function archive() { if (editor.value?.record) void save(!editor.value.record.archived); }
 async function openSource(url: string) {
   try { await desktopIpc.app.openExternalUrl(url); }
   catch (cause) {
-    const message = cause instanceof Error ? cause.message : String(cause);
+    const message = safeUserVisibleErrorDetail(cause, "The link could not be opened.");
     if (editor.value) editError.value = message;
     else error.value = message;
   }

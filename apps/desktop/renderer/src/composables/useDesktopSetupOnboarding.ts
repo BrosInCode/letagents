@@ -14,6 +14,7 @@ import { defaultMcpTargetSelection, fallbackMcpInstallState } from "../domain/mc
 import type { RecentRootRoomKind } from "../domain/sidebar-rooms";
 import { desktopIpc } from "../ipc/index.js";
 import { isMembershipRefusal } from "../components/desktop/content/auth-onboarding";
+import { safeUserVisibleErrorDetail } from "../domain/user-visible-error";
 
 const defaultMcpInstallRevealDelayMs = 160;
 
@@ -202,7 +203,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
       firstRunRoomSelected.value = true;
       return snapshot;
     } catch (error) {
-      options.authFeedback.value = error instanceof Error ? error.message : "LetAgents could not join that room.";
+      options.authFeedback.value = safeUserVisibleErrorDetail(error, "LetAgents could not join that room.");
     } finally {
       options.loading.value = false;
     }
@@ -410,7 +411,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
         }
       }
     } catch (error) {
-      options.authFeedback.value = error instanceof Error ? error.message : "Could not close setup.";
+      options.authFeedback.value = safeUserVisibleErrorDetail(error, "Could not close setup.");
     } finally {
       options.mcpInstallBusy.value = false;
     }
