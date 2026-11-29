@@ -6,6 +6,7 @@ import { repoPickerErrorMessage } from "../domain/repo-picker-error";
 import { rootPathLabel, type RecentRootRoom, type RecentRootRoomKind } from "../domain/sidebar-rooms";
 import { desktopIpc } from "../ipc/index.js";
 import { isMembershipRefusal } from "../components/desktop/content/auth-onboarding";
+import { safeUserVisibleErrorDetail } from "../domain/user-visible-error";
 
 export type NewRoomStep =
   | "project"
@@ -212,7 +213,7 @@ export function useDesktopNewRoomModal(options: DesktopNewRoomModalOptions) {
       if (parent) newRoomProjectParent.value = parent;
     } catch (error) {
       if (!isCurrentProjectRequest(request)) return;
-      newRoomProjectCreationError.value = error instanceof Error ? error.message : "LetAgents could not open the folder picker.";
+      newRoomProjectCreationError.value = safeUserVisibleErrorDetail(error, "LetAgents could not open the folder picker.");
     } finally {
       if (isCurrentProjectRequest(request)) {
         newRoomBusy.value = false;
@@ -378,12 +379,12 @@ export function useDesktopNewRoomModal(options: DesktopNewRoomModalOptions) {
         }
       }
     } catch (error) {
-      newRoomFeedback.value =
-        error instanceof Error
-          ? error.message
-          : newRoomStorage.value === "local"
-            ? "LetAgents could not create a local room."
-            : "LetAgents could not create a shared room.";
+      newRoomFeedback.value = safeUserVisibleErrorDetail(
+        error,
+        newRoomStorage.value === "local"
+          ? "LetAgents could not create a local room."
+          : "LetAgents could not create a shared room.",
+      );
       newRoomFeedbackState.value = "error";
       newRoomStep.value = "error";
     } finally {
@@ -538,7 +539,7 @@ export function useDesktopNewRoomModal(options: DesktopNewRoomModalOptions) {
         meta: snapshot.room?.code || "Joined room",
       });
     } catch (error) {
-      newRoomFeedback.value = error instanceof Error ? error.message : "LetAgents could not join that room.";
+      newRoomFeedback.value = safeUserVisibleErrorDetail(error, "LetAgents could not join that room.");
       newRoomFeedbackState.value = "error";
       newRoomStep.value = "error";
     } finally {

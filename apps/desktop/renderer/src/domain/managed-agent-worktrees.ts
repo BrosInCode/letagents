@@ -1,3 +1,4 @@
+import { safeUserVisibleErrorDetail } from "./user-visible-error";
 export async function openManagedAgentWorktree(input: {
   rootPath: string;
   openWorkspaceGitRoom: (rootPath: string) => Promise<boolean>;
@@ -29,7 +30,7 @@ export async function createManagedAgentWorktree(input: {
   try {
     created = await input.createWorktree(input.repoRoot, input.branch);
   } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+    return safeUserVisibleErrorDetail(error, `Could not create a worktree on ${input.branch}.`);
   }
   if (created.error) {
     return created.error;

@@ -6,6 +6,7 @@ import type {
   DesktopBoardManagerMode,
   DesktopBoardSettingsSummary,
 } from "../../../../../../electron/ipc-types";
+import { errorTextForMatching } from "../../../../domain/user-visible-error";
 
 export function useBoardGovernance(
   roomIdentifier: string,
@@ -146,7 +147,7 @@ function governanceFailure(
   fallback: string,
   fallbackRetryable: boolean,
 ): { message: string; retryable: boolean } {
-  const message = error instanceof Error ? error.message : String(error || "");
+  const message = errorTextForMatching(error);
   if (/cloud-backed rooms?/i.test(message)) {
     return {
       message: "Board manager is available only in cloud-backed rooms.",

@@ -25,6 +25,7 @@ import type {
   WorkerSnapshot,
 } from "../../electron/ipc-types";
 import type { RoomEntry, SidebarEntry } from "../src/components/desktop/types";
+import { SERVER_LIST_PENDING_MESSAGE } from "../../../../shared/local-room-identity.mjs";
 import { useDesktopAppData } from "../src/composables/useDesktopAppData";
 import type { RecentRootRoom } from "../src/domain/sidebar-rooms";
 
@@ -1694,6 +1695,88 @@ describe("useDesktopAppData root room refresh", () => {
     assert.equal(harness.rootRoomSnapshot.value?.roomIdentifier, canonical);
     assert.equal(harness.selectedSnapshot.value?.roomIdentifier, canonical);
     assert.equal(harness.rootRoomSnapshot.value?.room?.displayName, "letagents");
+  });
+
+  it("reads a folder-derived server room again after the account list answered, instead of staying unavailable", async () => {
+    const id = "local-autodownloader-7d47027e95";
+    const harness = createHarness({ selectedRootRoomIdentifier: id });
+    harness.rootRoomSnapshot.value = null;
+    harness.activeEntry.value = { ...parentEntry(), roomIdentifier: id };
+    harness.nextAccountRooms = [accountRoomEntry(id, { displayName: "fern-river" })];
+    const bridge = harness.windowBridge as { letagentsDesktop: { room: {
+      getSnapshot: (identifier: string | null) => Promise<DesktopRoomSnapshot>;
+    } } };
+    bridge.letagentsDesktop.room.getSnapshot = async (identifier) => {
+      harness.getSnapshotRequests.push(identifier);
+      // The first read ran before the room list answered: no local record, retryable.
+      return harness.getSnapshotRequests.length === 1 ? nonReadySnapshot(identifier!, "unavailable") : roomSnapshot(id);
+    };
+    await withDesktopBridge(harness.windowBridge, () => harness.state.refresh());
+    assert.deepEqual(harness.getSnapshotRequests.slice(0, 2), [id, id]);
+    assert.equal(harness.rootRoomSnapshot.value?.access.status, "ready");
+  });
+
+  it("reads a root room that waits for the room list again when a list answer arrives, once", async () => {
+    const id = "local-autodownloader-7d47027e95";
+    const harness = createHarness({ selectedRootRoomIdentifier: id });
+    harness.activeEntry.value = { ...parentEntry(), roomIdentifier: id };
+    const waiting = nonReadySnapshot(id, "unavailable");
+    waiting.access.message = SERVER_LIST_PENDING_MESSAGE;
+    harness.rootRoomSnapshot.value = waiting;
+    harness.nextAccountRooms = [accountRoomEntry(id, { displayName: "fern-river" })];
+    const bridge = harness.windowBridge as { letagentsDesktop: { room: {
+      getSnapshot: (identifier: string | null) => Promise<DesktopRoomSnapshot>;
+    } } };
+    let online = false;
+    bridge.letagentsDesktop.room.getSnapshot = async (identifier) => {
+      harness.getSnapshotRequests.push(identifier);
+      if (online) return roomSnapshot(id);
+      const again = nonReadySnapshot(identifier!, "unavailable");
+      again.access.message = SERVER_LIST_PENDING_MESSAGE;
+      return again;
+    };
+    await withDesktopBridge(harness.windowBridge, async () => {
+      // Offline: the answer holds only this device's rooms, so nothing is read again, tick after tick.
+      harness.nextAccountRooms = [accountRoomEntry("local_5c489963", { source: "local" })];
+      for (let tick = 0; tick < 3; tick += 1) await harness.state.refreshAccountRooms();
+      assert.equal(harness.getSnapshotRequests.length, 0);
+      assert.equal(harness.listAccountRoomsCalls.length, 3, "one list call per tick, no full refresh");
+      // The network is back and the list answers: the waiting room is read again.
+      online = true;
+      harness.nextAccountRooms = [accountRoomEntry(id, { displayName: "fern-river" })];
+      await harness.state.refreshAccountRooms();
+      const reads = harness.getSnapshotRequests.filter((request) => request === id).length;
+      assert.ok(reads >= 1);
+      assert.equal(harness.rootRoomSnapshot.value?.access.status, "ready");
+      // The room is ready now: the next list answer reads nothing.
+      const before = harness.getSnapshotRequests.length;
+      await harness.state.refreshAccountRooms();
+      assert.equal(harness.getSnapshotRequests.length, before);
+    });
+  });
+
+  it("opens the room without waiting for a slow folder Git status, and applies the status when it comes", async () => {
+    // A cold Git read of a repository with hundreds of worktrees took over 15 s.
+    // The room had arrived in a second, but the first load waited for both and
+    // timed out as "This room didn't load".
+    const harness = createHarness({ selectedRootRoomIdentifier: "room_parent", snapshotTimeoutMs: 4_000 });
+    harness.rootRoomSnapshot.value = null;
+    harness.activeEntry.value = parentEntry();
+    let answerStatus: (status: RepoStatus) => void = () => undefined;
+    const bridge = harness.windowBridge as { letagentsDesktop: { repos: { getStatus: () => Promise<RepoStatus> } } };
+    bridge.letagentsDesktop.repos.getStatus = () => new Promise((resolve) => { answerStatus = resolve; });
+
+    await withDesktopBridge(harness.windowBridge, async () => {
+      const started = Date.now();
+      await harness.state.refresh();
+      assert.ok(Date.now() - started < 2_500, "the room waits one short grace for Git, not one per caller");
+      assert.ok(harness.rootRoomSnapshot.value, "the root room loaded");
+      assert.equal(harness.selectedSnapshot.value?.access.status, "ready", "the room shows, not an error");
+      assert.equal(harness.repoStatus.value, null, "no folder details yet");
+      answerStatus({ ...repoStatusFixture(), branch: "late-branch" });
+      await flushAsync();
+    });
+    assert.equal(harness.repoStatus.value?.branch, "late-branch", "the late Git status is applied to the same room");
   });
 
   it("keeps live tasks, reasoning and artifacts when a board action refreshes the root room", async () => {

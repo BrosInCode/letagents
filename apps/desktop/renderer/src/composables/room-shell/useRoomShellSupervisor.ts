@@ -21,6 +21,7 @@ import { useSupervisorStateSubscription } from "../../components/desktop/content
 import { desktopIpc } from "../../ipc/index.js";
 import { supervisedAgentsSupported } from "../../domain/supervised-agents-support";
 import type { RoomShellContextOf } from "./context";
+import { safeUserVisibleErrorDetail } from "../../domain/user-visible-error";
 
 /** Supervisor state: snapshots, retirement events, status negotiation, and the entries refresh. */
 export function useRoomShellSupervisorActions(context: unknown) {
@@ -294,7 +295,7 @@ export function useRoomShellSupervisorActions(context: unknown) {
           .then((entries) => ({ ok: true as const, entries }))
           .catch((error: unknown) => ({
             ok: false as const,
-            error: error instanceof Error ? error.message : "Supervisor daemon unavailable.",
+            error: safeUserVisibleErrorDetail(error, "Supervisor daemon unavailable."),
           }))
         : Promise.resolve({ ok: true as const, entries: supervisorEntries.value }),
       pollSupervisor || !supervisorStatus.value

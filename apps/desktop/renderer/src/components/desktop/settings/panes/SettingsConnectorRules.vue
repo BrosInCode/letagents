@@ -173,6 +173,7 @@ import {
   type RuleDraft,
 } from "../connector-rules";
 import type { SettingsFeedback } from "../types";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 const props = defineProps<{ connection: TrackerConnectionView; rulesApi?: import("../../../../../../../../shared/ui/connectors/types").TrackerApi["rules"] }>();
 let live = true;
@@ -188,8 +189,10 @@ const confirmRemoveId = ref<string | null>(null);
 const history = reactive<Record<string, TrackerRuleVersionView[]>>({});
 const draft = ref<RuleDraft | null>(null);
 
+// This pane is also built for the web, so it reads the bridge directly
+// instead of importing the desktop IPC client; `message` cleans the text.
 const api = () => props.rulesApi ?? (window as unknown as { letagentsDesktop: { connectors: { rules: NonNullable<typeof props.rulesApi> } } }).letagentsDesktop.connectors.rules;
-const message = (error: unknown, fallback: string) => error instanceof Error && error.message ? error.message : fallback;
+const message = (error: unknown, fallback: string) => safeUserVisibleErrorDetail(error, fallback);
 const fields = computed(() => draft.value ? ruleFieldsFor(draft.value.event, draft.value.action) : ruleFieldsFor("pull_request", "opened"));
 
 function roomLabel(roomId: string | null): string {

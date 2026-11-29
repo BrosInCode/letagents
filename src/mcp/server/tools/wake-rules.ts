@@ -13,6 +13,17 @@ import { ApiError, apiCall } from "../runtime/api.js";
 import { resolveTaskToolIdentity, resolveTaskToolTarget, taskActorPayload } from "./tasks/context.js";
 import { jsonToolResponse, taskToolError } from "./tasks/response.js";
 import { roomAccessToolResponse } from "../runtime/room-access.js";
+import {
+  armLocalWakeForRule,
+  disarmLocalWake,
+  latestRoomMessageId,
+  localWakeTargetForRuleCall,
+  type LocalWakeAnswer,
+} from "../runtime/local-wake/index.js";
+
+/** What an agent does once its rule is armed for local wake. */
+export const LOCAL_WAKE_ARMED_HOW = "End your turn now. When the rule fires, LetAgents wakes you in this chat with a short "
+  + "\"LetAgents wake\" note; then read the room with wait_for_messages.";
 
 const scope = {
   room_id: z.string().optional().describe("Exact room ID. Defaults to this worker’s room."),
@@ -77,7 +88,7 @@ export function registerWakeRuleTools(server: McpServer): void {
       }).optional().describe("room.message only, instead of webhook: deliver by email. The address is never returned."),
       ...scope,
     },
-    async (input) => {
+    async (input, extra?: { _meta?: unknown }) => {
       try {
         const { target, local } = await roomTarget(input.room_id);
         if (local) return taskToolError(LOCAL_ROOM_NOTE);
@@ -89,13 +100,29 @@ export function registerWakeRuleTools(server: McpServer): void {
           ...(input.email ? { email: input.email } : {}),
         };
         const { identity, agentSession } = await resolveTaskToolIdentity(target, input.agent_session_id);
-        return jsonToolResponse(await roomScopedApiCall<{ rule: WakeRule; created: boolean }>({
+        // Local wake watches from the newest message before the rule exists,
+        // so a rule that fires at once is not missed.
+        const wakeTarget = input.event === "room.message" ? null : localWakeTargetForRuleCall(extra?._meta);
+        const watchRoomId = target.effectiveRoomId || target.roomId;
+        const latest = wakeTarget && "target" in wakeTarget && watchRoomId ? await latestRoomMessageId(watchRoomId) : null;
+        const saved = await roomScopedApiCall<{ rule: WakeRule; created: boolean }>({
           room_id: target.roomId,
           project_id: target.projectId,
           room_path: roomPath(""),
           project_path: roomPath(""),
           options: { method: "POST", body: JSON.stringify({ rule, ...taskActorPayload(identity, agentSession) }) },
-        }));
+        });
+        // Clients woken another way (remote, supervised) get the answer as before.
+        if (!wakeTarget || !saved?.rule || ("quiet" in wakeTarget && wakeTarget.quiet)) return jsonToolResponse(saved);
+        const localWake: LocalWakeAnswer = "target" in wakeTarget
+          ? await armLocalWakeForRule({ rule: saved.rule, target: wakeTarget.target, latest: latest ?? { ok: false } })
+          : { status: "unavailable", reason: wakeTarget.reason };
+        return jsonToolResponse({
+          ...saved,
+          local_wake: localWake.status === "armed"
+            ? { ...localWake, how: LOCAL_WAKE_ARMED_HOW }
+            : localWake,
+        });
       } catch (error) { return toolError(error); }
     },
   );
@@ -128,13 +155,15 @@ export function registerWakeRuleTools(server: McpServer): void {
         const { target, local } = await roomTarget(room_id);
         if (local) return taskToolError(LOCAL_ROOM_NOTE);
         const { identity, agentSession } = await resolveTaskToolIdentity(target, agent_session_id);
-        return jsonToolResponse(await roomScopedApiCall<{ rule: WakeRule }>({
+        const cancelled = await roomScopedApiCall<{ rule: WakeRule }>({
           room_id: target.roomId,
           project_id: target.projectId,
           room_path: roomPath(`/${rule_id}/cancel`),
           project_path: roomPath(`/${rule_id}/cancel`),
           options: { method: "POST", body: JSON.stringify(taskActorPayload(identity, agentSession)) },
-        }));
+        });
+        disarmLocalWake(rule_id);
+        return jsonToolResponse(cancelled);
       } catch (error) { return toolError(error); }
     },
   );
