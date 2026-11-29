@@ -20,6 +20,13 @@
   --app-agent-active: light-dark(#2563eb, #93c5fd);
 }
 
+/* Its confirm cards are dark in both themes, so the main action keeps the
+   light fill the shared .primary-button used to have. */
+.app-agent .primary-button {
+  background: #f5f5f5;
+  color: #09090b;
+}
+
 .desktop-shell:has(.desktop-room-control-rail) .app-agent[data-open="false"][data-state="idle"] {
   pointer-events: none;
   opacity: 0;
