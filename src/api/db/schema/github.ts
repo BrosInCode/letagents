@@ -243,5 +243,14 @@ export const github_room_events = pgTable(
     semantic_id_uq: uniqueIndex("github_room_events_semantic_id_unique")
       .on(table.semantic_id)
       .where(sql`${table.semantic_id} IS NOT NULL`),
+    room_linked_task_order_idx: index("github_room_events_room_linked_task_order_idx")
+      .on(table.room_id, table.linked_task_id, table.event_order_at.desc(), table.id)
+      .where(sql`${table.linked_task_id} IS NOT NULL AND ${table.event_type} <> 'tracker_ticket'`),
+    room_object_url_order_idx: index("github_room_events_room_object_url_order_idx")
+      .on(table.room_id, table.github_object_url, table.event_order_at.desc(), table.id)
+      .where(sql`${table.github_object_url} IS NOT NULL AND ${table.event_type} <> 'tracker_ticket'`),
+    room_null_url_order_idx: index("github_room_events_room_null_url_order_idx")
+      .on(table.room_id, table.event_order_at.desc(), table.id)
+      .where(sql`${table.github_object_url} IS NULL AND ${table.event_type} <> 'tracker_ticket'`),
   })
 );
