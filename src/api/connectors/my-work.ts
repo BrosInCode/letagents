@@ -21,6 +21,7 @@ import {
   type TrackerProvider,
 } from "../../../shared/ticket-connectors.mjs";
 import { getAccountRoomsForAccount } from "../account-room-membership/list.js";
+import { getAgentAvatars } from "../db/auth/agent-identities.js";
 import { db } from "../db/client.js";
 import { getTasksGitHubArtifactStatus } from "../db/github/artifact-status.js";
 import { visibleMessageCondition } from "../db/messages/visibility.js";
@@ -550,9 +551,10 @@ async function buildCards(
 ): Promise<MyWorkCard[]> {
   if (!rows.length) return [];
   const pageRoomIds = [...new Set(rows.map((row) => row.room_id))];
-  const [presence, mentions] = await Promise.all([
+  const [presence, mentions, avatars] = await Promise.all([
     readTaskAgents(rows),
     readMentions(rows),
+    getAgentAvatars(rows.map((row) => row.assignee_agent_key)),
     fillRequestCache(cache, rows, login),
   ]);
   const prStatus = cache.prStatus;
@@ -597,6 +599,7 @@ async function buildCards(
         status: agentPresence?.status ?? null,
         status_text: agentPresence?.status_text ?? null,
         last_heartbeat_at: agentPresence?.last_heartbeat_at ?? null,
+        avatar: (row.assignee_agent_key && avatars.get(row.assignee_agent_key)) || null,
       } : null,
       threads: { count: mention?.count ?? 0, last_activity_at: mention?.last_activity_at ?? null },
       pull_requests: pullRequests,

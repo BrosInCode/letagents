@@ -18,6 +18,7 @@ import {
   EXIT_SETTLEMENT_BOUNDS,
   ProviderTerminalCoordinator,
   type ProviderTerminalPorts,
+  CONFIGURATION_RESTART_GRACE_MS,
 } from "../provider-terminal-coordinator.js";
 import {
   RuntimeConfigurationApplyCoordinator,
@@ -200,6 +201,40 @@ test("configuration apply replaces only the exact idle runtime and leaves revisi
   assert.equal(env.gate.currentControlEpoch("agent-1"), 1);
   assert.deepEqual(env.convergenceLifecycleStates, [false],
     "ordinary convergence resumes only after lifecycle exclusion is released");
+});
+
+test("a settings apply is in progress from the moment it takes delivery over until it ends", async () => {
+  const seen: Record<string, boolean> = {};
+  const env = applyHarness({});
+  const reserve = env.options.delivery!.reserveIdle;
+  env.options.delivery = { reserveIdle: async (entryId) => {
+    seen.duringReserve = env.coordinator.applyingConfiguration(entryId);
+    return reserve(entryId);
+  } };
+  const replace = env.options.terminals.replaceConfiguration;
+  env.options.terminals.replaceConfiguration = async (exact, stop) => {
+    seen.beforeReplacement = env.coordinator.applyingConfiguration("agent-1");
+    return replace(exact, stop);
+  };
+  assert.equal(env.coordinator.applyingConfiguration("agent-1"), false);
+  assert.deepEqual(await env.coordinator.apply({
+    entryId: "agent-1", daemonGeneration: 7, expectedConfigurationRevision: 2,
+  }), { outcome: "restarting" });
+  assert.deepEqual(seen, { duringReserve: true, beforeReplacement: true });
+  assert.equal(env.coordinator.applyingConfiguration("agent-1"), false, "after success the terminal coordinator's rule covers it");
+});
+
+test("a settings apply that gives up without replacing the runtime is no longer in progress", async () => {
+  const busy = applyHarness({ stopIfIdle: async () => false });
+  assert.deepEqual(await busy.coordinator.apply({
+    entryId: "agent-1", daemonGeneration: 7, expectedConfigurationRevision: 2,
+  }), { outcome: "busy_active_turn" });
+  assert.equal(busy.coordinator.applyingConfiguration("agent-1"), false);
+  const conflict = applyHarness({});
+  assert.deepEqual(await conflict.coordinator.apply({
+    entryId: "agent-1", daemonGeneration: 7, expectedConfigurationRevision: 9,
+  }), { outcome: "conflict" });
+  assert.equal(conflict.coordinator.applyingConfiguration("agent-1"), false);
 });
 
 /** An apply harness whose saved configuration is the applied one, with a record that blocks delivery unless told otherwise. */
@@ -496,6 +531,62 @@ test("intentional replacement classifies an onExit/stop-result race exactly once
   }]);
   assert.equal(convergenceRequests, 0,
     "the apply owner releases lifecycle exclusion before requesting successor convergence");
+});
+
+test("a restart for new settings is shown as progress only for a bounded time, and never hides a later failure", async () => {
+  const liveHandles = new Map([["agent-1", handle]]);
+  const entry = manifestEntry();
+  let now = Date.parse("2026-09-02T00:00:00.000Z");
+  const coordinator = new ProviderTerminalCoordinator({
+    authority: terminalAuthority,
+    settleRuntimeApprovals: async () => {},
+    currentDaemonGeneration: () => 7,
+    nowMs: () => now,
+    liveHandles,
+    manifest: { getEntry: async () => entry, load: async () => ({ entries: [entry] }) },
+    durability: {
+      getAttempt: async () => ({ execution_generations: [{
+        execution_generation_id: "generation-1", actor: "daemon-provider", generation: 7, terminal: null }] }) as never,
+      recordTerminal: async () => ({}) as never,
+      releaseTerminalExecutionFence: async () => {},
+    },
+    runtimeCustody: { deletePendingResumeBinding: () => {} },
+    streams: {
+      remove: () => liveHandles.delete("agent-1"),
+      isLatestInstallation: () => true,
+    },
+    delivery: { start: async () => {} },
+    serializeEntry: async (_entryId, operation) => operation(),
+    serializeManifest: async operation => operation(),
+    transitionOnce: async () => {},
+    requestConvergence: () => {},
+    diagnostic: () => {},
+  });
+  const view = (observed_state: string) => ({ id: "agent-1", observed_state });
+  const replace = async () => {
+    const own = { ...installation, nonce: Symbol("installation"), handle: { ...handle } };
+    liveHandles.set("agent-1", own.handle);
+    await coordinator.replaceConfiguration(own, async () => {
+      await coordinator.handleTerminal(own, terminal);
+      return terminal;
+    });
+  };
+  assert.equal(coordinator.configurationRestarting(view("recovering")), false, "no restart was asked for");
+  await replace();
+  now += 1_000;
+  assert.equal(coordinator.configurationRestarting(view("recovering")), true, "within the bound it is progress");
+  now += CONFIGURATION_RESTART_GRACE_MS;
+  assert.equal(coordinator.configurationRestarting(view("recovering")), false, "a resume that hangs shows the real state");
+
+  now += 3_600_000;
+  await replace();
+  now += CONFIGURATION_RESTART_GRACE_MS + 1;
+  assert.equal(coordinator.configurationRestarting(view("recovering")), false,
+    "nothing read the record in between: a later crash is still not hidden by the old restart");
+  await replace();
+  assert.equal(coordinator.configurationRestarting(view("idle")), false, "the new runtime took over: the restart is over");
+  now += 1_000;
+  assert.equal(coordinator.configurationRestarting(view("recovering")), false, "a crash after the restart is a real failure");
 });
 
 for (const ending of ["a crash", "a planned replacement", "a settlement that loses its installation"] as const) test(`an entry reports that its exit is being settled until ${ending} is recorded, and a pass that was turned away is converged again`, async () => {

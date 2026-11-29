@@ -13,6 +13,7 @@ export type RoomAgentLiveHandle = {
 };
 
 /** What an owner reads while the daemon is still going to get the agent past a gap in its record by itself. */
+export const CONFIGURATION_RESTART_DETAIL = "The agent is restarting to apply its new settings. Messages wait until it is ready.";
 export const RECORD_RESTART_PENDING_DETAIL = "Part of this agent's activity record is missing. LetAgents restarts the agent when it is idle and continues with a new record; messages wait until then.";
 
 export type RoomAgentIngressHealth = {
@@ -43,6 +44,11 @@ export type RoomAgentStateProjectionInput = {
    * does, in words for the owner.
    */
   recordRecovery?: string | null;
+  /**
+   * The owner asked for this restart (new settings): the runtime is being
+   * replaced on purpose. Delivery waits like any start still being verified.
+   */
+  configurationRestarting?: boolean;
   ingressHealth: RoomAgentIngressHealth | null;
   continuationRepair: Pick<ProviderContinuationRepair, "inbox_item_id" | "phase"> | null;
   receipts: readonly SupervisedInboxReceiptProjection[];
@@ -130,16 +136,32 @@ export function projectRoomAgentManifestEntry(
   const blocked = receipts.find((receipt) => receipt.receipt_state === "blocked") ?? null;
   const hasCurrentBinding = bindingMatchesCurrentGeneration;
   const waitingForDesktopGrant = !currentHostGrantAvailable;
-  const admissionHeld = entry.desired_state === "running"
-    && ["starting", "recovering", "working", "idle"].includes(entry.observed_state)
-    && (input.lifecycleAdmission === "pending" || input.lifecycleAdmission === "unavailable");
+  const runningStates = ["starting", "recovering", "working", "idle"];
+  // The owner asked for this restart: it is progress, whatever the old or new runtime's evidence says.
+  const settingsRestart = input.configurationRestarting === true
+    && entry.desired_state === "running"
+    && runningStates.includes(entry.observed_state)
+    && input.lifecycleAdmission !== "ready";
+  // Settings apply stops the room ingress before the new runtime is
+  // registered. The old runtime still reports ready, so admission is not
+  // held, but the stopped ingress is part of the restart the owner asked for.
+  const settingsIngressStop = input.configurationRestarting === true
+    && !settingsRestart
+    && entry.desired_state === "running"
+    && runningStates.includes(entry.observed_state)
+    && input.ingressHealth?.state === "stopped";
+  const admissionHeld = settingsRestart || (entry.desired_state === "running"
+    && runningStates.includes(entry.observed_state)
+    && (input.lifecycleAdmission === "pending" || input.lifecycleAdmission === "unavailable"));
   // A record the daemon is about to get past by itself holds delivery like a
   // start that is still being verified: it is not yet a matter for the owner.
-  const admission = input.lifecycleAdmission === "unavailable" && input.recordRecovery === null ? "pending" : input.lifecycleAdmission;
-  const admissionDetail = input.lifecycleAdmission !== "unavailable"
-    ? "Waiting for verified agent readiness evidence before delivery can start."
-    : input.recordRecovery === null ? RECORD_RESTART_PENDING_DETAIL
-      : input.recordRecovery ?? "The agent's readiness evidence is unavailable. Delivery is blocked until recovery is verified.";
+  const admission = settingsRestart ? "pending"
+    : input.lifecycleAdmission === "unavailable" && input.recordRecovery === null ? "pending" : input.lifecycleAdmission;
+  const admissionDetail = settingsRestart ? CONFIGURATION_RESTART_DETAIL
+    : input.lifecycleAdmission !== "unavailable"
+      ? "Waiting for verified agent readiness evidence before delivery can start."
+      : input.recordRecovery === null ? RECORD_RESTART_PENDING_DETAIL
+        : input.recordRecovery ?? "The agent's readiness evidence is unavailable. Delivery is blocked until recovery is verified.";
   const inbox = activeContinuationRepair
       ? {
           state: "restoring_conversation" as const,
@@ -185,7 +207,13 @@ export function projectRoomAgentManifestEntry(
                 detail: null,
               };
   const hasLiveDeliveryOwner = hasExactRoomAgentDeliveryOwner(input);
-  const connection = admissionHeld
+  const connection = settingsIngressStop && hasLiveDeliveryOwner
+    ? {
+        state: "reconnecting" as const,
+        observed_at: entry.native_liveness?.observed_at ?? null,
+        detail: CONFIGURATION_RESTART_DETAIL,
+      }
+    : admissionHeld
     ? {
         state: admission === "pending" ? "reconnecting" as const : "disconnected" as const,
         observed_at: entry.native_liveness?.observed_at ?? null,
@@ -220,7 +248,13 @@ export function projectRoomAgentManifestEntry(
     && ingressHealth.execution_generation_id === entry.provider_ref?.execution_generation_id,
   );
   const hasLiveIngressOwner = Boolean(hasCurrentBinding && credentialAvailable && ingressMatches);
-  const ingress = admissionHeld
+  const ingress = settingsIngressStop && hasLiveIngressOwner
+    ? {
+        state: "starting" as const,
+        observed_at: entry.native_liveness?.observed_at ?? null,
+        detail: CONFIGURATION_RESTART_DETAIL,
+      }
+    : admissionHeld
     ? {
         state: admission === "unavailable" ? "blocked" as const : "starting" as const,
         observed_at: entry.native_liveness?.observed_at ?? null,

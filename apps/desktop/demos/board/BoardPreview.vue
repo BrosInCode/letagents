@@ -23,6 +23,8 @@
 import { ref, toRaw } from "vue";
 import type { DesktopApi, DesktopTaskSummary, DesktopAgentPresence, DesktopBoardGovernanceSnapshot, WorkerSnapshot } from "../../electron/ipc-types";
 import RoomBoardView from "../../renderer/src/components/desktop/content/RoomBoardView.vue";
+import { formatDesktopIpcError, type DesktopIpcErrorInfo } from "../../electron/ipc-error";
+import { defaultBoardPlanning } from "../../../../shared/board-planning.mjs";
 
 const params = new URLSearchParams(location.search);
 const light = ref(params.get("theme") === "light");
@@ -84,12 +86,19 @@ function updateTask(updated: DesktopTaskSummary) {
 function checkConnection() {
   if (params.has("error")) throw new Error("The room could not be reached.");
 }
+/** A refusal as the window receives it from main: Electron's prefix, then the shared header. */
+function ipcRefusal(channel: string, info: Omit<DesktopIpcErrorInfo, "reason">): Error {
+  return new Error(`Error invoking remote method '${channel}': ${formatDesktopIpcError({ ...info, reason: null })}`);
+}
+const planning = { revision: 1, document: defaultBoardPlanning() };
 // This dev-only fixture exercises the production UI without writing to a real room.
 const room: Partial<DesktopApi["room"]> = {
   async updateTask(_room, id, input) {
     if (params.has("slow")) await new Promise(resolve => setTimeout(resolve, 2000));
     checkConnection();
-    return { task: { ...tasks.value.find(task => task.id === id)!, ...input, updatedAt: now } };
+    const updated = { ...tasks.value.find(task => task.id === id)!, ...input, updatedAt: now };
+    updateTask(updated);
+    return { task: updated };
   },
   async addTask(_room, input) {
     checkConnection();
@@ -98,7 +107,9 @@ const room: Partial<DesktopApi["room"]> = {
   async updateTaskLease(_room, id, input) {
     checkConnection();
     const current = tasks.value.find(task => task.id === id)!;
-    return { task: { ...current, activeLeases: current.activeLeases.filter(lease => lease.id !== input.lease_id) } };
+    const updated = { ...current, activeLeases: current.activeLeases.filter(lease => lease.id !== input.lease_id) };
+    updateTask(updated);
+    return { task: updated };
   },
   async updateTaskReviewLease(_room, id, input) {
     checkConnection();
@@ -109,7 +120,9 @@ const room: Partial<DesktopApi["room"]> = {
       agentKey: input.target_actor_key || null, agentSessionId: input.target_agent_session_id || null,
       status: "active", updatedAt: now,
     });
-    return { task: { ...current, activeLeases: leases } };
+    const updated = { ...current, activeLeases: leases };
+    updateTask(updated);
+    return { task: updated };
   },
   async runTaskWorkerAction(_room, id, input) {
     checkConnection();
@@ -130,6 +143,40 @@ const room: Partial<DesktopApi["room"]> = {
       agentKey: "DawnRidge", agentSessionId: "session_DawnRidge", status: "active", updatedAt: now,
     });
     return { task: { ...current, activeLeases: leases } };
+  },
+  // The server's delete rules (src/api/db/content-deletion.ts). `?refuse-delete`
+  // refuses the last step, to show what the dialog says after a partial delete.
+  async deleteContent(_room, input) {
+    checkConnection();
+    const channel = "desktop:room:delete-content";
+    const current = tasks.value.find(task => task.id === input.id);
+    if (!current) throw ipcRefusal(channel, { code: "not_found", status: 404, message: "Task not found." });
+    if (["assigned", "in_progress", "in_review", "blocked"].includes(current.status)) {
+      throw ipcRefusal(channel, { code: "conflict", status: 409, message: "Cancel the task before deleting it." });
+    }
+    if (current.activeLeases.length) {
+      throw ipcRefusal(channel, { code: "conflict", status: 409, message: "Cancel the task and release its active work or review leases before deleting it." });
+    }
+    if (params.has("refuse-delete")) throw ipcRefusal(channel, { code: "forbidden", status: 403, message: "Only room admins can delete tasks." });
+    tasks.value = tasks.value.filter(task => task.id !== input.id);
+  },
+  async getBoardPlanning() {
+    checkConnection();
+    return {
+      roomId: "board-preview", revision: planning.revision, document: structuredClone(toRaw(planning.document)),
+      imported: { sprints: [], tasks: {} }, canEdit: !params.has("readonly"),
+      taskFacts: tasks.value.map(task => ({
+        id: task.id, title: task.title, status: task.status, assignee: task.assignee,
+        assigneeAgentKey: task.assigneeAgentKey, provider: null, prUrl: task.prUrl,
+        externalRef: null, ticketUrl: null, updatedAt: task.updatedAt,
+      })),
+    };
+  },
+  async updateBoardPlanning(_room, input) {
+    checkConnection();
+    planning.revision = input.expectedRevision + 1;
+    planning.document = structuredClone(toRaw(input.document));
+    return room.getBoardPlanning!("board-preview");
   },
   async getBoardGovernance() { checkConnection(); return snapshot(); },
   async setBoardManagerMode(_room, input) {

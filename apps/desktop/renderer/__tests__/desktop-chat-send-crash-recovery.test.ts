@@ -702,8 +702,7 @@ describe("desktop chat send crash recovery (renderer)", () => {
         });
 
         // Wait until saveOutgoingMessage has written the live row to SQLite (still paused before enqueue).
-        await Promise.resolve();
-        await Promise.resolve();
+        await new Promise<void>((resolve) => setImmediate(resolve));
         assert.ok(activeClientId, "active save should have started");
 
         // Hydrate while the live send is still in saveOutgoingMessage:
@@ -719,8 +718,7 @@ describe("desktop chat send crash recovery (renderer)", () => {
 
         // Release save -> composer clears and sendMessage enters inFlight=true.
         releaseSave();
-        await Promise.resolve();
-        await Promise.resolve();
+        await new Promise<void>((resolve) => setImmediate(resolve));
         await nextTick();
         assert.equal(composerCleared, true);
 

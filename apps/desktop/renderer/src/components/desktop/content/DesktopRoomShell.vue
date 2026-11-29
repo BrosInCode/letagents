@@ -323,7 +323,7 @@
       @action="runAgentInspectorAction"
       @open-reasoning="openReasoningFromAgentDetail"
       @presentation-change="agentInspectorCompact = $event"
-      @work-selected="openAgentInspectorWork"
+      @work-selected="openAgentInspectorWork" @overview-selected="loadAgentInspectorWorkDetail(agentInspectorWorkSourceMessageId, true, false, true)"
       @work-retry="loadAgentInspectorWorkDetail(agentInspectorWorkSourceMessageId, true)"
       @work-source-select="selectAgentInspectorWorkSource"
       @reveal-message="revealAgentInspectorWorkMessage"
@@ -351,13 +351,13 @@
       :repo-root-path="managedAgentRepoRootPath"
       :repo-status="managedAgentRepoStatus"
       :initial-provider-id="addAgentInitialProviderId"
-      :initial-section="addAgentInitialSection"
+      :initial-section="addAgentInitialSection" :held-names="addAgentHeldNames"
       @close="closeAddAgentModal"
       @launch-saved="handleFullAgentSaved"
       @choose-worktree="openAgentWorktree"
     />
     <AddAgentUnavailableModal v-else :open="addAgentModalOpen" @close="closeAddAgentModal" />
-    <RoomGuidedTour ref="roomGuide" />
+    <RoomGuidedTour ref="roomGuide" :room-identifier="room.identifier" :room-loading="roomLoading" :viewer-name="viewerName" />
   </section>
 </template>
 
@@ -541,7 +541,7 @@ const {
 
 const {
   githubEventsAvailable,
-  managedAgentRepoStatus, managedAgentRepoRootPath, roomParticipants, localAgentWork,
+  managedAgentRepoStatus, managedAgentRepoRootPath, roomParticipants, localAgentWork, addAgentHeldNames,
 } = Object.assign(app, useRoomShellParticipants(app));
 
 // The room's own agents' background commands: the activity strip and the Live tab show them and stop them.

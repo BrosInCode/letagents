@@ -12,6 +12,7 @@ import { compactPerson } from "./formatters";
 import { reviewLeases, shouldShowReviewPanel, workLease } from "./task-state";
 import type { TaskAction, TaskLease } from "./types";
 import { desktopIpc } from "../../../../ipc/index.js";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 interface RoomBoardControllerProps {
   roomIdentifier: string;
@@ -218,7 +219,7 @@ export function useRoomBoardController(
       emit("refresh-room");
       return true;
     } catch (error) {
-      if (request === requestVersion) errorMessage.value = error instanceof Error ? error.message : "Task update failed.";
+      if (request === requestVersion) errorMessage.value = safeUserVisibleErrorDetail(error, "Task update failed.");
       return false;
     } finally {
       if (request === requestVersion) busyAction.value = null;

@@ -8,6 +8,7 @@ import { setMcpClientNameSource } from "./server/runtime/identity/config.js";
 import { LETAGENTS_RUNTIME_CONTRACT_ARG, letAgentsRuntimeContract } from "./server/runtime-contract.js";
 import { createLetAgentsMcpServer } from "./server/letagents-server.js";
 import { pinAttachmentWorkingFolder } from "./server/runtime/message-attachments.js";
+import { enableLocalWakeForStdioProcess, stopLocalWake } from "./server/runtime/local-wake/index.js";
 
 const CLIENT_INITIALIZE_WAIT_MS = 5_000;
 
@@ -19,6 +20,8 @@ async function main() {
   const profile = executionProfile();
   // Before any agent call: file attachments never follow a later change to this folder.
   pinAttachmentWorkingFolder();
+  // This process runs inside the agent's chat app, so it may wake that chat.
+  enableLocalWakeForStdioProcess();
   const supervisedProvider = process.env.LETAGENTS_SUPERVISOR_PROVIDER?.trim() || null;
   // The stdio binding. The API's remote endpoint builds the same server object.
   const server = createLetAgentsMcpServer({ profile, supervisedProvider, remote: false });
@@ -49,6 +52,7 @@ let exiting = false;
 function exit(): void {
   if (exiting) return;
   exiting = true;
+  stopLocalWake();
   shutdownRuntime();
   void announceProcessExit().finally(() => process.exit(0));
 }

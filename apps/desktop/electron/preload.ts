@@ -250,6 +250,8 @@ const api: DesktopApi = {
       ipcRenderer.invoke("desktop:room:get-task-ticket", roomIdentifier, taskId),
     getMyWork: (query) => ipcRenderer.invoke("desktop:room:my-work", query ?? {}),
     askMyWorkNeedsMe: (roomId, taskId) => ipcRenderer.invoke("desktop:room:my-work-needs-me", roomId, taskId),
+    getMyWorkLocalSessions: () => ipcRenderer.invoke("desktop:my-work:local-sessions"),
+    openMyWorkLocalSession: (provider, id) => ipcRenderer.invoke("desktop:my-work:open-session", provider, id),
     decideTaskJevLink: (roomIdentifier, taskId, prUrl, decision) =>
       ipcRenderer.invoke("desktop:room:decide-task-jev-link", roomIdentifier, taskId, prUrl, decision),
     listTrackerFilters: (roomIdentifier: string) =>
@@ -568,6 +570,19 @@ const api: DesktopApi = {
       ipcRenderer.invoke("desktop:workers:run-agent-provider-preflight", providerId, input),
     runAgentProviderSetup: (providerId, input) =>
       ipcRenderer.invoke("desktop:workers:run-agent-provider-setup", providerId, input),
+    startProviderSignIn: (providerId) =>
+      ipcRenderer.invoke("desktop:workers:start-provider-sign-in", providerId),
+    submitProviderSignInCode: (providerId, code) =>
+      ipcRenderer.invoke("desktop:workers:submit-provider-sign-in-code", providerId, code),
+    cancelProviderSignIn: (providerId) =>
+      ipcRenderer.invoke("desktop:workers:cancel-provider-sign-in", providerId),
+    onProviderSignInUpdate: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, payload: Parameters<typeof callback>[0]) => callback(payload);
+      ipcRenderer.on("desktop:workers:provider-sign-in-update", listener);
+      return () => {
+        ipcRenderer.off("desktop:workers:provider-sign-in-update", listener);
+      };
+    },
   },
   maintenance: process.platform === "darwin" || process.platform === "win32" ? {
     getStatus: () => ipcRenderer.invoke("desktop:maintenance:status"),

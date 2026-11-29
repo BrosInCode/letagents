@@ -14,6 +14,7 @@ import {
 } from "../../domain/sidebar-room-selection";
 import { applySidebarRoomOrder } from "../../domain/sidebar-room-order";
 import type { AppContextOf } from "./context";
+import { safeUserVisibleErrorDetail } from "../../domain/user-visible-error";
 
 /** Sidebar entry selection, multi-select, and batch room actions. */
 export function useAppSidebarSelection(context: unknown) {
@@ -183,9 +184,7 @@ export function useAppSidebarSelection(context: unknown) {
         : await app.batchHideSidebarRooms(targets);
     } catch (caught) {
       sidebarBatchActionBusy.value = null;
-      sidebarBatchDialogError.value = caught instanceof Error
-        ? caught.message
-        : `The selected rooms could not be ${action === "conclude" ? "concluded" : "hidden"}.`;
+      sidebarBatchDialogError.value = safeUserVisibleErrorDetail(caught, `The selected rooms could not be ${action === "conclude" ? "concluded" : "hidden"}.`);
       return;
     }
     sidebarBatchActionBusy.value = null;
@@ -287,7 +286,7 @@ export function useAppSidebarEntries(context: unknown) {
     selectedSnapshot, sidebarRoomIdentifiers, sidebarRoomOrder, sidebarSelectedEntryIds,
     sidebarSelectionActive, withRoomUnreadState,
   } = app;
-  const { roomCounts: unreadRoomCounts, refresh: refreshUnreadCounts } = useDesktopUnreadCounts({
+  const { roomCounts: unreadRoomCounts, roomMentionCounts: unreadRoomMentionCounts, refresh: refreshUnreadCounts } = useDesktopUnreadCounts({
     account: computed(() => authStatus.value?.authenticated ? authStatus.value.account : null),
     rooms: computed(() => flattenSidebarRoomEntries(projectEntries.value).flatMap((entry) =>
       entry.roomIdentifier ? [{
@@ -314,7 +313,7 @@ export function useAppSidebarEntries(context: unknown) {
     },
     legacyReadMarkers: () => (app as { legacyReadMarkers?: { value: Record<string, string> } }).legacyReadMarkers?.value ?? {},
   });
-  Object.assign(app, { unreadRoomCounts, refreshUnreadCounts });
+  Object.assign(app, { unreadRoomCounts, unreadRoomMentionCounts, refreshUnreadCounts });
 
   const sidebarProjectEntries = computed(() =>
     applySidebarRoomOrder(companyProjectGroups(projectEntries.value, app.company.activeId.value, app.company.rooms.value).map((project) => ({
@@ -362,7 +361,7 @@ export function useAppSidebarEntries(context: unknown) {
     }
   );
   return {
-    unreadRoomCounts, refreshUnreadCounts, sidebarProjectEntries, sidebarSelectedEntries,
+    unreadRoomCounts, unreadRoomMentionCounts, refreshUnreadCounts, sidebarProjectEntries, sidebarSelectedEntries,
     selectedRoomRenderKey, selectedRoomStorage,
   };
 }

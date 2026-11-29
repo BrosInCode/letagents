@@ -146,6 +146,7 @@ test("zero-connector mode lists native cards assigned to me or my agent", option
   assert.deepEqual(page.cards[0]!.agent, {
     provider: "claude", label: "MapleRidge", agent_key: "agent:maple", display_name: "MapleRidge", status: "working",
     status_text: "Running the proration tests", last_heartbeat_at: page.cards[0]!.agent!.last_heartbeat_at,
+    avatar: null,
   });
 
   assert.equal(page.cards[1]!.agent!.provider, null, "human assignee does not receive an agent provider");
@@ -158,7 +159,7 @@ test("zero-connector mode lists native cards assigned to me or my agent", option
   const retired = await myWork!.listMyWork({ accountId: me.id, login: me.login });
   assert.deepEqual(retired.cards[0]!.agent, {
     provider: "claude", label: "MapleRidge", agent_key: "agent:maple", display_name: null,
-    status: null, status_text: null, last_heartbeat_at: null,
+    status: null, status_text: null, last_heartbeat_at: null, avatar: null,
   }, "retired agent keeps its saved provider without fabricating presence");
 
   // Paging: one card a page, newest first, then nothing.

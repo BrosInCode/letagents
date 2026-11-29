@@ -38,6 +38,7 @@ import type { DesktopRoomAgentWork } from '../../../../../../electron/ipc-types'
 import { readableContributionText } from '../../../../../../../../shared/contribution-text.mjs';
 import { contributionChanges } from '../../../../domain/room-contributions';
 import { renderMarkdown } from '../../../../../../../../shared/ui/markdown/markdown';
+import { desktopIpc } from "../../../../ipc/index.js";
 const props = defineProps<{ work: DesktopRoomAgentWork; fileReviews?: boolean }>();
 const emit = defineEmits<{ 'review-file': [path: string] }>();
 const changes = computed(() => contributionChanges(props.work));
@@ -87,7 +88,7 @@ watch(() => [props.work.roomId, props.work.agentKey, props.work.sourceMessageId,
   try {
     const paths = files.value.map(file => file.path);
     if (!paths.length) return;
-    const result = await window.letagentsDesktop?.app.resolveWorkspaceFiles?.(request(paths));
+    const result = await desktopIpc.app?.resolveWorkspaceFiles?.(request(paths));
     if (current) links.value = Object.fromEntries((result ?? []).map(link => [link.path, link.kind]));
   } catch { /* A filename remains useful without a destination. */ }
 }, { immediate: true });
@@ -104,7 +105,7 @@ async function openInlineFile(event: MouseEvent) {
 async function open(path: string, sourceButton: EventTarget | null) {
   if (opening.value) return;
   opening.value = path; error.value = '';
-  try { await window.letagentsDesktop?.app.openWorkspaceFile?.(request([path])); }
+  try { await desktopIpc.app?.openWorkspaceFile?.(request([path])); }
   catch {
     const focused = sourceButton && document.activeElement === sourceButton;
     error.value = 'File no longer available';

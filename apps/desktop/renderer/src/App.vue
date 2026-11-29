@@ -1,44 +1,46 @@
 <template>
+  <!--
+    Start-up: one ink scene from the first frame, over the splash and the first room
+    load, until the room (or its answer: sign-in, onboarding, an error) is ready.
+  -->
+  <Transition
+    name="room-arrival"
+    @before-leave="roomLoaderHandOff.beforeLeave"
+    @after-leave="roomLoaderHandOff.afterLeave"
+  >
+    <FirstLoadVeil v-if="firstLoadVeil" :label="selectedRoomInfo.displayName || selectedRoomInfo.name || 'LetAgents'" />
+  </Transition>
   <FirstRunSplashView v-if="showFirstRunSplash" />
 
   <main
     v-if="!showFirstRunSplash && (showFirstRunGate || (roomArrival && !showSignedOutGate))"
     class="desktop-onboarding-shell"
-    :data-cinematic="firstRunStage === 'welcome' || firstRunStage === 'github'"
+    :data-cinematic="showFirstRunGate"
     :data-room-arrival="showFirstRunGate ? null : roomArrival"
     :inert="!showFirstRunGate"
     :style="[roomTheme.css.value, { '--arrival-sidebar-edge': arrivalSidebarEdge }]"
     data-testid="desktop-first-run-onboarding"
   >
-    <FirstRunOnboardingView
-      :stage="firstRunStage"
-      :company-step="companyStep"
-      :invited-company-id="pendingCompanyInvite"
-      :company-name="company.selected.value?.login"
-      :rooms="firstRunRoomChoices"
-      :save-company-theme="canSetCompanyTheme ? company.changeTheme : undefined"
-      @choose-organization="chooseOnboardingCompany"
-      @retry-organizations="company.refresh"
-      @open-company-github="company.openOnGitHub"
+    <!-- First run: the welcome signs in; owners make their company theirs; the first agent and room are set up. -->
+    <OnboardingFlow
       :auth-status="authStatus"
-      :busy="mcpInstallBusy || authBusy || loading"
       :auth-busy="authBusy || loading"
-      :feedback="firstRunFeedback"
-      :selected-room-identifier="firstRunRoomSelected ? (rootRoomSnapshot?.roomIdentifier || null) : null"
-      :room-needs-github-access="firstRunRoomSelected && rootRoomSnapshot?.access.status === 'auth_required' && !authStatus?.authenticated"
-      @start-setup="startFirstRunSetup"
+      :auth-feedback="firstRunFeedback"
+      :organizations="company.organizations.value"
+      :organizations-status="company.status.value"
+      :organizations-error="company.error.value"
+      :organizations-access="company.status.value === 'github_access_required' ? (company.accessReason.value ?? 'scope') : null"
+      :open-organization-access="() => company.openOnGitHub({ kind: 'allow' })"
+      :refresh-organizations="company.refresh"
+      :selected-company-id="company.activeId.value"
+      :invited-company-id="pendingCompanyInvite"
+      :choose-company="chooseCompanyForOnboarding"
+      :save-company-theme="company.changeTheme"
       @start-auth="startAuthFlow"
-      @open-verification="openVerification"
-      @poll-auth="pollAuthFlow"
       @cancel-auth="cancelAuthFlow"
-      @sign-out="signOut"
-      @continue-to-room="openOnboardingCompanyStep"
-      @continue-theme="continueToRoomConfirmation"
-      @connect-room-auth="startFirstRunRoomAuth"
-      @choose-room="openOnboardingRoom"
-      @new-room="openOnboardingNewRoom"
-      @back="goBackFirstRun"
-      @finish="finishFirstRunOnboarding()"
+      @open-verification="openVerification"
+      :open-room="openOnboardingRoom"
+      :finish="finishOnboardingWithoutRoom"
     />
   </main>
 
@@ -65,8 +67,9 @@
     :data-sidebar-resizing="isSidebarResizing"
     :style="[desktopShellStyle, roomTheme.css.value]"
     :data-room-theme="roomTheme.effective.value"
-    :inert="roomArrival === 'waiting'"
+    :inert="roomArrival === 'waiting' || firstLoadVeil"
     data-testid="desktop-shell"
+    data-app-texture
   >
     <Transition name="desktop-sidebar">
       <div
@@ -172,7 +175,7 @@
         @refresh="refresh"
       />
 
-      <PrivateMessages v-if="authStatus?.authenticated && authStatus.account" v-show="!showCompanyHome && activeEntry.type === 'messages'" :key="authStatus.account.id" :api="desktopIpc.conversations" :account-id="authStatus.account.id" :active="!showCompanyHome && activeEntry.type === 'messages'" :open-conversation-id="openConversationId" :open-conversation-nonce="openConversationNonce" @unread="messagesUnread = $event">
+      <PrivateMessages v-if="authStatus?.authenticated && authStatus.account" v-show="!showCompanyHome && activeEntry.type === 'messages'" :key="authStatus.account.id" :api="desktopIpc.conversations" :account-id="authStatus.account.id" :active="!showCompanyHome && activeEntry.type === 'messages'" :open-conversation-id="openConversationId" :open-conversation-nonce="openConversationNonce" @unread="messagesUnread = $event" @incoming="alertForIncomingConversation">
         <template v-if="activeEntry.type === 'messages' && sidebarMode === 'hidden'" #navigation>
           <button class="ghost-button sidebar-reveal-button" type="button" aria-label="Show sidebar" title="Show sidebar" data-testid="sidebar-reveal-button" @click="cycleSidebar">
             <svg class="sidebar-toggle-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -181,6 +184,7 @@
               <path d="m7.5 7.5 2.5 2.5-2.5 2.5" />
             </svg>
           </button>
+          <HistoryArrows />
         </template>
       </PrivateMessages>
       <CompanyHome
@@ -196,22 +200,30 @@
         @retry="company.refresh"
         @open-github="company.openOnGitHub"
       />
-      <AuthOnboardingView
-        v-if="!showCompanyHome && activeEntry.type === 'room' && selectedNeedsAccess"
-        :sidebar-mode="sidebarMode"
-        :access="selectedAccess"
-        :auth-status="authStatus"
-        :busy="authBusy || loading"
-        :feedback="authFeedback"
-        :snapshot-pending="authSnapshotPending"
-        :room-label="selectedRoomInfo.displayName || selectedRoomInfo.name"
-        @start-auth="startAuthFlow"
-        @open-verification="openVerification"
-        @poll-auth="pollAuthFlow"
-        @refresh-room="refresh"
-        @sign-out="signOut"
-        @cycle-sidebar="cycleSidebar"
-      />
+      <!-- The room arriving: this screen fades out over it (room-loader-handoff.ts). -->
+      <Transition
+        :name="roomShellShown ? 'room-arrival' : 'room-depart'"
+        @before-leave="roomLoaderHandOff.beforeLeave"
+        @after-leave="roomLoaderHandOff.afterLeave"
+      >
+        <AuthOnboardingView
+          v-if="!showCompanyHome && activeEntry.type === 'room' && selectedNeedsAccess"
+          :sidebar-mode="sidebarMode"
+          :access="selectedAccess"
+          :auth-status="authStatus"
+          :busy="authBusy || loading"
+          :feedback="authFeedback"
+          :snapshot-pending="authSnapshotPending"
+          :ink-loader="!firstLoadVeil"
+          :room-label="selectedRoomInfo.displayName || selectedRoomInfo.name"
+          @start-auth="startAuthFlow"
+          @open-verification="openVerification"
+          @poll-auth="pollAuthFlow"
+          @refresh-room="refresh"
+          @sign-out="signOut"
+          @cycle-sidebar="cycleSidebar"
+        />
+      </Transition>
 
       <!-- KeepAlive keeps the open room while Settings, Inbox or company home hide it.
            It is keyed by the last shown room: with only the inner key, a switch after a same-room
@@ -349,6 +361,7 @@
           <button class="ghost-button sidebar-reveal-button" type="button" aria-label="Show sidebar" title="Show sidebar" data-testid="sidebar-reveal-button" @click="cycleSidebar">
             <svg class="sidebar-toggle-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 3.5h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1Z" /><path d="M12.5 3.5v13" /><path d="m7.5 7.5 2.5 2.5-2.5 2.5" /></svg>
           </button>
+          <HistoryArrows />
         </template>
       </MyWorkView>
 
@@ -492,7 +505,7 @@
 <script setup lang="ts">
 import { roomUnread } from "./composables/roomUnread";
 import PrivateMessages from "../../../../shared/ui/PrivateMessages.vue";
-import { computed, defineAsyncComponent, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch, watchEffect } from "vue";
 import { roomThemeId, type RoomCompanyAppearance } from "../../../../shared/room-themes.mjs";
 import { provideRoomTheme } from "../../../../shared/ui/room-theme";
 import { useKeyWhileShown } from "./composables/useKeyWhileShown";
@@ -513,11 +526,19 @@ import RoomDeletionDialog from "./components/desktop/content/RoomDeletionDialog.
 import DesktopDeviceAuthDialog from "./components/desktop/content/DesktopDeviceAuthDialog.vue";
 import DesktopAppAgent from "./components/desktop/app-agent/DesktopAppAgent.vue";
 import AuthOnboardingView from "./components/desktop/content/AuthOnboardingView.vue";
+import FirstLoadVeil from "./components/desktop/content/FirstLoadVeil.vue";
+import HistoryArrows from "./components/desktop/controls/HistoryArrows.vue";
+import { provideRoomLoaderHandOff } from "./components/desktop/content/room-loader-handoff";
 import { isMembershipRefusal } from "./components/desktop/content/auth-onboarding";
 import DesktopSignedOutView from "./components/desktop/content/DesktopSignedOutView.vue";
 import SettingsView from "./components/desktop/content/SettingsView.vue";
 import CompanyInviteDialog from "./components/desktop/company/CompanyInviteDialog.vue";
-import FirstRunOnboardingView from "./components/desktop/setup/FirstRunOnboardingView.vue";
+import OnboardingFlow from "./components/desktop/onboarding/OnboardingFlow.vue";
+import { useFilmGrainBehind } from "./components/desktop/onboarding/useFilmGrain";
+import { useAppAppearance } from "./composables/useAppAppearance";
+import { useRootStyle } from "./composables/useRootStyle";
+import { useEntryHistory } from "./composables/useEntryHistory";
+import { flattenSidebarRoomEntries } from "./domain/sidebar-room-selection";
 import FirstRunSplashView from "./components/desktop/setup/FirstRunSplashView.vue";
 import { settingsEntry } from "./domain/desktop-navigation";
 import InboxView from "./components/desktop/content/InboxView.vue";
@@ -540,9 +561,11 @@ import { useAppNavigation, useAppRoomContext, useAppSelectionWatchers } from "./
 import { useAppRoomData, useAppRoomManagement, useAppRoomStreamWatchers } from "./composables/app/useAppRoomData";
 import { useAppLifecycle } from "./composables/app/useAppLifecycle";
 import { useAppJoinRequestAlerts } from "./composables/app/useAppJoinRequestAlerts";
+import { useAppConversationAlerts } from "./composables/app/useAppConversationAlerts";
 import { useAppMessageNotifications } from "./composables/app/useAppMessageNotifications";
 import { useAppCompany, useAppCompanyNavigation } from "./composables/app/useAppCompany";
 import { normalizeRoomIdentifier } from "./domain/sidebar-rooms";
+import { markFirstRoomTour } from "./domain/first-room-tour";
 
 const RentMarketplaceView = defineAsyncComponent(
   () => import("./components/desktop/content/RentMarketplaceView.vue"),
@@ -569,7 +592,7 @@ const {
   sidebarBatchDialogError,
 } = Object.assign(app, useAppState());
 const {
-  company, companyStep, companyInvite, pendingCompanyInvite, chooseOnboardingCompany, copyCompanyLink,
+  company, companyStep, companyInvite, pendingCompanyInvite, chooseOnboardingCompany, completeCompanyInvite, copyCompanyLink,
 } = Object.assign(app, useAppCompany(app));
 const {
   openMessages, openMessagesWithPerson, openNeedsYouRoom, openNeedsYou, refreshInbox,
@@ -638,6 +661,7 @@ const {
 } = Object.assign(app, useAppRoomAttention(app));
 
 Object.assign(app, useAppJoinRequestAlerts(app));
+const { alertForIncomingConversation } = Object.assign(app, useAppConversationAlerts(app));
 Object.assign(app, useAppMessageNotifications(app));
 // The settings-section request belongs to one room; another room ignores it.
 function roomSettingsSectionRequestFor(roomIdentifier: string) {
@@ -749,6 +773,11 @@ const roomCompany = computed<RoomCompanyAppearance | null>(() => {
   return company.resolveRoomAppearance(roomAppearance);
 });
 const roomTheme = provideRoomTheme(themeAccountKey, roomCompany);
+// Menus and dialogs moved to <body> follow the theme too.
+useRootStyle(() => roomTheme.css.value);
+// Demo: the onboarding film grain as the app background.
+const appGrain = useFilmGrainBehind();
+useAppAppearance(appGrain);
 // An older API does not return a revision or expose the company theme write route.
 const canSetCompanyTheme = computed(() => company.organizations.value.some(org =>
   org.github_org_id === roomCompany.value?.id && org.setup && org.role === "owner"
@@ -763,6 +792,14 @@ const firstRunRoomChoices = computed(() => company.activeId.value ? company.room
   visibility: null,
 })));
 
+/** The new onboarding's company choice: join (or set up) the company, and finish a company link. */
+async function chooseCompanyForOnboarding(id: string): Promise<boolean> {
+  const invite = pendingCompanyInvite.value;
+  if (!(await company.choose(id))) return false;
+  if (invite === id) await completeCompanyInvite(invite);
+  return true;
+}
+
 function openOnboardingCompanyStep() {
   firstRunStage.value = "organization";
   void app.refreshAccountRooms();
@@ -773,7 +810,17 @@ const roomArrival = ref<"waiting" | "moving" | null>(null);
 const usedRoomFlight = ref(false);
 const arrivalSidebarEdge = ref("0px");
 
-async function openOnboardingRoom(id: string, icon?: HTMLElement) {
+/** Why setup could not close, in the words setup left, else a plain fallback. */
+const onboardingExitError = (fallback: string) => firstRunFeedback.value || fallback;
+
+/** Skip: close setup without a first room. Null once it closed, else why not. */
+async function finishOnboardingWithoutRoom(): Promise<string | null> {
+  await finishFirstRunOnboarding();
+  return !showFirstRunGate.value ? null : onboardingExitError("Couldn’t close setup. Try again.");
+}
+
+/** Open the room setup made and close onboarding. Null once it opened, else why not. */
+async function openOnboardingRoom(id: string, icon?: HTMLElement): Promise<string | null> {
   const flight = prepareFirstRoomFlight(icon, edge => {
     arrivalSidebarEdge.value = `${edge}px`;
     roomArrival.value = "moving";
@@ -786,7 +833,11 @@ async function openOnboardingRoom(id: string, icon?: HTMLElement) {
   if (flight) roomArrival.value = "waiting";
   try {
     const snapshot = await joinRoomCode(id);
-    if (!snapshot || (snapshot.access.status !== "ready" && !isMembershipRefusal(snapshot.access.status))) return;
+    if (!snapshot || (snapshot.access.status !== "ready" && !isMembershipRefusal(snapshot.access.status))) {
+      return onboardingExitError("Couldn’t open your Welcome room. Try again.");
+    }
+    // Only a room that opened gets the tour; the room shell mounts after setup closes below.
+    markFirstRoomTour(id);
     const openedEntryId = activeEntry.value.id;
     const openedRoomId = normalizeRoomIdentifier(snapshot.roomIdentifier);
     await finishFirstRunOnboarding(snapshot, flight && {
@@ -797,6 +848,7 @@ async function openOnboardingRoom(id: string, icon?: HTMLElement) {
           ? entry.id : null;
       }).finally(clearArrival),
     });
+    return !showFirstRunGate.value ? null : onboardingExitError("Couldn’t close setup. Try again.");
   } finally {
     clearArrival();
   }
@@ -811,4 +863,44 @@ function openOnboardingNewRoom(mode: "create" | "join" | "project") {
 const roomShellShown = computed(() =>
   !showCompanyHome.value && activeEntry.value.type === "room" && !selectedNeedsAccess.value);
 const roomShellKeepAliveKey = useKeyWhileShown(roomShellShown, selectedRoomRenderKey);
+const roomLoaderHandOff = provideRoomLoaderHandOff(() => roomShellShown.value);
+// Back and forward through the places opened in this window (the sidebar's ‹ ›, ⌘[ and ⌘]).
+useEntryHistory({
+  activeEntry,
+  // The restored room replaces a placeholder at start-up; that is no step back.
+  recording: () => firstLoadDone.value,
+  open: handleSidebarEntrySelected,
+  // A room that was left or deleted is skipped; other places always exist.
+  resolve: (entry) => entry.type !== "room" ? entry
+    : flattenSidebarRoomEntries(app.projectEntries.value).find((room) => room.id === entry.id)
+      ?? (entry.id === currentParentRoom.value.id ? currentParentRoom.value : null),
+});
+// The first load shows only the ink (FirstLoadVeil) until the room arrives, or
+// until it is answered otherwise (an error, a sign-in step, another page).
+const firstLoadDone = ref(false);
+// Not during the onboarding's flight into the first room: it shows its own arrival.
+const firstLoadVeil = computed(() => !firstLoadDone.value && !roomArrival.value);
+// Sign-in and onboarding are answers too: the veil gives way to their screens.
+watchEffect(() => {
+  if (!firstLoadDone.value && !showFirstRunSplash.value && (showFirstRunGate.value || showSignedOutGate.value)) firstLoadDone.value = true;
+});
+// A very slow start (a cold Git read outside every timeout) must not keep the
+// whole window covered: after 8 s the app shows with its own room loader.
+// The limit starts when the splash ends, so a slow splash never shows its plain mark.
+let firstLoadVeilLimit = 0;
+watch(showFirstRunSplash, (splash) => {
+  if (splash || firstLoadDone.value || firstLoadVeilLimit) return;
+  firstLoadVeilLimit = window.setTimeout(() => { firstLoadDone.value = true; }, 8_000);
+}, { immediate: true });
+watch(firstLoadDone, (done) => { if (done) window.clearTimeout(firstLoadVeilLimit); });
+onBeforeUnmount(() => window.clearTimeout(firstLoadVeilLimit));
+// App's setup runs before the startup load begins: "nothing loading" counts as
+// done only once a load has been seen.
+let firstLoadSeen = false;
+watchEffect(() => {
+  if (firstLoadDone.value) return;
+  const busy = loading.value || authSnapshotPending.value;
+  if (busy) firstLoadSeen = true;
+  if (roomShellShown.value || (firstLoadSeen && !busy)) firstLoadDone.value = true;
+});
 </script>
