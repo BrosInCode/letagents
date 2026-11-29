@@ -104,7 +104,7 @@ export function registerWakeRuleTools(server: McpServer): void {
         // so a rule that fires at once is not missed.
         const wakeTarget = input.event === "room.message" ? null : localWakeTargetForRuleCall(extra?._meta);
         const watchRoomId = target.effectiveRoomId || target.roomId;
-        const cursor = wakeTarget && "target" in wakeTarget && watchRoomId ? await latestRoomMessageId(watchRoomId) : null;
+        const latest = wakeTarget && "target" in wakeTarget && watchRoomId ? await latestRoomMessageId(watchRoomId) : null;
         const saved = await roomScopedApiCall<{ rule: WakeRule; created: boolean }>({
           room_id: target.roomId,
           project_id: target.projectId,
@@ -112,9 +112,10 @@ export function registerWakeRuleTools(server: McpServer): void {
           project_path: roomPath(""),
           options: { method: "POST", body: JSON.stringify({ rule, ...taskActorPayload(identity, agentSession) }) },
         });
-        if (!wakeTarget || !saved?.rule) return jsonToolResponse(saved);
+        // Clients woken another way (remote, supervised) get the answer as before.
+        if (!wakeTarget || !saved?.rule || ("quiet" in wakeTarget && wakeTarget.quiet)) return jsonToolResponse(saved);
         const localWake: LocalWakeAnswer = "target" in wakeTarget
-          ? armLocalWakeForRule({ rule: saved.rule, target: wakeTarget.target, cursor })
+          ? await armLocalWakeForRule({ rule: saved.rule, target: wakeTarget.target, latest: latest ?? { ok: false } })
           : { status: "unavailable", reason: wakeTarget.reason };
         return jsonToolResponse({
           ...saved,

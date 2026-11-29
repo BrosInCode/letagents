@@ -34,6 +34,7 @@ export interface LocalWakeDeliverDeps {
   run(file: string, args: string[], options: { env: NodeJS.ProcessEnv; timeoutMs: number }): Promise<{ code: number; output: string }>;
   writeSocket(socketPath: string, data: string, timeoutMs: number): Promise<void>;
   isExecutable(path: string): Promise<boolean>;
+  exists(path: string): Promise<boolean>;
   readJson(path: string): Promise<unknown>;
   newestFile(dir: string, pattern: RegExp): Promise<string | null>;
 }
@@ -94,6 +95,9 @@ export function defaultLocalWakeDeliverDeps(env: NodeJS.ProcessEnv = process.env
     writeSocket: writeSocketData,
     async isExecutable(path) {
       try { await access(path, fsConstants.X_OK); return true; } catch { return false; }
+    },
+    async exists(path) {
+      try { await stat(path); return true; } catch { return false; }
     },
     async readJson(path) { return JSON.parse(await readFile(path, "utf8")); },
     newestFile: newestMatchingFile,
@@ -170,12 +174,18 @@ export async function readAntigravityHub(deps: LocalWakeDeliverDeps): Promise<An
   }
 }
 
+/** Antigravity's own agentapi: the language server's subcommand when named, else the user-level shim. */
+function antigravityAgentapi(deps: LocalWakeDeliverDeps): { file: string; prefix: string[] } {
+  const languageServer = deps.env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
+  return languageServer
+    ? { file: languageServer, prefix: ["agentapi"] }
+    : { file: join(deps.home, ".gemini", "antigravity", "bin", "agentapi"), prefix: [] };
+}
+
 async function deliverAntigravity(conversationId: string, text: string, deps: LocalWakeDeliverDeps): Promise<LocalWakeDelivery> {
   const hub = await readAntigravityHub(deps);
   if (!hub) return { ok: false, detail: "Antigravity hub discovery file not found" };
-  const languageServer = deps.env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
-  const shim = join(deps.home, ".gemini", "antigravity", "bin", "agentapi");
-  const [file, prefix] = languageServer ? [languageServer, ["agentapi"]] : [shim, [] as string[]];
+  const { file, prefix } = antigravityAgentapi(deps);
   if (!await deps.isExecutable(file)) return { ok: false, detail: "agentapi not found" };
   const env: NodeJS.ProcessEnv = { ...deps.env, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.token };
   // Without a conversation of its own the sender is "system", which the agent
@@ -185,6 +195,28 @@ async function deliverAntigravity(conversationId: string, text: string, deps: Lo
   return sent.code === 0
     ? { ok: true, detail: "sent with agentapi" }
     : { ok: false, detail: `agentapi send-message exited ${sent.code}` };
+}
+
+/**
+ * Whether a wake can reach this target at all, checked when the rule is armed,
+ * so the agent is never told "end your turn" for a wake that cannot be sent.
+ * Null when it can; otherwise a short reason safe to show.
+ */
+export async function preflightLocalWake(
+  target: LocalWakeTarget,
+  deps: LocalWakeDeliverDeps = defaultLocalWakeDeliverDeps(),
+): Promise<string | null> {
+  switch (target.host) {
+    case "claude_code":
+      if (!deps.env[CLAUDE_MESSAGING_TOKEN_ENV]?.trim()) return "no Claude Code messaging token in this process";
+      return await deps.exists(target.socketPath) ? null : "the Claude Code messaging socket is missing";
+    case "codex":
+      return await resolveCodexCli(deps) ? null : "the codex CLI was not found (set LETAGENTS_CODEX_PATH)";
+    case "antigravity": {
+      if (!await readAntigravityHub(deps)) return "the Antigravity hub discovery file was not found";
+      return await deps.isExecutable(antigravityAgentapi(deps).file) ? null : "Antigravity's agentapi was not found";
+    }
+  }
 }
 
 export async function deliverLocalWake(

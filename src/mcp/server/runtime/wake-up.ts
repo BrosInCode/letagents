@@ -34,8 +34,9 @@ export interface WakeUp {
   local_wake?: { host: LocalWakeHost; how: string };
 }
 
-export const LOCAL_WAKE_HOW = "Your wake rules wake you in this chat: add one with add_wake_rule, end your turn, and "
-  + "LetAgents sends a short \"LetAgents wake\" note here when it fires. Room messages still need wait_for_messages.";
+export const LOCAL_WAKE_HOW = "For a wait (CI, a review, a task, a later time), add a wake rule with add_wake_rule and end "
+  + "your turn: LetAgents wakes you in this chat with a short \"LetAgents wake\" note when it fires. "
+  + "This does not cover room messages; for those, use the way above.";
 
 /** The one step after a join that left the chat without a worker in the room. */
 export const JOIN_NEXT_STEP =

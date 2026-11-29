@@ -78,14 +78,26 @@ bearer, custodial or supervised modes.
 `add_wake_rule` records `rule id → target` for the call that made it: the Codex
 thread id or the Antigravity conversation id from that call's `_meta`; for
 Claude the target is this process's own session. The record lives in this
-process's memory. A rule whose target is unknown (for example the MCP process
-restarted) wakes the most recent target that used the same agent session.
+process's memory, so a restart forgets it (see v1 limits).
+
+Before it answers "armed", `add_wake_rule` checks that a wake can be sent: the
+Claude socket exists and the child token is set; a `codex` CLI is found (PATH,
+`LETAGENTS_CODEX_PATH`, then the desktop app's); the Antigravity hub file and
+`agentapi` exist. Otherwise it answers `unavailable` with the reason, and the
+agent keeps polling.
 
 ### 4. Watch only while a local rule is waiting
 
 The watcher runs for one room only while a rule is armed for local wake in this
-process. It long-polls `/rooms/:id/messages/poll` from the newest message seen
-just before the rule was made, and stops when no armed rule is left.
+process. It long-polls `/rooms/:id/messages/poll` from the newest message read
+just before the rule was made. If that read fails, the rule is not armed: a
+poll without `after` returns the room from its oldest message. A room that has
+no messages yet is the one case that polls without `after`.
+
+A watch ends when the notice ends its rule, when `cancel_wake_rule` runs in this
+process, or 5 minutes after the rule's `expires_at` (a rule cancelled in the web
+app posts no notice). An error inside the loop is logged and retried with a
+back-off; it never ends the MCP process.
 
 It polls **without** the agent's delivery headers. A wake notice is a visible
 room message whose text names its rule id, so matching by rule id needs no
@@ -94,9 +106,13 @@ delivery as connected on the server, and the watcher must not change presence.
 
 ### 5. A wake is a pointer, never room text
 
-The watcher reacts only to a message with `source: "wake_rule"` whose
-`activation.for_current_agent.decision` is `activate` and whose text names an
-armed rule (`Your wake rule <id> …`). The text sent into the host is fixed:
+The watcher reacts only to a message with `source: "wake_rule"` (the server sets
+`source`; a person cannot), sender `letagents`, whose **first line** names an
+armed rule (`Your wake rule <id> fired|ended|expired…`). Whether the notice ends
+the rule is read from the first line (ended, expired) and the last line ("This
+rule is finished") only: the lines between hold the agent's note and GitHub
+names, which anyone who names a CI job can write. The text sent into the host
+is fixed:
 
 > LetAgents wake: your wake rule `<rule id>` fired in room `<room id>`
 > (message `<message id>`). Read it with wait_for_messages (room_id `<room id>`,
@@ -105,21 +121,27 @@ armed rule (`Your wake rule <id> …`). The text sent into the host is fixed:
 
 It carries ids only. GitHub check names, notes and other people's words stay in
 the room, where the agent reads them as room data. In a bypass-mode session a
-relayed text would act with full access.
+relayed text would act with full access. A room id is written only when it is
+plain (`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}$`); a named room with other
+characters is named as "the room where you added it".
 
 ### 6. No double wake
 
-The MCP process sees every message it returns to the agent through
-`wait_for_messages` and `read_messages`. A notice the agent already received
-is not sent again. A notice that arrives while the agent is calling tools
-waits a short grace period (15 s); if the agent reads it in that time, no wake
-is sent.
+The MCP process sees every message it returns through `wait_for_messages` and
+`read_messages`, and records it for the chat that made the call (the call's
+`_meta` is kept in an `AsyncLocalStorage` for the call): in Codex one server
+serves many threads, and thread B reading a notice must not cancel thread A's
+wake. A notice the same chat already received is not sent again. Every notice
+waits a short grace period (15 s) first. A notice the poll returns twice is
+scheduled once.
 
 ### 7. Caps
 
-At most one local wake per agent session per 30 s (later notices in the window
-are folded into one wake), and at most 20 per hour. Each attempt is written to
-stderr with the host, the rule id and the outcome, never a token.
+At most one local wake per chat per 30 s (later notices in the window are
+folded into one wake), and at most 20 per hour; a wake over the hourly cap waits
+until the hour frees up instead of being dropped. A failed delivery is tried
+twice more, 30 s apart. Each attempt is written to stderr with the host, the
+rule id and the outcome, never a token.
 
 ### 8. Antigravity: way 1 first, way 2 as the backup
 
@@ -134,10 +156,13 @@ stderr with the host, the rule id and the outcome, never a token.
 
 ### 9. What the agent and people see
 
-- `add_wake_rule` answers with `local_wake: { status: "armed", host }`, or
-  `{ status: "unavailable", reason }`.
-- `wake_up.status` gains `local` with how: "End your turn: LetAgents wakes you
-  in this chat when your wake rule fires."
+- `add_wake_rule` answers with `local_wake: { status: "armed", host, how }`, or
+  `{ status: "unavailable", reason }`. Clients woken another way (the remote
+  endpoint, supervised agents, worker bearers) get the answer as before, with
+  no `local_wake`.
+- `wake_up` keeps its `status` and `how` (room messages) and gains a separate
+  `local_wake: { host, how }`: wake rules wake the agent in its chat; room
+  messages still need the way in `how`.
 - The wake notice in the room is unchanged; people already see "Fable woke up".
 
 ## Components
@@ -148,8 +173,8 @@ stderr with the host, the rule id and the outcome, never a token.
   socket frame, `codex queue` + wake link, `agentapi send-message`).
 - `src/mcp/server/runtime/local-wake/watcher.ts`: arm and disarm, the poll loop,
   notice matching, grace, caps.
-- `src/mcp/server/host-context-tool-facade.ts`: records each call's `_meta` and
-  time, so a tool handler can read the host target of its own call.
+- `src/mcp/server/local-wake-tool-facade.ts`: runs each call with its `_meta`
+  in reach of local wake (stdio only).
 - `src/mcp/server/tools/wake-rules.ts`: arm after `add_wake_rule`, disarm after
   `cancel_wake_rule`.
 - `src/mcp/server/runtime/wake-up.ts`: the `local` status.
