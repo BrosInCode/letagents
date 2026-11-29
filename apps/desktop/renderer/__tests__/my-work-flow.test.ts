@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { MyWorkCard, MyWorkPullRequest } from "../../../../shared/ticket-connectors.mjs";
+import {
+  FLOW_DONE_RECENT_MS,
+  FLOW_QUIET_MS,
+  flowGroup,
+  flowLane,
+  flowNeeds,
+  flowOwner,
+  flowSections,
+  flowStatus,
+  prCardText,
+  prFact,
+  prMood,
+  rowCi,
+  rowPullRequest,
+} from "../../../../shared/ui/my-work/flow/model";
+import { inkMood } from "../../../../shared/ui/my-work/flow/pr-ink";
+
+const NOW = Date.parse("2026-11-29T12:00:00Z");
+const day = 24 * 60 * 60 * 1000;
+
+function pr(overrides: Partial<MyWorkPullRequest> = {}): MyWorkPullRequest {
+  return {
+    url: `https://github.com/acme/app/pull/${overrides.number ?? "88"}`,
+    number: "88",
+    title: "Fix proration rounding",
+    state: "open",
+    draft: false,
+    merged: false,
+    review_summary: { total: 0, approved: 0, changes_requested: 0 },
+    check_summary: { total: 27, success: 27, failure: 0, pending: 0 },
+    ...overrides,
+  };
+}
+function card(overrides: Partial<MyWorkCard> = {}): MyWorkCard {
+  return {
+    task_id: "task_12",
+    room_id: "github.com/acme/app",
+    room_name: "acme/app",
+    title: "Proration rounding",
+    external_ref: null,
+    key: null,
+    provider: null,
+    ticket_state: null,
+    ticket_status: null,
+    ticket_url: null,
+    ticket_assignee_label: null,
+    work_state: "in_progress",
+    assigned_via: "native",
+    agent: null,
+    threads: { count: 0, last_activity_at: null },
+    pull_requests: [],
+    needs_me: false,
+    needs_me_reasons: [],
+    jev_needs_me: false,
+    updated_at: new Date(NOW - day).toISOString(),
+    ...overrides,
+  } as MyWorkCard;
+}
+
+test("Jira decides the state of a bound card; the board decides otherwise", () => {
+  const jira = card({ provider: "jira", key: "SCRUM-1", ticket_state: "in_review", ticket_status: "Code Review", work_state: "proposed" });
+  assert.equal(flowLane(jira), "review", "the ticket's state wins over the board's");
+  assert.equal(flowStatus(jira), "Code Review", "the tracker's own status name shows");
+  assert.equal(flowLane(card({ work_state: "blocked" })), "doing");
+  assert.equal(flowStatus(card({ work_state: "in_review" })), "In review");
+  assert.equal(flowLane(card({ work_state: "merged" })), "done");
+});
+
+test("items sit in Needs you, their lane, Gone quiet or Done recently", () => {
+  assert.equal(flowGroup(card({ needs_me: true, needs_me_reasons: ["review_requested"] }), NOW), "needs");
+  assert.equal(flowGroup(card({ work_state: "assigned" }), NOW), "todo");
+  assert.equal(flowGroup(card({ updated_at: new Date(NOW - FLOW_QUIET_MS - day).toISOString() }), NOW), "quiet");
+  assert.equal(flowGroup(card({ work_state: "done", updated_at: new Date(NOW - 2 * day).toISOString() }), NOW), "done");
+  assert.equal(flowGroup(card({ work_state: "done", updated_at: new Date(NOW - FLOW_DONE_RECENT_MS - day).toISOString() }), NOW), null, "old finished work is left out");
+  assert.equal(flowGroup(card({ work_state: "cancelled" }), NOW), null);
+});
+
+test("a failing check or a fully merged item needs the person", () => {
+  const failing = card({ pull_requests: [pr({ number: "2166", check_summary: { total: 27, success: 25, failure: 2, pending: 0 } })] });
+  assert.deepEqual(flowNeeds(failing), { text: "2 checks failing on #2166", ci: true });
+  const merged = card({ pull_requests: [pr({ number: "1", merged: true, state: "closed" }), pr({ number: "2", merged: true })] });
+  assert.match(flowNeeds(merged)!.text, /All 2 pull requests merged/);
+  assert.equal(flowNeeds(card({ pull_requests: [pr()] })), null, "passing checks need nobody");
+  const mixed = card({ pull_requests: [pr({ number: "1", merged: true }), pr({ number: "2", state: "closed" })] });
+  assert.equal(flowNeeds(mixed)!.text, "1 merged, 1 closed. Ready to close.", "a closed PR is not counted as merged");
+  assert.equal(prCardText(mixed.pull_requests).head, "1 merged, 1 closed");
+});
+
+test("the owner is the person, or their agent when a native card has one", () => {
+  assert.deepEqual(flowOwner(card({ assigned_via: "tracker" })), { kind: "you", name: "You" });
+  const agent = card({ agent: { label: "LunarForest | EmmyMay's agent | Agent", agent_key: "EmmyMay/lunarforest", display_name: null, status: null, status_text: null, last_heartbeat_at: null, provider: "antigravity" } });
+  assert.deepEqual(flowOwner(agent), { kind: "agent", name: "LunarForest" });
+  const sections = flowSections([card(), agent], "agent", NOW);
+  assert.deepEqual(sections.flatMap((section) => section.cards), [agent], "My agents shows only agent work");
+});
+
+test("PR state and CI: a row shows only the exceptions, the panel one fact per PR", () => {
+  const running = pr({ number: "2156", check_summary: { total: 25, success: 1, failure: 0, pending: 24 } });
+  const failing = pr({ number: "2166", check_summary: { total: 27, success: 25, failure: 2, pending: 0 } });
+  const merged = pr({ number: "2153", merged: true });
+  assert.equal(prMood(running), "run");
+  assert.equal(prMood(failing), "fail");
+  assert.equal(prMood(merged), "merged");
+  assert.equal(prMood(pr({ draft: true, check_summary: null })), "draft");
+  assert.equal(rowCi(pr()), null, "passing checks add no mark to a row");
+  assert.equal(rowCi(failing), "fail");
+  assert.deepEqual(prFact(running), { mood: "run", text: "Running 1/25" });
+  const lead = rowPullRequest({ pull_requests: [merged, running, pr({ number: "2157", check_summary: { total: 25, success: 2, failure: 0, pending: 23 } })] });
+  assert.equal(lead!.pr.number, "2156", "the open PR leads");
+  assert.equal(lead!.more, 1, "+1 counts the other open PR only");
+});
+
+test("the PR card headline follows the most urgent pull request", () => {
+  const running = pr({ number: "2156", check_summary: { total: 25, success: 1, failure: 0, pending: 24 } });
+  const running2 = pr({ number: "2157", check_summary: { total: 25, success: 2, failure: 0, pending: 23 } });
+  const merged = pr({ number: "2153", merged: true });
+  assert.deepEqual(prCardText([running, running2, merged]), { mood: "run", head: "Checks running on 2 PRs", sub: "3 of 50 done · 1 merged" });
+  assert.equal(prCardText([merged, pr({ number: "9", merged: true })]).head, "All 2 merged");
+  assert.equal(prCardText([pr({ number: "2143" })]).head, "Ready for review");
+  assert.equal(prCardText([pr({ review_summary: { total: 1, approved: 1, changes_requested: 0 } })]).head, "Ready to merge");
+  assert.equal(prCardText([pr({ check_summary: { total: 27, success: 26, failure: 1, pending: 0 } }), running]).head, "1 check failing");
+  assert.equal(inkMood([{ key: "a", mood: "merged", progress: 1 }, { key: "b", mood: "run", progress: 0.2 }]), "run");
+});
