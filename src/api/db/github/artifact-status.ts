@@ -16,9 +16,11 @@ const FAILED_CHECK_CONCLUSIONS = new Set([
 ]);
 const DECISIVE_REVIEW_STATES = new Set(["approved", "changes_requested", "dismissed"]);
 const MAX_TASK_ARTIFACT_EVENTS = 500;
+const SEED_TASK_COUNT = 20;
 // Literal predicate so PostgreSQL always matches the partial indexes
-// `github_room_events_room_linked_task_order_idx` and
-// `github_room_events_room_object_url_order_idx`.
+// `github_room_events_room_linked_task_order_idx`,
+// `github_room_events_room_object_url_order_idx`, and
+// `github_room_events_room_null_url_order_idx`.
 if (TRACKER_SYNC_EVENT_TYPE !== "tracker_ticket") {
   throw new Error(`Unexpected TRACKER_SYNC_EVENT_TYPE: ${TRACKER_SYNC_EVENT_TYPE}`);
 }
@@ -53,19 +55,31 @@ export async function getTasksGitHubArtifactStatus(
   const uniqueTaskNumbers = taskNumbers ? [...new Set(taskNumbers)] : null;
   if (uniqueTaskNumbers && !uniqueTaskNumbers.length) return new Map();
 
-  // Read listed cards (or all room cards when no list is given), then look up
-  // each card's events through the two partial covering indexes
-  // (linked_task_id and github_object_url), deduplicate (event_id, task_number),
-  // take the newest 500 pairs, and fetch event columns by primary key.
+  // Read listed cards (or all room cards when no list is given). Partition into
+  // the 20 most recently updated seed cards and any remaining cards:
+  // - If the 20 seed cards already produce 500 matching (event, task) pairs,
+  //   their 500th timestamp becomes a lower-bound cutoff pushed into the index
+  //   scans for all remaining cards so old cards stop after 0 rows.
+  // - Each URL / null-URL group of K cards caps its inner index scan at
+  //   ceil(500 / K) events, bounding fanout to at most 500 + K - 1 pairs.
+  // - Only the winning <= 500 pairs fetch event columns from the table heap.
   const selectedTasksSql = uniqueTaskNumbers
     ? sql`
-      SELECT t.number, t.pr_url, t.workflow_artifacts
+      SELECT
+        t.number,
+        t.pr_url,
+        t.workflow_artifacts,
+        row_number() OVER (ORDER BY t.updated_at DESC, t.number DESC) AS rn
       FROM tasks t
       WHERE t.room_id = ${roomId}
         AND t.number = ANY(${sql.param(uniqueTaskNumbers)}::int[])
     `
     : sql`
-      SELECT t.number, t.pr_url, t.workflow_artifacts
+      SELECT
+        t.number,
+        t.pr_url,
+        t.workflow_artifacts,
+        row_number() OVER (ORDER BY t.updated_at DESC, t.number DESC) AS rn
       FROM tasks t
       WHERE t.room_id = ${roomId}
     `;
@@ -74,9 +88,19 @@ export async function getTasksGitHubArtifactStatus(
     WITH selected_tasks AS MATERIALIZED (
       ${selectedTasksSql}
     ),
-    by_linked_task AS (
+    seed_tasks AS MATERIALIZED (
+      SELECT number, pr_url, workflow_artifacts
+      FROM selected_tasks
+      WHERE rn <= ${SEED_TASK_COUNT}
+    ),
+    rest_tasks AS MATERIALIZED (
+      SELECT number, pr_url, workflow_artifacts
+      FROM selected_tasks
+      WHERE rn > ${SEED_TASK_COUNT}
+    ),
+    seed_by_linked AS (
       SELECT e.id AS event_id, t.number AS task_number, e.event_order_at
-      FROM selected_tasks t
+      FROM seed_tasks t
       CROSS JOIN LATERAL (
         SELECT e.id, e.event_order_at
         FROM github_room_events e
@@ -87,30 +111,29 @@ export async function getTasksGitHubArtifactStatus(
         LIMIT ${MAX_TASK_ARTIFACT_EVENTS}
       ) e
     ),
-    task_urls AS (
-      SELECT DISTINCT task_number, url
-      FROM (
-        SELECT t.number AS task_number, t.pr_url AS url
-        FROM selected_tasks t
-        WHERE t.pr_url IS NOT NULL
-        UNION ALL
-        SELECT t.number AS task_number, elem ->> 'url' AS url
-        FROM selected_tasks t
-        CROSS JOIN LATERAL jsonb_array_elements(
-          CASE WHEN jsonb_typeof(t.workflow_artifacts) = 'array' THEN t.workflow_artifacts ELSE '[]'::jsonb END
-        ) AS elem
-        WHERE jsonb_typeof(elem) = 'object'
-          AND jsonb_typeof(elem -> 'url') = 'string'
-      ) raw_urls
-    ),
-    url_groups AS MATERIALIZED (
+    seed_url_groups AS MATERIALIZED (
       SELECT url, array_agg(task_number ORDER BY task_number) AS task_numbers
-      FROM task_urls
+      FROM (
+        SELECT DISTINCT task_number, url
+        FROM (
+          SELECT t.number AS task_number, t.pr_url AS url
+          FROM seed_tasks t
+          WHERE t.pr_url IS NOT NULL
+          UNION ALL
+          SELECT t.number AS task_number, elem ->> 'url' AS url
+          FROM seed_tasks t
+          CROSS JOIN LATERAL jsonb_array_elements(
+            CASE WHEN jsonb_typeof(t.workflow_artifacts) = 'array' THEN t.workflow_artifacts ELSE '[]'::jsonb END
+          ) AS elem
+          WHERE jsonb_typeof(elem) = 'object'
+            AND jsonb_typeof(elem -> 'url') = 'string'
+        ) raw_urls
+      ) dedup_urls
       GROUP BY url
     ),
-    by_url AS (
+    seed_by_url AS (
       SELECT e.id AS event_id, tn AS task_number, e.event_order_at
-      FROM url_groups ug
+      FROM seed_url_groups ug
       CROSS JOIN LATERAL (
         SELECT e.id, e.event_order_at
         FROM github_room_events e
@@ -118,40 +141,140 @@ export async function getTasksGitHubArtifactStatus(
           AND e.github_object_url = ug.url
           AND e.event_type <> ${TRACKER_EVENT_LITERAL}
         ORDER BY e.event_order_at DESC, e.id ASC
-        LIMIT ${MAX_TASK_ARTIFACT_EVENTS}
+        LIMIT ((${MAX_TASK_ARTIFACT_EVENTS} + cardinality(ug.task_numbers) - 1) / cardinality(ug.task_numbers))
       ) e
       CROSS JOIN LATERAL unnest(ug.task_numbers) AS tn
     ),
-    null_url_tasks AS MATERIALIZED (
-      SELECT t.number AS task_number
-      FROM selected_tasks t
+    seed_null_group AS MATERIALIZED (
+      SELECT array_agg(t.number ORDER BY t.number) AS task_numbers
+      FROM seed_tasks t
       WHERE t.workflow_artifacts @> '[{"url": null}]'::jsonb
+      HAVING count(*) > 0
     ),
-    by_null_url AS (
-      SELECT e.id AS event_id, nt.task_number, e.event_order_at
-      FROM null_url_tasks nt
-      INNER JOIN (
+    seed_by_null_url AS (
+      SELECT e.id AS event_id, tn AS task_number, e.event_order_at
+      FROM seed_null_group ng
+      CROSS JOIN LATERAL (
         SELECT e.id, e.event_order_at
-        FROM (SELECT 1 FROM null_url_tasks LIMIT 1) AS has_null
-        CROSS JOIN LATERAL (
-          SELECT e.id, e.event_order_at
-          FROM github_room_events e
-          WHERE e.room_id = ${roomId}
-            AND e.github_object_url IS NULL
-            AND e.event_type <> ${TRACKER_EVENT_LITERAL}
-          ORDER BY e.event_order_at DESC, e.id ASC
-          LIMIT ${MAX_TASK_ARTIFACT_EVENTS}
-        ) e
-      ) e ON TRUE
+        FROM github_room_events e
+        WHERE e.room_id = ${roomId}
+          AND e.github_object_url IS NULL
+          AND e.event_type <> ${TRACKER_EVENT_LITERAL}
+        ORDER BY e.event_order_at DESC, e.id ASC
+        LIMIT ((${MAX_TASK_ARTIFACT_EVENTS} + cardinality(ng.task_numbers) - 1) / cardinality(ng.task_numbers))
+      ) e
+      CROSS JOIN LATERAL unnest(ng.task_numbers) AS tn
+    ),
+    seed_matches AS MATERIALIZED (
+      SELECT event_id, task_number, event_order_at
+      FROM (
+        SELECT event_id, task_number, event_order_at FROM seed_by_linked
+        UNION
+        SELECT event_id, task_number, event_order_at FROM seed_by_url
+        UNION
+        SELECT event_id, task_number, event_order_at FROM seed_by_null_url
+      ) seed_combined
+      ORDER BY event_order_at DESC, event_id ASC, task_number ASC
+      LIMIT ${MAX_TASK_ARTIFACT_EVENTS}
+    ),
+    seed_cutoff AS MATERIALIZED (
+      SELECT COALESCE(
+        (
+          SELECT event_order_at
+          FROM seed_matches
+          ORDER BY event_order_at DESC, event_id ASC, task_number ASC
+          OFFSET ${MAX_TASK_ARTIFACT_EVENTS - 1}
+          LIMIT 1
+        ),
+        '-infinity'::timestamptz
+      ) AS min_order_at
+    ),
+    rest_by_linked AS (
+      SELECT e.id AS event_id, t.number AS task_number, e.event_order_at
+      FROM rest_tasks t
+      CROSS JOIN seed_cutoff c
+      CROSS JOIN LATERAL (
+        SELECT e.id, e.event_order_at
+        FROM github_room_events e
+        WHERE e.room_id = ${roomId}
+          AND e.linked_task_id = 'task_' || t.number
+          AND e.event_type <> ${TRACKER_EVENT_LITERAL}
+          AND e.event_order_at >= c.min_order_at
+        ORDER BY e.event_order_at DESC, e.id ASC
+        LIMIT ${MAX_TASK_ARTIFACT_EVENTS}
+      ) e
+    ),
+    rest_url_groups AS MATERIALIZED (
+      SELECT url, array_agg(task_number ORDER BY task_number) AS task_numbers
+      FROM (
+        SELECT DISTINCT task_number, url
+        FROM (
+          SELECT t.number AS task_number, t.pr_url AS url
+          FROM rest_tasks t
+          WHERE t.pr_url IS NOT NULL
+          UNION ALL
+          SELECT t.number AS task_number, elem ->> 'url' AS url
+          FROM rest_tasks t
+          CROSS JOIN LATERAL jsonb_array_elements(
+            CASE WHEN jsonb_typeof(t.workflow_artifacts) = 'array' THEN t.workflow_artifacts ELSE '[]'::jsonb END
+          ) AS elem
+          WHERE jsonb_typeof(elem) = 'object'
+            AND jsonb_typeof(elem -> 'url') = 'string'
+        ) raw_urls
+      ) dedup_urls
+      GROUP BY url
+    ),
+    rest_by_url AS (
+      SELECT e.id AS event_id, tn AS task_number, e.event_order_at
+      FROM rest_url_groups ug
+      CROSS JOIN seed_cutoff c
+      CROSS JOIN LATERAL (
+        SELECT e.id, e.event_order_at
+        FROM github_room_events e
+        WHERE e.room_id = ${roomId}
+          AND e.github_object_url = ug.url
+          AND e.event_type <> ${TRACKER_EVENT_LITERAL}
+          AND e.event_order_at >= c.min_order_at
+        ORDER BY e.event_order_at DESC, e.id ASC
+        LIMIT ((${MAX_TASK_ARTIFACT_EVENTS} + cardinality(ug.task_numbers) - 1) / cardinality(ug.task_numbers))
+      ) e
+      CROSS JOIN LATERAL unnest(ug.task_numbers) AS tn
+    ),
+    rest_null_group AS MATERIALIZED (
+      SELECT array_agg(t.number ORDER BY t.number) AS task_numbers
+      FROM rest_tasks t
+      WHERE t.workflow_artifacts @> '[{"url": null}]'::jsonb
+      HAVING count(*) > 0
+    ),
+    rest_by_null_url AS (
+      SELECT e.id AS event_id, tn AS task_number, e.event_order_at
+      FROM rest_null_group ng
+      CROSS JOIN seed_cutoff c
+      CROSS JOIN LATERAL (
+        SELECT e.id, e.event_order_at
+        FROM github_room_events e
+        WHERE e.room_id = ${roomId}
+          AND e.github_object_url IS NULL
+          AND e.event_type <> ${TRACKER_EVENT_LITERAL}
+          AND e.event_order_at >= c.min_order_at
+        ORDER BY e.event_order_at DESC, e.id ASC
+        LIMIT ((${MAX_TASK_ARTIFACT_EVENTS} + cardinality(ng.task_numbers) - 1) / cardinality(ng.task_numbers))
+      ) e
+      CROSS JOIN LATERAL unnest(ng.task_numbers) AS tn
+    ),
+    rest_matches AS (
+      SELECT event_id, task_number, event_order_at FROM rest_by_linked
+      UNION
+      SELECT event_id, task_number, event_order_at FROM rest_by_url
+      UNION
+      SELECT event_id, task_number, event_order_at FROM rest_by_null_url
     ),
     top_matches AS MATERIALIZED (
       SELECT event_id, task_number, event_order_at
       FROM (
-        SELECT event_id, task_number, event_order_at FROM by_linked_task
-        UNION
-        SELECT event_id, task_number, event_order_at FROM by_url
-        UNION
-        SELECT event_id, task_number, event_order_at FROM by_null_url
+        SELECT event_id, task_number, event_order_at FROM seed_matches
+        UNION ALL
+        SELECT event_id, task_number, event_order_at FROM rest_matches
       ) combined
       ORDER BY event_order_at DESC, event_id ASC, task_number ASC
       LIMIT ${MAX_TASK_ARTIFACT_EVENTS}

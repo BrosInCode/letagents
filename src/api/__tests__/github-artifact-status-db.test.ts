@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 
 import { TRACKER_SYNC_EVENT_TYPE } from "../../../shared/ticket-connectors.mjs";
@@ -56,7 +56,7 @@ async function legacyQueryPairs(roomId: string, taskNumbers?: readonly number[])
       ),
     )
     .where(and(eq(github_room_events.room_id, roomId), ne(github_room_events.event_type, TRACKER_SYNC_EVENT_TYPE)))
-    .orderBy(desc(github_room_events.event_order_at))
+    .orderBy(desc(github_room_events.event_order_at), asc(github_room_events.id), asc(tasks.number))
     .limit(500);
   return rows.map((row) => ({ eventId: row.eventId, taskId: row.taskId, eventOrderAt: row.eventOrderAt }));
 }
@@ -73,11 +73,51 @@ function pick<T>(rng: () => number, values: readonly T[]): T {
   return values[Math.floor(rng() * values.length)]!;
 }
 
-/** Sort pairs with identical timestamps canonically so arbitrary tie order does not cause false diffs. */
-function canonicalizeWithinTimestampGroups(
-  pairs: readonly { eventId: string; taskId: string; eventOrderAt?: string }[],
-): string[] {
-  return pairs.map((p) => `${p.eventId}:${p.taskId}`);
+/** Verifies exact pair multiset equality and non-increasing timestamp order (canonicalizing ties at the same timestamp). */
+function assertEquivalentPairs(
+  actual: readonly { eventId: string; taskId: string }[],
+  expected: readonly { eventId: string; taskId: string; eventOrderAt: string }[],
+  label: string,
+): void {
+  assert.equal(actual.length, expected.length, `${label}: row count mismatch`);
+  const actualKeys = actual.map((p) => `${p.eventId}:${p.taskId}`);
+  const expectedKeys = expected.map((p) => `${p.eventId}:${p.taskId}`);
+  assert.equal(new Set(actualKeys).size, actualKeys.length, `${label}: duplicate actual pair`);
+  assert.equal(new Set(expectedKeys).size, expectedKeys.length, `${label}: duplicate expected pair`);
+  assert.deepEqual(new Set(actualKeys), new Set(expectedKeys), `${label}: pair set mismatch`);
+
+  const timeByEvent = new Map(expected.map((e) => [e.eventId, Date.parse(e.eventOrderAt)]));
+  const actualByTime: { ts: number; keys: string[] }[] = [];
+  for (const pair of actual) {
+    const ts = timeByEvent.get(pair.eventId);
+    assert.ok(ts !== undefined, `${label}: unexpected event ${pair.eventId}`);
+    const last = actualByTime[actualByTime.length - 1];
+    if (last && last.ts === ts) {
+      last.keys.push(`${pair.eventId}:${pair.taskId}`);
+    } else {
+      if (last) assert.ok(last.ts > ts, `${label}: timestamp order violated (${last.ts} < ${ts})`);
+      actualByTime.push({ ts, keys: [`${pair.eventId}:${pair.taskId}`] });
+    }
+  }
+  const expectedByTime: { ts: number; keys: string[] }[] = [];
+  for (const pair of expected) {
+    const ts = Date.parse(pair.eventOrderAt);
+    const last = expectedByTime[expectedByTime.length - 1];
+    if (last && last.ts === ts) {
+      last.keys.push(`${pair.eventId}:${pair.taskId}`);
+    } else {
+      expectedByTime.push({ ts, keys: [`${pair.eventId}:${pair.taskId}`] });
+    }
+  }
+  assert.equal(actualByTime.length, expectedByTime.length, `${label}: timestamp group count mismatch`);
+  for (let i = 0; i < actualByTime.length; i++) {
+    assert.equal(actualByTime[i]!.ts, expectedByTime[i]!.ts, `${label}: timestamp group ${i} mismatch`);
+    assert.deepEqual(
+      [...actualByTime[i]!.keys].sort(),
+      [...expectedByTime[i]!.keys].sort(),
+      `${label}: pairs in timestamp group ${i} mismatch`,
+    );
+  }
 }
 
 test.after(async () => {
@@ -96,18 +136,24 @@ test("migration 0159 builds both partial indexes from scratch and from 0158", op
   const indexes = await indexNames("github_room_events");
   assert.ok(indexes.includes("github_room_events_room_linked_task_order_idx"));
   assert.ok(indexes.includes("github_room_events_room_object_url_order_idx"));
+  assert.ok(indexes.includes("github_room_events_room_null_url_order_idx"));
 
   const defs = await client!.pool.query(
     `SELECT indexname, indexdef FROM pg_indexes
      WHERE schemaname = 'public'
-       AND indexname IN ('github_room_events_room_linked_task_order_idx', 'github_room_events_room_object_url_order_idx')
+       AND indexname IN (
+         'github_room_events_room_linked_task_order_idx',
+         'github_room_events_room_null_url_order_idx',
+         'github_room_events_room_object_url_order_idx'
+       )
      ORDER BY indexname`,
   );
-  assert.equal(defs.rows.length, 2);
+  assert.equal(defs.rows.length, 3);
   assert.match(defs.rows[0].indexdef, /WHERE \(\(linked_task_id IS NOT NULL\) AND \(event_type <> 'tracker_ticket'::text\)\)/);
-  assert.match(defs.rows[1].indexdef, /WHERE \(\(github_object_url IS NOT NULL\) AND \(event_type <> 'tracker_ticket'::text\)\)/);
+  assert.match(defs.rows[1].indexdef, /WHERE \(\(github_object_url IS NULL\) AND \(event_type <> 'tracker_ticket'::text\)\)/);
+  assert.match(defs.rows[2].indexdef, /WHERE \(\(github_object_url IS NOT NULL\) AND \(event_type <> 'tracker_ticket'::text\)\)/);
 
-  // A database that stopped just before 0159: neither index exists, then 0159 creates both cleanly.
+  // A database that stopped just before 0159: none of the 3 indexes exist, then 0159 creates all cleanly.
   await resetSchema();
   const staged = mkdtempSync(path.join(tmpdir(), "migrations-0158-"));
   try {
@@ -120,6 +166,7 @@ test("migration 0159 builds both partial indexes from scratch and from 0158", op
     const beforeIndexes = await indexNames("github_room_events");
     assert.ok(!beforeIndexes.includes("github_room_events_room_linked_task_order_idx"));
     assert.ok(!beforeIndexes.includes("github_room_events_room_object_url_order_idx"));
+    assert.ok(!beforeIndexes.includes("github_room_events_room_null_url_order_idx"));
 
     await migrate(client!.db, { migrationsFolder });
     assert.deepEqual(await indexNames("github_room_events"), indexes);
@@ -250,27 +297,7 @@ test("new query matches the old statement on fixed edge cases and 500-row cut", 
     }
     assert.ok(read, `expected captured statement for subset=${JSON.stringify(subset)}`);
     const actualPairs = read.rows.map((r) => ({ eventId: String(r.id), taskId: String(r.task_id) }));
-    assert.equal(actualPairs.length, expected.length, `row count mismatch for subset=${JSON.stringify(subset)}`);
-    // Group by timestamp (here all timestamps are distinct except shared-event pairs at the same timestamp).
-    const groupKey = (list: readonly { eventId: string; taskId: string }[]) => {
-      const seen = new Set(list.map((p) => `${p.eventId}:${p.taskId}`));
-      assert.equal(seen.size, list.length, "no duplicate (event_id, task_id) pairs");
-      return list;
-    };
-    groupKey(actualPairs);
-    groupKey(expected);
-
-    // Compare by exact eventId sequence grouped at each timestamp (two tasks matched by the same event share event_order_at).
-    const actualSet = new Set(canonicalizeWithinTimestampGroups(actualPairs));
-    const expectedSet = new Set(canonicalizeWithinTimestampGroups(expected));
-    assert.deepEqual(actualSet, expectedSet, `pair set mismatch for subset=${JSON.stringify(subset)}`);
-    // Verify newest-first order is preserved (every eventId appears in non-increasing order of its timestamp).
-    const eventTimeById = new Map(expected.map((e) => [e.eventId, Date.parse(e.eventOrderAt)]));
-    for (let i = 1; i < actualPairs.length; i++) {
-      const prev = eventTimeById.get(actualPairs[i - 1]!.eventId)!;
-      const curr = eventTimeById.get(actualPairs[i]!.eventId)!;
-      assert.ok(prev >= curr, `ordering violated at index ${i}`);
-    }
+    assertEquivalentPairs(actualPairs, expected, `fixed subset=${JSON.stringify(subset)}`);
   }
 });
 
@@ -297,7 +324,8 @@ test("new query matches the old statement across 25 random rooms", options, asyn
       [roomId, otherRoomId],
     );
 
-    const taskCount = 2 + Math.floor(rng() * 14);
+    // Include rooms with > 20 cards so seed_tasks / rest_tasks + seed_cutoff are exercised.
+    const taskCount = trial % 3 === 0 ? 25 + Math.floor(rng() * 15) : 2 + Math.floor(rng() * 14);
     for (let n = 1; n <= taskCount; n++) {
       const prUrl = rng() < 0.55 ? pick(rng, urlPool) : null;
       const artifactCount = Math.floor(rng() * 4);
@@ -311,12 +339,12 @@ test("new query matches the old statement across 25 random rooms", options, asyn
       }
       await client!.pool.query(
         `INSERT INTO tasks (room_id, number, title, created_by, pr_url, workflow_artifacts, created_at, updated_at)
-         VALUES ($1, $2, $3, 'u', $4, $5::jsonb, now(), now())`,
-        [roomId, n, `T${n}`, prUrl, JSON.stringify(artifacts)],
+         VALUES ($1, $2, $3, 'u', $4, $5::jsonb, now(), now() - ($6 || ' minutes')::interval)`,
+        [roomId, n, `T${n}`, prUrl, JSON.stringify(artifacts), Math.floor(rng() * 200)],
       );
     }
 
-    const eventCount = 20 + Math.floor(rng() * 180);
+    const eventCount = trial % 3 === 0 ? 120 + Math.floor(rng() * 160) : 20 + Math.floor(rng() * 180);
     for (let e = 1; e <= eventCount; e++) {
       const targetRoom = rng() < 0.88 ? roomId : otherRoomId;
       const eventType = pick(rng, eventTypes);
@@ -347,12 +375,7 @@ test("new query matches the old statement across 25 random rooms", options, asyn
       );
       assert.ok(read);
       const actualPairs = read.rows.map((r) => ({ eventId: String(r.id), taskId: String(r.task_id) }));
-      assert.equal(actualPairs.length, expected.length, `trial=${trial} arg=${JSON.stringify(arg)}`);
-      assert.deepEqual(
-        new Set(canonicalizeWithinTimestampGroups(actualPairs)),
-        new Set(canonicalizeWithinTimestampGroups(expected)),
-        `trial=${trial} pair mismatch`,
-      );
+      assertEquivalentPairs(actualPairs, expected, `trial=${trial} arg=${JSON.stringify(arg)}`);
     }
   }
 });
@@ -473,4 +496,159 @@ test("rows and pages read stay proportional to the listed cards, not the room's 
       `${phase} room-wide: touched ${roomWideExplain.pages} pages (expected <= 800)`,
     );
   }
+});
+
+test("null-url artifacts, mature busy rooms, and shared-URL fanout stay bounded", options, async () => {
+  await resetSchema();
+  await migrate(client!.db, { migrationsFolder });
+
+  await client!.pool.query("ALTER TABLE tasks SET (autovacuum_enabled = false)");
+  await client!.pool.query("ALTER TABLE github_room_events SET (autovacuum_enabled = false)");
+
+  // Case 1: Room with 10,000 non-null events and a card carrying {"url": null} in workflow_artifacts.
+  const nullRoom = "room_null_url_bound";
+  await client!.pool.query(`INSERT INTO rooms (id, display_name, created_at) VALUES ($1, 'NullUrl', now())`, [nullRoom]);
+  await client!.pool.query(
+    `INSERT INTO tasks (room_id, number, title, created_by, workflow_artifacts, created_at, updated_at)
+     VALUES ($1, 1, 'Null artifact card', 'u', '[{"provider":"github","kind":"branch","url":null}]'::jsonb, now(), now())`,
+    [nullRoom],
+  );
+  await client!.pool.query(
+    `INSERT INTO github_room_events (
+       id, room_id, event_type, action, idempotency_key,
+       github_object_id, github_object_url, title, state, actor_login,
+       event_order_at, metadata, linked_task_id, created_at
+     )
+     SELECT 'nu_' || g, $1, 'check_run', 'completed', 'idem_nu_' || g, g::text,
+       'https://github.com/org/repo/pull/' || g, 'ci', 'completed', 'bot',
+       timestamp with time zone '2026-01-01 00:00:00Z' + (g || ' seconds')::interval,
+       '{}'::jsonb, NULL, now()
+     FROM generate_series(1, 10000) AS g`,
+    [nullRoom],
+  );
+
+  for (const phase of ["never_analyzed", "vacuum_analyzed"] as const) {
+    if (phase === "vacuum_analyzed") {
+      await client!.pool.query("VACUUM ANALYZE tasks, github_room_events");
+    }
+    const { read } = await captureStatement(client!.pool, /WITH selected_tasks AS MATERIALIZED/, () =>
+      artifactStatus!.getTasksGitHubArtifactStatus(nullRoom, [1]),
+    );
+    assert.ok(read);
+    assert.equal(read.rows.length, 0);
+    const explained = await explainRead(client!.pool, read.text, read.values);
+    assert.equal(
+      explained.rowsRead("github_room_events"),
+      0,
+      `${phase} null-url: expected 0 event rows read via partial index, got ${explained.rowsRead("github_room_events")}`,
+    );
+    assert.ok(explained.pages <= 50, `${phase} null-url: touched ${explained.pages} pages (expected <= 50)`);
+  }
+
+  // Case 2: Mature busy room (100 historical cards x 100 events = 10,000 old card-events + 10 active cards x 60 events = 600 recent events).
+  // Room-wide call (taskNumbers omitted): seed_cutoff from the 20 most recently updated cards prunes all 100 historical cards.
+  const matureRoom = "room_mature_busy";
+  await client!.pool.query(`INSERT INTO rooms (id, display_name, created_at) VALUES ($1, 'Mature', now())`, [matureRoom]);
+  await client!.pool.query(
+    `INSERT INTO tasks (room_id, number, title, created_by, pr_url, created_at, updated_at)
+     SELECT $1, g, 'Hist ' || g, 'u', 'https://github.com/org/repo/pull/h-' || g,
+       timestamp with time zone '2026-01-01 00:00:00Z',
+       timestamp with time zone '2026-01-01 00:00:00Z' + (g || ' hours')::interval
+     FROM generate_series(1, 100) AS g`,
+    [matureRoom],
+  );
+  await client!.pool.query(
+    `INSERT INTO tasks (room_id, number, title, created_by, pr_url, created_at, updated_at)
+     SELECT $1, 100 + g, 'Active ' || g, 'u', 'https://github.com/org/repo/pull/a-' || g,
+       timestamp with time zone '2026-06-01 00:00:00Z',
+       timestamp with time zone '2026-06-01 00:00:00Z' + (g || ' hours')::interval
+     FROM generate_series(1, 10) AS g`,
+    [matureRoom],
+  );
+  await client!.pool.query(
+    `INSERT INTO github_room_events (
+       id, room_id, event_type, action, idempotency_key,
+       github_object_id, github_object_url, title, state, actor_login,
+       event_order_at, metadata, linked_task_id, created_at
+     )
+     SELECT 'mh_' || g, $1, 'check_run', 'completed', 'idem_mh_' || g, g::text,
+       'https://github.com/org/repo/pull/h-' || ((g - 1) % 100 + 1), 'ci', 'completed', 'bot',
+       timestamp with time zone '2026-02-01 00:00:00Z' + (g || ' seconds')::interval,
+       '{}'::jsonb, 'task_' || ((g - 1) % 100 + 1), now()
+     FROM generate_series(1, 10000) AS g`,
+    [matureRoom],
+  );
+  await client!.pool.query(
+    `INSERT INTO github_room_events (
+       id, room_id, event_type, action, idempotency_key,
+       github_object_id, github_object_url, title, state, actor_login,
+       event_order_at, metadata, linked_task_id, created_at
+     )
+     SELECT 'ma_' || g, $1, 'check_run', 'completed', 'idem_ma_' || g, g::text,
+       'https://github.com/org/repo/pull/a-' || ((g - 1) % 10 + 1), 'ci', 'completed', 'bot',
+       timestamp with time zone '2026-06-02 00:00:00Z' + (g || ' seconds')::interval,
+       '{}'::jsonb, 'task_' || (100 + ((g - 1) % 10 + 1)), now()
+     FROM generate_series(1, 600) AS g`,
+    [matureRoom],
+  );
+  await client!.pool.query("VACUUM ANALYZE tasks, github_room_events");
+
+  const matureExpected = await legacyQueryPairs(matureRoom);
+  const matureRead = await captureStatement(client!.pool, /WITH selected_tasks AS MATERIALIZED/, () =>
+    artifactStatus!.getTasksGitHubArtifactStatus(matureRoom),
+  );
+  assert.ok(matureRead.read);
+  assertEquivalentPairs(
+    matureRead.read.rows.map((r) => ({ eventId: String(r.id), taskId: String(r.task_id) })),
+    matureExpected,
+    "mature room-wide",
+  );
+  const matureExplain = await explainRead(client!.pool, matureRead.read.text, matureRead.read.values);
+  // Seed reads 600 active events (x2 indexes) + 10 old seed cards (1,000 x2) + 500 PK lookups,
+  // while the 90 remaining historical cards read 0 rows each -> far below the 10,000+ unpruned scan!
+  assert.ok(
+    matureExplain.rowsRead("github_room_events") <= 4500,
+    `mature room-wide: read ${matureExplain.rowsRead("github_room_events")} event rows (expected <= 4500)`,
+  );
+
+  // Case 3: Shared-URL fanout (50 cards sharing one PR URL with 600 events): ceil(500 / 50) = 10 events fetched, not 500!
+  const fanoutRoom = "room_shared_url_fanout";
+  await client!.pool.query(`INSERT INTO rooms (id, display_name, created_at) VALUES ($1, 'Fanout', now())`, [fanoutRoom]);
+  await client!.pool.query(
+    `INSERT INTO tasks (room_id, number, title, created_by, pr_url, created_at, updated_at)
+     SELECT $1, g, 'Shared ' || g, 'u', 'https://github.com/org/repo/pull/shared', now(), now()
+     FROM generate_series(1, 50) AS g`,
+    [fanoutRoom],
+  );
+  await client!.pool.query(
+    `INSERT INTO github_room_events (
+       id, room_id, event_type, action, idempotency_key,
+       github_object_id, github_object_url, title, state, actor_login,
+       event_order_at, metadata, linked_task_id, created_at
+     )
+     SELECT 'sf_' || g, $1, 'check_run', 'completed', 'idem_sf_' || g, g::text,
+       'https://github.com/org/repo/pull/shared', 'ci', 'completed', 'bot',
+       timestamp with time zone '2026-06-01 00:00:00Z' + (g || ' seconds')::interval,
+       '{}'::jsonb, NULL, now()
+     FROM generate_series(1, 600) AS g`,
+    [fanoutRoom],
+  );
+  await client!.pool.query("VACUUM ANALYZE tasks, github_room_events");
+
+  const fanoutExpected = await legacyQueryPairs(fanoutRoom);
+  const fanoutRead = await captureStatement(client!.pool, /WITH selected_tasks AS MATERIALIZED/, () =>
+    artifactStatus!.getTasksGitHubArtifactStatus(fanoutRoom),
+  );
+  assert.ok(fanoutRead.read);
+  assertEquivalentPairs(
+    fanoutRead.read.rows.map((r) => ({ eventId: String(r.id), taskId: String(r.task_id) })),
+    fanoutExpected,
+    "shared-url fanout",
+  );
+  const fanoutExplain = await explainRead(client!.pool, fanoutRead.read.text, fanoutRead.read.values);
+  // 20 seed cards fetch ceil(500/20)=25 events, 30 rest cards fetch ceil(500/30)=17 events + 500 PK lookups = ~542 rows.
+  assert.ok(
+    fanoutExplain.rowsRead("github_room_events") <= 650,
+    `shared-url fanout: read ${fanoutExplain.rowsRead("github_room_events")} event rows (expected <= 650)`,
+  );
 });
