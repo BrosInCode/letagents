@@ -105,9 +105,10 @@
 }
 
 /* 01-base.css removes every button outline; keyboard focus needs a ring. The
-   onboarding's own primary button shows focus with its sweep (first-run.css). */
-.primary-button:not(.onboarding-primary):focus-visible,
-.ghost-button:focus-visible {
+   onboarding's own primary button shows focus with its sweep (first-run.css).
+   :where() keeps this at one class, so a surface with its own focus style
+   (the App Agent's glow) still wins. */
+:where(.primary-button:not(.onboarding-primary), .ghost-button):focus-visible {
   outline: 2px solid var(--blue);
   outline-offset: 2px;
 }
