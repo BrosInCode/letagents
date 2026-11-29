@@ -12,7 +12,7 @@
       </div>
       <h2 :id="titleId">{{ card.title }}</h2>
       <div class="flow-state" :data-tone="flowTone(card)">
-        {{ flowStatus(card) }}<small v-if="quiet"> · no change for {{ age(card.updated_at) }}</small>
+        {{ flowStatus(card) }}
       </div>
       <div v-if="needs && !(needs.ci && card.pull_requests.length)" class="flow-attention">{{ needs.text }}</div>
       <PrStateCard v-if="card.pull_requests.length" :prs="card.pull_requests" />
@@ -50,7 +50,7 @@
       <section class="flow-section" aria-label="Details">
         <h3>Details</h3>
         <dl class="flow-facts">
-          <div><dt>Last change</dt><dd>{{ workDate(card.updated_at) }}</dd></div>
+          <div><dt>Last change</dt><dd>{{ workDate(card.updated_at) }}<template v-if="sinceText(card.updated_at, now)"> · {{ sinceText(card.updated_at, now) }}</template></dd></div>
           <div v-if="card.provider"><dt>Board</dt><dd>{{ card.room_name }} · {{ card.task_id.replace(/^task_/, "T") }}</dd></div>
           <div v-if="card.provider && card.ticket_assignee_label"><dt>{{ trackerName }} assignee</dt><dd>{{ card.ticket_assignee_label }}</dd></div>
           <div v-if="card.threads.count"><dt>Threads</dt><dd>{{ card.threads.count }}</dd></div>
@@ -74,7 +74,7 @@ import ChatAvatar from "../../ChatAvatar.vue";
 import WorkIcon from "../WorkIcon.vue";
 import { safeWorkUrl, sessionProviderLabel, sessionTitle, workDate } from "../model";
 import PrStateCard from "./PrStateCard.vue";
-import { agentNote, flowKey, flowNeeds, flowOwner, flowQuiet, flowStatus, flowTone } from "./model";
+import { agentNote, flowKey, flowNeeds, flowOwner, flowStatus, flowTone, sinceText } from "./model";
 
 const props = defineProps<{
   card: MyWorkCard;
@@ -98,7 +98,6 @@ const trackerName = computed(() => (props.card.provider ? labels[props.card.prov
 const source = computed(() => (props.card.provider ? `${trackerName.value} ticket` : "Board task"));
 const owner = computed(() => flowOwner(props.card));
 const needs = computed(() => flowNeeds(props.card));
-const quiet = computed(() => flowQuiet(props.card, props.now));
 const ticketUrl = computed(() => (props.card.provider ? safeWorkUrl(props.card.ticket_url) : null));
 const ownerNote = computed(() => {
   if (owner.value.kind === "agent") return agentNote(props.card);

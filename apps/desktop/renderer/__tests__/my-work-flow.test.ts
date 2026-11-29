@@ -16,6 +16,7 @@ import {
   prMood,
   rowCi,
   rowPullRequest,
+  sinceText,
 } from "../../../../shared/ui/my-work/flow/model";
 import { inkMood, inkShares } from "../../../../shared/ui/my-work/flow/pr-ink";
 
@@ -142,4 +143,12 @@ test("the ink ribbon gives each state its share of the pull requests", () => {
   const replay = inkShares(prs, new Set(["a", "b"]));
   assert.equal(Math.round(replay.branch * 100), 40, "during the merge replay, unjoined PRs show as the branch");
   assert.equal(Math.round(replay.merged * 100), 40);
+});
+
+test("the last change says how long ago, in words", () => {
+  assert.equal(sinceText(new Date(NOW - 68 * day).toISOString(), NOW), "68 days ago");
+  assert.equal(sinceText(new Date(NOW - day).toISOString(), NOW), "1 day ago");
+  assert.equal(sinceText(new Date(NOW - 5 * 3_600_000).toISOString(), NOW), "5 hours ago");
+  assert.equal(sinceText(new Date(NOW - 20_000).toISOString(), NOW), "just now");
+  assert.equal(sinceText(null, NOW), "");
 });

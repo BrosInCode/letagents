@@ -148,6 +148,19 @@ export function flowQuiet(card: MyWorkCard, now: number): boolean {
   return flowLane(card) !== "done" && now - time(card.updated_at) > FLOW_QUIET_MS;
 }
 
+/** How long ago, in words: "just now", "40 minutes ago", "5 hours ago", "68 days ago". */
+export function sinceText(value: string | null | undefined, now: number): string {
+  const at = value ? Date.parse(value) : NaN;
+  if (!Number.isFinite(at)) return "";
+  const minutes = Math.round((now - at) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return minutes === 1 ? "1 minute ago" : `${minutes} minutes ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return hours === 1 ? "1 hour ago" : `${hours} hours ago`;
+  const days = Math.round(hours / 24);
+  return days === 1 ? "1 day ago" : `${days} days ago`;
+}
+
 /** The section an item sits in, or null when it is old finished work or cancelled. */
 export function flowGroup(card: MyWorkCard, now: number): FlowGroup | null {
   const lane = flowLane(card);
