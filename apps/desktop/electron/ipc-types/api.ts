@@ -220,6 +220,8 @@ export interface DesktopApi {
     getStatus: () => Promise<DesktopUpdateStatus>;
     check: () => Promise<DesktopUpdateStatus>;
     install: () => Promise<DesktopUpdateStatus>;
+    /** Cancel a restart that has stalled; the update stays ready. */
+    cancelInstall?: () => Promise<DesktopUpdateStatus>;
     onStatusChanged: (callback: (status: DesktopUpdateStatus) => void) => () => void;
   };
   appAgent: {

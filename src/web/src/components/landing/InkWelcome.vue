@@ -5,7 +5,7 @@
     <div v-else class="welcome-mark" aria-hidden="true">
       <svg viewBox="-12 -12 152 152">
         <defs>
-          <linearGradient id="welcome-marble" x1="0" y1="1" x2="1" y2="0">
+          <linearGradient id="welcome-marble" gradientUnits="userSpaceOnUse" x1="0" y1="128" x2="128" y2="0">
             <stop offset="0" stop-color="#bf6026" />
             <stop offset=".45" stop-color="#a8774a" />
             <stop offset="1" stop-color="#32b381" />

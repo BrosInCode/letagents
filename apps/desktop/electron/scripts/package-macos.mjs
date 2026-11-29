@@ -9,6 +9,7 @@ import { sign } from "@electron/osx-sign";
 
 import { normalizeBundleTimestamps } from "./archive-timestamps.mjs";
 import { createDifferentialBlockmap } from "./differential-blockmap.mjs";
+import { releaseNotesFeedText } from "./release-notes.mjs";
 import { assertPackagedElectronFuses } from "./electron-fuses.mjs";
 import { notarizeWithStapleRecovery, validateStapledTicket } from "./notarization-staple-recovery.mjs";
 import { assertPackageArtifactManifest, signMacBundleWithManifest } from "./package-artifact-manifest.mjs";
@@ -43,7 +44,8 @@ const entitlements = join(root, "electron", "entitlements.mac.plist");
 const skipSigning = process.env.MACOS_SKIP_SIGNING === "1";
 const skipNotarization = skipSigning || process.env.MACOS_SKIP_NOTARIZATION === "1";
 const publishedAt = process.env.LETAGENTS_DESKTOP_RELEASE_PUBLISHED_AT?.trim() || new Date().toISOString();
-const releaseNotes = process.env.LETAGENTS_DESKTOP_RELEASE_NOTES?.trim() || `LetAgents desktop ${version}`;
+const releaseNotes = process.env.LETAGENTS_DESKTOP_RELEASE_NOTES?.trim()
+  || releaseNotesFeedText(version, { required: process.env.LETAGENTS_DESKTOP_REQUIRE_RELEASE_NOTES === "1" });
 const releaseBaseUrl = normalizeReleaseBaseUrl(
   process.env.LETAGENTS_DESKTOP_RELEASE_BASE_URL?.trim()
     || `https://downloads.letagents.chat/desktop/v${version}/`,

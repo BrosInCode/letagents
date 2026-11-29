@@ -475,36 +475,32 @@
         <button class="sidebar-topbar-action" type="button" aria-label="Select rooms" title="Select rooms"
           data-testid="sidebar-select-rooms-button" @click="startSelection()"><ListChecks aria-hidden="true" /></button>
       </div>
-      <button
+      <SidebarUpdateRow
         v-if="updatePresentation.active"
-        class="sidebar-row sidebar-settings-row sidebar-update-row"
-        :data-update-state="updatePresentation.state"
-        type="button"
-        data-testid="sidebar-update-status"
-        @click="handleSettingsRowClick"
-      >
-        <span class="system-icon" aria-hidden="true">
-          <Download v-if="updatePresentation.state === 'downloading'" />
-          <CircleCheck v-else-if="updatePresentation.state === 'ready'" />
-          <RefreshCw v-else-if="updatePresentation.state === 'installing'" />
-          <TriangleAlert v-else-if="updatePresentation.state === 'error'" />
-        </span>
-        <span class="system-copy">
-          <span>{{ updatePresentation.title }}</span>
-          <small>{{ updatePresentation.detail }}</small>
-        </span>
-        <span
-          v-if="updatePresentation.state === 'downloading'"
-          class="sidebar-update-progress"
-          role="progressbar"
-          :aria-label="updatePresentation.title"
-          aria-valuemin="0"
-          aria-valuemax="100"
-          :aria-valuenow="updatePresentation.percent ?? undefined"
+        :status="updateStatus"
+        @open="handleSettingsRowClick"
+        @install="$emit('install-update')"
+      />
+      <div v-else-if="whatsNew" :key="whatsNew.version" class="sidebar-whats-new" data-testid="sidebar-whats-new">
+        <button
+          class="sidebar-row sidebar-settings-row sidebar-whats-new-row"
+          type="button"
+          @click="$emit('open-whats-new')"
         >
-          <span :style="{ width: `${updatePresentation.percent ?? 14}%` }"></span>
-        </span>
-      </button>
+          <span class="system-icon" aria-hidden="true"><WhatsNewMark /></span>
+          <span class="system-copy">
+            <span>What's new</span>
+            <small>{{ whatsNew.headline }}</small>
+          </span>
+        </button>
+        <button
+          class="sidebar-whats-new-dismiss"
+          type="button"
+          aria-label="Dismiss What's new"
+          title="Dismiss"
+          @click="$emit('dismiss-whats-new')"
+        ><X aria-hidden="true" /></button>
+      </div>
       <SidebarAccountMenu
         :auth-status="authStatus"
         :busy="authBusy"
@@ -555,11 +551,9 @@ import {
   PanelLeftClose,
   Check,
   CheckCircle2,
-  CircleCheck,
   ChevronRight,
   Copy,
   Dot,
-  Download,
   ExternalLink,
   Inbox,
   House,
@@ -570,9 +564,7 @@ import {
   Pin,
   PinOff,
   Plus,
-  RefreshCw,
   Search,
-  TriangleAlert,
   Trash2,
   X,
 } from "@lucide/vue";
@@ -634,6 +626,9 @@ import CompanyScopeMenu from "./CompanyScopeMenu.vue";
 import type { DesktopOrganizationGitHubPage } from "../../../../../electron/ipc-types/organizations.js";
 import type { FirstRunCompanyStepState } from "../setup/types";
 import SidebarAccountMenu from "./SidebarAccountMenu.vue";
+import WhatsNewMark from "../whats-new/WhatsNewMark.vue";
+import SidebarUpdateRow from "./SidebarUpdateRow.vue";
+import "../whats-new/whats-new.css";
 import type { ProjectGroup, SidebarEntry, SystemEntry, RoomEntry } from "../types";
 import { desktopIpc } from "../../../ipc/index.js";
 import type { DesktopAuthStatus, DesktopUpdateStatus } from "../../../../../electron/ipc-types";
@@ -767,6 +762,8 @@ const props = defineProps<{
   updateStatus: DesktopUpdateStatus | null;
   authStatus: DesktopAuthStatus | null;
   authBusy: boolean;
+  /** After an update: the version this app now runs and its headline, until opened or dismissed. */
+  whatsNew?: { version: string; headline: string } | null;
 }>();
 
 const emit = defineEmits<{
@@ -781,6 +778,9 @@ const emit = defineEmits<{
   "open-messages": [];
   "open-my-work": [];
   "open-updates": [];
+  "open-whats-new": [];
+  "install-update": [];
+  "dismiss-whats-new": [];
   "open-settings": [];
   "connect-account": [];
   "sign-out": [];

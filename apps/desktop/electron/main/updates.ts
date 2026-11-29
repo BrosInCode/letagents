@@ -13,6 +13,14 @@ import {
 import { supervisorDaemonClient } from "./supervisor-daemon.js";
 import { supervisorGrantCoordinator } from "./supervisor-grant-coordinator.js";
 import { DesktopUpdateDiagnosticLog } from "./update-diagnostics.js";
+import {
+  clearInstallAttempt,
+  compareReleaseVersions,
+  previousLaunchVersion,
+  readInstallAttempt,
+  resolveInstallAttempt,
+  writeInstallAttempt,
+} from "./update-install-record.js";
 import { onDesktopReleaseAnnounced } from "./release-announcements.js";
 import { emitToMainWindow, focusMainWindow } from "./window.js";
 
@@ -25,6 +33,20 @@ let scheduledUpdateCheck: NodeJS.Timeout | null = null;
 let notifiedReleaseName: string | null = null;
 let updateDiagnostics: DesktopUpdateDiagnosticLog | null = null;
 let stopReleaseAnnouncements: (() => void) | null = null;
+/** Where a restart records the version it is about to install (set once the app is ready). */
+let installAttemptPath: string | null = null;
+let pendingLaunch: { updatedFrom: string | null; failedInstallVersion: string | null } | null = null;
+/**
+ * The listeners electron-updater added to Squirrel for this restart. A
+ * cancelled restart removes them, so a late Squirrel answer does not quit
+ * the app. (Squirrel.Mac may then still install a staged update at the next
+ * quit, without the agent handoff, the same path as a manual install.)
+ */
+let pendingInstallListeners: Array<(...args: unknown[]) => void> = [];
+
+function nativeAutoUpdater() {
+  return (electron as Partial<typeof import("electron")>).autoUpdater ?? null;
+}
 
 function desktopAutoUpdater() {
   return electronUpdaterModule.autoUpdater;
@@ -145,7 +167,25 @@ export const desktopUpdater = new DesktopUpdaterController({
     await supervisorDaemonClient.resumeAfterApplicationUpdateFailure();
     await supervisorGrantCoordinator.reconcileDesiredRunning();
   },
-  quitAndInstall: () => desktopAutoUpdater().quitAndInstall(false, true),
+  quitAndInstall: () => {
+    const native = nativeAutoUpdater();
+    const before = new Set(native?.listeners("update-downloaded") ?? []);
+    desktopAutoUpdater().quitAndInstall(false, true);
+    pendingInstallListeners = (native?.listeners("update-downloaded") ?? [])
+      .filter((listener) => !before.has(listener)) as Array<(...args: unknown[]) => void>;
+  },
+  abandonInstall: () => {
+    const native = nativeAutoUpdater();
+    for (const listener of pendingInstallListeners) native?.removeListener("update-downloaded", listener);
+    pendingInstallListeners = [];
+  },
+  recordInstallAttempt: (version) => {
+    if (!installAttemptPath || !version || !app?.getVersion) return;
+    writeInstallAttempt(installAttemptPath, { version, fromVersion: app.getVersion(), at: new Date().toISOString() });
+  },
+  clearInstallAttempt: () => {
+    if (installAttemptPath) clearInstallAttempt(installAttemptPath);
+  },
   publish: publishStatus,
   diagnostic: (event) => updateDiagnostics?.append(event),
 });
@@ -171,6 +211,25 @@ export function initializeDesktopUpdates(): void {
     error: (...values: unknown[]) => console.error("[desktop-updater]", ...values),
   };
 
+  // What the last restart did, read before this launch logs anything.
+  if (app?.getPath && app.getVersion) {
+    const userData = app.getPath("userData");
+    installAttemptPath = join(userData, "update-install-attempt.json");
+    const logPath = join(userData, "logs", "desktop-updater.jsonl");
+    const current = app.getVersion();
+    const previous = previousLaunchVersion([logPath, `${logPath}.previous`]);
+    const outcome = resolveInstallAttempt(readInstallAttempt(installAttemptPath), current, Date.now());
+    if (outcome.kind === "installed" || outcome.kind === "stale") {
+      try { clearInstallAttempt(installAttemptPath); } catch { /* resolved again next launch */ }
+    }
+    pendingLaunch = {
+      updatedFrom: outcome.kind === "installed"
+        ? outcome.fromVersion
+        : previous && compareReleaseVersions(current, previous) > 0 ? previous : null,
+      failedInstallVersion: outcome.kind === "not-applied" ? outcome.version : null,
+    };
+  }
+
   let feedUrl: string;
   try {
     feedUrl = updateBaseUrl();
@@ -185,6 +244,7 @@ export function initializeDesktopUpdates(): void {
       );
     }
     electronUpdater.setFeedURL({ provider: "generic", url: feedUrl });
+    if (pendingLaunch) desktopUpdater.noteLaunch(pendingLaunch);
   } catch (error) {
     void desktopUpdater.fail(error);
     return;

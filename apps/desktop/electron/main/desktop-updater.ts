@@ -4,6 +4,12 @@ const supportedDesktopUpdateArchitectures = new Set(["arm64", "x64"]);
 const supportedWindowsUpdateArchitectures = new Set(["x64"]);
 const DEFAULT_DOWNLOAD_ATTEMPT_LIMIT = 3;
 /**
+ * A restart normally ends within a minute (the handoff, then Squirrel staging
+ * the update, then the quit). Past this, the installer is taken to be stuck:
+ * the restart can be cancelled and the agents taken back.
+ */
+const DEFAULT_INSTALL_STALL_MS = 90_000;
+/**
  * Checks that a release announcement asks for start at most this often, so a
  * stream that reconnects again and again cannot loop on the update feed.
  */
@@ -67,7 +73,10 @@ export type DesktopUpdateDiagnosticEvent = {
     | "download_failed"
     | "download_completed"
     | "install_started"
-    | "install_failed";
+    | "install_failed"
+    | "install_stalled"
+    | "install_cancelled"
+    | "install_not_applied";
   stage?: "check" | "download" | "install";
   attempt?: number;
   attemptLimit?: number;
@@ -89,6 +98,17 @@ export interface DesktopUpdaterControllerOptions {
   prepareForInstall: () => Promise<void>;
   recoverAfterInstallFailure?: () => Promise<void>;
   quitAndInstall: () => void;
+  /** Saves the version a restart is about to install, just before the app quits. */
+  recordInstallAttempt?: (version: string | null) => void;
+  /** Forgets that record: the restart failed in this session, or was cancelled. */
+  clearInstallAttempt?: () => void;
+  /** Stops a waiting installer from quitting the app later, after a cancelled restart. */
+  abandonInstall?: () => void;
+  /** How long a restart may run before it counts as stalled. Defaults to 90 s. */
+  installStallMs?: number;
+  /** Timers for the stall check. Default: setTimeout, unref'd. */
+  setTimer?: (run: () => void, delayMs: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
   publish?: (status: DesktopUpdateStatus) => void;
   diagnostic?: (event: DesktopUpdateDiagnosticEvent) => void;
   transportAttemptLimit?: number;
@@ -226,7 +246,40 @@ export class DesktopUpdaterController {
       agentsSurviveInstall: options.agentsSurviveInstall !== false,
       canCheck: false,
       canInstall: false,
+      installFailure: null,
+      installStalled: false,
+      failedInstallVersion: null,
+      updatedFrom: null,
     });
+  }
+
+  /**
+   * What this launch learned about the last restart: it installed an update
+   * from `updatedFrom`, or it was meant to install `failedInstallVersion` and
+   * the app came back on an older version.
+   */
+  noteLaunch(launch: { updatedFrom?: string | null; failedInstallVersion?: string | null }): void {
+    this.update({
+      updatedFrom: launch.updatedFrom ?? null,
+      failedInstallVersion: launch.failedInstallVersion ?? null,
+    });
+    if (launch.failedInstallVersion) {
+      this.report({ event: "install_not_applied", stage: "install", version: launch.failedInstallVersion });
+    }
+  }
+
+  /**
+   * A stalled restart: stop waiting for the installer, take the agents back
+   * and keep the downloaded update ready. Only a restart that has stalled can
+   * be cancelled; before that, the handoff and installer are still working.
+   */
+  cancelInstall(): Promise<DesktopUpdateStatus> {
+    if (this.status.phase !== "installing" || !this.status.installStalled) return Promise.resolve(this.getStatus());
+    if (this.installRecoveryOperation) return this.installRecoveryOperation;
+    this.installRecoveryOperation = this.cancelInstallOnce().finally(() => {
+      this.installRecoveryOperation = null;
+    });
+    return this.installRecoveryOperation;
   }
 
   getStatus(): DesktopUpdateStatus {
@@ -380,9 +433,11 @@ export class DesktopUpdaterController {
     // download promise. The owning operation classifies that rejection once.
     if (this.checkOperation) return Promise.resolve(this.getStatus());
     if (this.status.phase === "ready") {
+      // A late installer error, after the app took its agents back.
       this.update({
         error: this.status.error || errorMessage(error),
         failureStage: "install",
+        installFailure: this.status.installFailure ?? "after-handoff",
         lastCheckedAt: this.now(),
       });
       return Promise.resolve(this.getStatus());
@@ -626,18 +681,34 @@ export class DesktopUpdaterController {
   }
 
   private async installOnce(): Promise<DesktopUpdateStatus> {
-    this.update({ phase: "installing", error: null, failureStage: null });
+    this.update({
+      phase: "installing",
+      error: null,
+      failureStage: null,
+      installFailure: null,
+      installStalled: false,
+      failedInstallVersion: null,
+    });
     this.report({ event: "install_started", stage: "install", version: this.status.availableVersion });
     let handoffCompleted = false;
     try {
       await this.options.prepareForInstall();
       handoffCompleted = true;
+      // The next launch compares this with its own version: a launch on an
+      // older one means the installer did not swap the app.
+      try {
+        this.options.recordInstallAttempt?.(this.status.availableVersion);
+      } catch {
+        // The record only explains a failure later; it must not stop the restart.
+      }
+      this.startStallTimer();
       this.options.quitAndInstall();
     } catch (error) {
       if (handoffCompleted) {
         return this.recoverFromInstallFailure(error);
       }
-      this.update({ phase: "ready", error: errorMessage(error), failureStage: "install" });
+      // The service kept its agents and the app never quit.
+      this.update({ phase: "ready", error: errorMessage(error), failureStage: "install", installFailure: "before-handoff" });
       this.report({
         event: "install_failed",
         stage: "install",
@@ -657,6 +728,8 @@ export class DesktopUpdaterController {
   }
 
   private async recoverFromInstallFailureOnce(error: unknown): Promise<DesktopUpdateStatus> {
+    this.clearStallTimer();
+    this.forgetInstallAttempt();
     let detail = errorMessage(error);
     if (this.options.recoverAfterInstallFailure) {
       try {
@@ -665,9 +738,72 @@ export class DesktopUpdaterController {
         detail = `${detail} Supervisor recovery also failed: ${errorMessage(recoveryError)}`;
       }
     }
-    this.update({ phase: "ready", error: detail, failureStage: "install" });
+    this.update({ phase: "ready", error: detail, failureStage: "install", installFailure: "after-handoff", installStalled: false });
     this.report({ event: "install_failed", stage: "install", version: this.status.availableVersion, detail });
     return this.getStatus();
+  }
+
+  private async cancelInstallOnce(): Promise<DesktopUpdateStatus> {
+    this.clearStallTimer();
+    try {
+      this.options.abandonInstall?.();
+    } catch {
+      // A late installer answer then installs at the next quit, as a manual install would.
+    }
+    this.forgetInstallAttempt();
+    let recoveryError: string | null = null;
+    if (this.options.recoverAfterInstallFailure) {
+      try {
+        await this.options.recoverAfterInstallFailure();
+      } catch (error) {
+        recoveryError = `The restart was cancelled. Supervisor recovery also failed: ${errorMessage(error)}`;
+      }
+    }
+    this.update({
+      phase: "ready",
+      error: recoveryError,
+      failureStage: recoveryError ? "install" : null,
+      installFailure: recoveryError ? "after-handoff" : null,
+      installStalled: false,
+    });
+    this.report({
+      event: "install_cancelled",
+      stage: "install",
+      version: this.status.availableVersion,
+      ...(recoveryError ? { detail: recoveryError } : {}),
+    });
+    return this.getStatus();
+  }
+
+  private stallTimer: unknown = null;
+
+  private startStallTimer(): void {
+    this.clearStallTimer();
+    const setTimer = this.options.setTimer ?? ((run: () => void, delayMs: number) => {
+      const timer = setTimeout(run, delayMs);
+      timer.unref?.();
+      return timer;
+    });
+    this.stallTimer = setTimer(() => {
+      this.stallTimer = null;
+      if (this.status.phase !== "installing") return;
+      this.update({ installStalled: true });
+      this.report({ event: "install_stalled", stage: "install", version: this.status.availableVersion });
+    }, this.options.installStallMs ?? DEFAULT_INSTALL_STALL_MS);
+  }
+
+  private clearStallTimer(): void {
+    if (this.stallTimer === null) return;
+    (this.options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>)))(this.stallTimer);
+    this.stallTimer = null;
+  }
+
+  private forgetInstallAttempt(): void {
+    try {
+      this.options.clearInstallAttempt?.();
+    } catch {
+      // A stale record is resolved, and removed, at the next launch.
+    }
   }
 
   private now(): string {
