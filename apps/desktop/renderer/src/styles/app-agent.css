@@ -13,19 +13,11 @@
   --app-agent-orb-error: var(--red);
   --app-agent-orb-accent: var(--app-agent-orb-active);
   --app-agent-orb-smoke: rgba(124, 141, 169, 0.2);
-}
-
-/* The App Agent is still a dark-only surface. Keep it internally coherent while
- * the Board opts into the scoped light theme. */
-.desktop-shell:has(.desktop-board-panel) .app-agent {
-  color-scheme: dark;
-}
-
-/* Its confirm cards are dark in both themes, so the main action keeps the
-   light fill the shared .primary-button used to have. */
-.app-agent .primary-button {
-  background: #f5f5f5;
-  color: #09090b;
+  /* The panel follows the theme. Its see-through fills and lines use one ink:
+     white on the dark theme (the values it always had), near-black on the
+     light one. */
+  --app-agent-ink: light-dark(#09090b, #ffffff);
+  --app-agent-active: light-dark(#2563eb, #93c5fd);
 }
 
 .desktop-shell:has(.desktop-room-control-rail) .app-agent[data-open="false"][data-state="idle"] {
@@ -133,11 +125,11 @@
 }
 
 .app-agent-panel[data-state="running"] {
-  border-color: color-mix(in srgb, #ffffff 26%, transparent);
+  border-color: color-mix(in srgb, var(--app-agent-ink) 26%, transparent);
 }
 
 .app-agent-panel[data-state="choices"] {
-  border-color: color-mix(in srgb, #ffffff 22%, transparent);
+  border-color: color-mix(in srgb, var(--app-agent-ink) 22%, transparent);
 }
 
 .app-agent-panel[data-state="confirmation"] {
@@ -218,9 +210,9 @@
   place-items: center;
   width: 32px;
   height: 32px;
-  border: 1px solid color-mix(in srgb, #ffffff 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--app-agent-ink) 12%, transparent);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.045);
+  background: color-mix(in srgb, var(--app-agent-ink) 4.5%, transparent);
   color: var(--text-secondary);
   transition:
     transform var(--duration-fast) var(--ease-out),
@@ -231,8 +223,8 @@
 
 .app-agent-icon-button:hover {
   transform: translateY(-1px);
-  border-color: color-mix(in srgb, #ffffff 22%, transparent);
-  background: rgba(255, 255, 255, 0.07);
+  border-color: color-mix(in srgb, var(--app-agent-ink) 22%, transparent);
+  background: color-mix(in srgb, var(--app-agent-ink) 7%, transparent);
   color: var(--text);
 }
 
@@ -240,10 +232,10 @@
 .app-agent-command-button:focus-visible,
 .app-agent-choice:focus-visible {
   outline: none;
-  border-color: color-mix(in srgb, #ffffff 36%, transparent);
+  border-color: color-mix(in srgb, var(--app-agent-ink) 36%, transparent);
   box-shadow:
-    0 0 0 2px rgba(255, 255, 255, 0.12),
-    0 0 24px rgba(255, 255, 255, 0.08);
+    0 0 0 2px light-dark(rgba(37, 99, 235, 0.55), rgba(255, 255, 255, 0.12)),
+    0 0 24px color-mix(in srgb, var(--app-agent-ink) 8%, transparent);
 }
 
 .app-agent-icon-button svg {
@@ -260,11 +252,11 @@
   display: grid;
   min-height: 102px;
   padding: 14px 15px;
-  border: 1px solid color-mix(in srgb, #ffffff 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--app-agent-ink) 12%, transparent);
   border-radius: 24px;
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.018)),
-    rgba(3, 3, 5, 0.46);
+    light-dark(rgba(9, 9, 11, 0.03), rgba(3, 3, 5, 0.46));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
     inset 0 0 18px rgba(255, 255, 255, 0.014),
@@ -276,14 +268,14 @@
 }
 
 .app-agent-command-surface:focus-within {
-  border-color: color-mix(in srgb, #ffffff 34%, transparent);
+  border-color: color-mix(in srgb, var(--app-agent-ink) 34%, transparent);
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.02)),
-    rgba(3, 3, 5, 0.5);
+    light-dark(rgba(9, 9, 11, 0.045), rgba(3, 3, 5, 0.5));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    0 0 0 1px rgba(255, 255, 255, 0.065),
-    0 0 30px rgba(255, 255, 255, 0.045);
+    0 0 0 1px color-mix(in srgb, var(--app-agent-ink) 6.5%, transparent),
+    0 0 30px color-mix(in srgb, var(--app-agent-ink) 4.5%, transparent);
 }
 
 .app-agent-command-surface textarea {
@@ -337,25 +329,25 @@
   min-height: 38px;
   padding-inline: 0;
   border-color: color-mix(in srgb, var(--text) 10%, transparent);
-  background: rgba(255, 255, 255, 0.045);
+  background: color-mix(in srgb, var(--app-agent-ink) 4.5%, transparent);
 }
 
 .app-agent-form .app-agent-send-button {
   width: 44px;
   min-width: 44px;
   min-height: 44px;
-  border-color: color-mix(in srgb, #ffffff 14%, transparent);
+  border-color: color-mix(in srgb, var(--app-agent-ink) 14%, transparent);
   background:
     linear-gradient(145deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.035)),
-    rgba(255, 255, 255, 0.055);
+    color-mix(in srgb, var(--app-agent-ink) 5.5%, transparent);
   color: var(--text);
 }
 
 .app-agent-form .app-agent-send-button:not(:disabled):hover {
-  border-color: color-mix(in srgb, #ffffff 26%, transparent);
+  border-color: color-mix(in srgb, var(--app-agent-ink) 26%, transparent);
   background:
     linear-gradient(145deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.045)),
-    rgba(255, 255, 255, 0.075);
+    color-mix(in srgb, var(--app-agent-ink) 7.5%, transparent);
 }
 
 .app-agent-form .app-agent-send-button:disabled {
@@ -380,11 +372,11 @@
   border-radius: 26px;
   background:
     linear-gradient(145deg, rgba(255, 255, 255, 0.066), rgba(255, 255, 255, 0.022)),
-    rgba(12, 13, 16, 0.72);
+    light-dark(rgba(9, 9, 11, 0.03), rgba(12, 13, 16, 0.72));
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
     inset 0 -22px 42px rgba(255, 255, 255, 0.018),
-    0 14px 40px rgba(0, 0, 0, 0.22);
+    0 14px 40px light-dark(rgba(0, 0, 0, 0.06), rgba(0, 0, 0, 0.22));
   isolation: isolate;
 }
 
@@ -407,13 +399,13 @@
 
 .app-agent-live-status::after {
   inset: 1px;
-  border: 1px solid rgba(255, 255, 255, 0.035);
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.025), transparent 42%);
+  border: 1px solid color-mix(in srgb, var(--app-agent-ink) 3.5%, transparent);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--app-agent-ink) 2.5%, transparent), transparent 42%);
   mask-image: linear-gradient(90deg, black, transparent 72%);
 }
 
 .app-agent-live-status[data-state="active"] {
-  border-color: color-mix(in srgb, #93c5fd 26%, rgba(255, 255, 255, 0.08));
+  border-color: color-mix(in srgb, var(--app-agent-active) 26%, color-mix(in srgb, var(--app-agent-ink) 8%, transparent));
 }
 
 .app-agent-live-status[data-state="active"]::before {
@@ -423,7 +415,7 @@
 }
 
 .app-agent-live-status[data-state="done"] {
-  border-color: color-mix(in srgb, var(--green) 30%, rgba(255, 255, 255, 0.08));
+  border-color: color-mix(in srgb, var(--green) 30%, color-mix(in srgb, var(--app-agent-ink) 8%, transparent));
 }
 
 .app-agent-live-status[data-state="done"]::before {
@@ -433,7 +425,7 @@
 }
 
 .app-agent-live-status[data-state="error"] {
-  border-color: color-mix(in srgb, var(--red) 34%, rgba(255, 255, 255, 0.08));
+  border-color: color-mix(in srgb, var(--red) 34%, color-mix(in srgb, var(--app-agent-ink) 8%, transparent));
 }
 
 .app-agent-live-status[data-state="error"]::before {
@@ -491,7 +483,7 @@
   height: 9px;
   border: 1px solid color-mix(in srgb, var(--text) 13%, transparent);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.07);
+  background: color-mix(in srgb, var(--app-agent-ink) 7%, transparent);
   color: transparent;
 }
 
@@ -501,8 +493,8 @@
 
 .app-agent-timeline li[data-state="active"] .app-agent-timeline-dot {
   width: 20px;
-  border-color: color-mix(in srgb, #93c5fd 48%, transparent);
-  background: #93c5fd;
+  border-color: color-mix(in srgb, var(--app-agent-active) 48%, transparent);
+  background: var(--app-agent-active);
   box-shadow: 0 0 18px rgba(147, 197, 253, 0.28);
   animation: app-agent-flow 1.2s var(--ease-out) infinite;
 }
@@ -522,7 +514,7 @@
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
   border-radius: 20px;
-  background: rgba(255, 255, 255, 0.035);
+  background: color-mix(in srgb, var(--app-agent-ink) 3.5%, transparent);
   color: var(--text-secondary);
   font-size: 0.84rem;
   line-height: 1.4;
@@ -538,18 +530,18 @@
 .app-agent-message[data-state="configuration_required"] {
   border-color: color-mix(in srgb, var(--red) 28%, transparent);
   background: var(--red-dim);
-  color: color-mix(in srgb, var(--red) 88%, var(--text));
+  color: light-dark(#b91c1c, color-mix(in srgb, var(--red) 88%, var(--text)));
 }
 
 .app-agent-message[data-state="choices"] {
-  border-color: color-mix(in srgb, #93c5fd 24%, transparent);
-  color: #bfdbfe;
+  border-color: color-mix(in srgb, var(--app-agent-active) 24%, transparent);
+  color: light-dark(#1d4ed8, #bfdbfe);
 }
 
 .app-agent-message[data-state="confirmation_required"] {
   border-color: color-mix(in srgb, var(--amber) 32%, transparent);
   background: var(--amber-dim);
-  color: #fde68a;
+  color: light-dark(#92400e, #fde68a);
 }
 
 .app-agent-choices {
@@ -566,7 +558,7 @@
   padding: 9px 11px;
   border: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
+  background: color-mix(in srgb, var(--app-agent-ink) 4%, transparent);
   color: var(--text);
   text-align: left;
   transition:
@@ -577,8 +569,8 @@
 
 .app-agent-choice:hover {
   transform: translateY(-1px);
-  border-color: color-mix(in srgb, #dbeafe 22%, transparent);
-  background: rgba(255, 255, 255, 0.065);
+  border-color: light-dark(color-mix(in srgb, var(--blue) 28%, transparent), color-mix(in srgb, #dbeafe 22%, transparent));
+  background: color-mix(in srgb, var(--app-agent-ink) 6.5%, transparent);
 }
 
 .app-agent-choice:disabled {
@@ -636,7 +628,7 @@
   border-radius: 24px;
   background:
     linear-gradient(145deg, rgba(245, 158, 11, 0.12), rgba(255, 255, 255, 0.025)),
-    rgba(31, 25, 11, 0.46);
+    light-dark(rgba(245, 158, 11, 0.06), rgba(31, 25, 11, 0.46));
 }
 
 .app-agent-confirmation-copy {
@@ -656,7 +648,7 @@
   padding: 3px 7px;
   border: 1px solid color-mix(in srgb, var(--amber) 24%, transparent);
   border-radius: 999px;
-  color: #fde68a;
+  color: light-dark(#92400e, #fde68a);
   font-size: 0.64rem;
   font-style: normal;
   font-weight: 760;
@@ -692,7 +684,7 @@
   padding: 7px 9px;
   border: 1px solid color-mix(in srgb, var(--text) 7%, transparent);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.035);
+  background: color-mix(in srgb, var(--app-agent-ink) 3.5%, transparent);
 }
 
 .app-agent-plan-list li::before {
@@ -711,6 +703,12 @@
   font-weight: 780;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Under the label, not under the dot: in the first column it widened the
+   dot's column and pushed the label to the middle of the row. */
+.app-agent-plan-list li > small {
+  grid-column: 2;
 }
 
 .app-agent-plan-list small,
