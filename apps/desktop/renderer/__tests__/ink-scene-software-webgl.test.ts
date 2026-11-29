@@ -2,6 +2,29 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { createInkScene, isSoftwareWebGlRenderer } from "../../../../shared/ui/ink/ink-scene";
+import { catchUpTooSlow } from "../../../../shared/ui/ink/useInkScene";
+
+const frames = (count: number, ms: number) => Array.from({ length: count }, () => ms);
+
+test("a fast GPU keeps the ink through a busy start-up", () => {
+  // 38 catch-up frames at 60 fps, plus three 500 ms app tasks (sidebar, first IPC answers).
+  assert.equal(catchUpTooSlow([...frames(18, 16.7), 500, 500, 500, ...frames(17, 16.7)]), false);
+});
+
+test("phones at 30 and 24 fps keep the ink (light mode: 59 frames)", () => {
+  assert.equal(catchUpTooSlow(frames(59, 33.3)), false);
+  assert.equal(catchUpTooSlow(frames(59, 41.7)), false);
+});
+
+test("a device drawing WebGL on its CPU gives up after 5 slow frames", () => {
+  assert.equal(catchUpTooSlow(frames(4, 450)), false);
+  assert.equal(catchUpTooSlow(frames(5, 450)), true);
+  assert.equal(catchUpTooSlow([16, 16, ...frames(6, 450)]), true);
+});
+
+test("a hidden or minimised window is a pause, not drawing", () => {
+  assert.equal(catchUpTooSlow([16, 4000, 16, 16, 3000, 16, 16, 1500, 16]), false);
+});
 
 // Renderer names as Chromium's WebGL reports them (WEBGL_debug_renderer_info).
 const SOFTWARE = [
