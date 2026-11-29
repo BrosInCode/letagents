@@ -485,6 +485,26 @@ test("an announcement at any moment after an announced check still gets its own 
   }
 });
 
+test("a step of the announced check loop that throws is dropped, not restarted without end", async () => {
+  let delayThrows = true;
+  const { updater, events } = controller({
+    checkForUpdates: async () => { events.push("check"); return { isUpdateAvailable: false }; },
+    announcementDelayMs: () => {
+      if (delayThrows) throw new Error("no random source");
+      return 0;
+    },
+    sleep: async () => {},
+  });
+  updater.announceRelease("0.2.0");
+  // A loop that restarts at once would hold the thread, and this timer would never run.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(events, []);
+
+  delayThrows = false;
+  updater.announceRelease("0.2.0");
+  await until(() => events.length === 1, "the next announcement to check");
+});
+
 test("an unsupported build and an installing update ignore announcements", async () => {
   const unsupported = controller({ supported: false, sleep: async () => {}, announcementDelayMs: () => 0 });
   unsupported.updater.announceRelease("0.2.0");

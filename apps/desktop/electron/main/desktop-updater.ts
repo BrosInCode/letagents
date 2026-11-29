@@ -274,11 +274,16 @@ export class DesktopUpdaterController {
 
   private startAnnouncedChecks(): void {
     if (this.announcementRun) return;
-    const run = this.checkAnnouncedReleases().finally(() => {
+    const run: Promise<void> = this.checkAnnouncedReleases().then(() => true, () => {
+      // A step that throws would throw again at once: forget the waiting
+      // announcement instead of starting over, so the next one starts fresh.
+      this.announcedVersion = null;
+      return false;
+    }).then((completed) => {
       if (this.announcementRun === run) this.announcementRun = null;
       // An announcement that came after the loop's last look, but before
       // this point, found the run still recorded and started none.
-      if (this.announcedVersion) this.startAnnouncedChecks();
+      if (completed && this.announcedVersion) this.startAnnouncedChecks();
     });
     this.announcementRun = run;
   }
