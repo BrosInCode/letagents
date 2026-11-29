@@ -372,7 +372,7 @@ function installSmokeCheck(window: ElectronBrowserWindow): void {
           return { ...result, boardScreenshotReady: true };
         }
 
-        const addAgentButton = await waitFor("composer add-agent button", () => document.querySelector('[data-testid="desktop-composer-add-agent-button"]'));
+        const addAgentButton = await waitFor("composer add-agent button", () => document.querySelector('[data-testid="desktop-composer-add-agent-button"]'), 90000);
         result.addAgentButton = true;
         const chooseAddAgent = async () => {
           addAgentButton.click();

@@ -110,14 +110,21 @@ export function reportDesktopIpcFailures(target: IpcMain): IpcMain {
   const report = (channel: string, listener: InvokeListener): InvokeListener => {
     if (WEBVIEW_IPC_CHANNELS.has(channel)) return listener;
     return (event, ...args) => {
+      // DEBUG BRANCH ONLY: time every IPC call in the smoke check.
+      const debug = process.env.LETAGENTS_DESKTOP_SMOKE_DEBUG === "1";
+      const startedAt = Date.now();
+      if (debug) console.log(`LETAGENTS_DESKTOP_IPC start ${channel}`);
+      const done = (outcome: string) => { if (debug) console.log(`LETAGENTS_DESKTOP_IPC end ${channel} ${outcome} ${Date.now() - startedAt}ms`); };
       let result: unknown;
       try {
         result = listener(event, ...args);
       } catch (error) {
+        done("throw");
         throw toDesktopIpcFailure(error);
       }
-      if (!isPromiseLike(result)) return result;
-      return Promise.resolve(result).catch((error: unknown) => {
+      if (!isPromiseLike(result)) { done("sync"); return result; }
+      return Promise.resolve(result).then((value) => { done("ok"); return value; }, (error: unknown) => {
+        done("err");
         throw toDesktopIpcFailure(error);
       });
     };
