@@ -209,6 +209,9 @@ export async function preflightLocalWake(
   switch (target.host) {
     case "claude_code":
       if (!deps.env[CLAUDE_MESSAGING_TOKEN_ENV]?.trim()) return "no Claude Code messaging token in this process";
+      // A Windows named pipe is not a file that stat can be trusted on; there,
+      // the token alone is the check.
+      if (deps.platform === "win32") return null;
       return await deps.exists(target.socketPath) ? null : "the Claude Code messaging socket is missing";
     case "codex":
       return await resolveCodexCli(deps) ? null : "the codex CLI was not found (set LETAGENTS_CODEX_PATH)";

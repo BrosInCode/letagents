@@ -466,3 +466,66 @@ test("preflight: a wake that cannot be sent is refused before the agent ends its
   const agy = fakeDeliverDeps();
   assert.match(await preflightLocalWake({ host: "antigravity", conversationId: CONVERSATION }, agy.deps) ?? "", /discovery file/);
 });
+
+// ---------- second review: deliveries in flight ----------
+
+/** A watcher whose deliveries wait until the test releases them. */
+function slowDeliveries(room: ReturnType<typeof fakeWatcher>, outcome: () => boolean) {
+  const inFlight: Array<() => void> = [];
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  const texts: string[] = [];
+  (room.watcher as unknown as { deps: LocalWakeWatcherDeps }).deps.deliver = (_target, text) => new Promise((resolve) => {
+    concurrent += 1;
+    maxConcurrent = Math.max(maxConcurrent, concurrent);
+    texts.push(text);
+    inFlight.push(() => { concurrent -= 1; resolve({ ok: outcome(), detail: "slow" }); });
+  });
+  return {
+    texts,
+    get maxConcurrent() { return maxConcurrent; },
+    async releaseAll() { while (inFlight.length) inFlight.shift()!(); await settle(); },
+  };
+}
+
+test("a notice that arrives during a delivery is kept and sent next", async () => {
+  const room = fakeWatcher();
+  const slow = slowDeliveries(room, () => true);
+  room.watcher.arm({ ruleId: "wake_a", roomId: "r1", repeat: false, target: CODEX, cursor: "msg_1" });
+  room.watcher.arm({ ruleId: "wake_b", roomId: "r1", repeat: false, target: CODEX, cursor: "msg_1" });
+  room.push({ messages: [notice("msg_2", "wake_a")] });
+  await settle();
+  await room.clock.advance(LOCAL_WAKE_GRACE_MS);
+  assert.equal(slow.texts.length, 1, "A's delivery is running");
+  room.push({ messages: [notice("msg_3", "wake_b")] });
+  await settle();
+  await room.clock.advance(LOCAL_WAKE_GRACE_MS);
+  assert.equal(slow.texts.length, 1, "no second delivery while the first runs");
+  await slow.releaseAll();
+  await room.clock.advance(LOCAL_WAKE_MIN_INTERVAL_MS);
+  assert.equal(slow.texts.length, 2, "B's notice was not lost");
+  assert.match(slow.texts[1]!, /wake_b/);
+  await slow.releaseAll();
+  assert.equal(slow.maxConcurrent, 1);
+});
+
+test("a failed delivery with a notice arriving meanwhile runs one timer, not two", async () => {
+  const room = fakeWatcher();
+  const slow = slowDeliveries(room, () => false);
+  room.watcher.arm({ ruleId: "wake_a", roomId: "r1", repeat: false, target: CODEX, cursor: "msg_1" });
+  room.watcher.arm({ ruleId: "wake_b", roomId: "r1", repeat: false, target: CODEX, cursor: "msg_1" });
+  room.push({ messages: [notice("msg_2", "wake_a")] });
+  await settle();
+  await room.clock.advance(LOCAL_WAKE_GRACE_MS);
+  room.push({ messages: [notice("msg_3", "wake_b")] });
+  await settle();
+  await slow.releaseAll();
+  for (let i = 0; i < 6; i += 1) {
+    await room.clock.advance(LOCAL_WAKE_MIN_INTERVAL_MS);
+    await slow.releaseAll();
+  }
+  assert.equal(slow.maxConcurrent, 1, "never two deliveries at once");
+  assert.equal(slow.texts.length, LOCAL_WAKE_DELIVERY_ATTEMPTS, "one fold, tried three times");
+  assert.match(slow.texts[0]!, /wake_a/);
+  assert.match(slow.texts.at(-1)!, /wake_a, wake_b/);
+});

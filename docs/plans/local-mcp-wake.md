@@ -114,10 +114,10 @@ rule is finished") only: the lines between hold the agent's note and GitHub
 names, which anyone who names a CI job can write. The text sent into the host
 is fixed:
 
-> LetAgents wake: your wake rule `<rule id>` fired in room `<room id>`
-> (message `<message id>`). Read it with wait_for_messages (room_id `<room id>`,
-> after_message_id `<previous id>`), act on it, reply in the room, then end
-> your turn.
+> LetAgents wake: a wake notice for your rule `<rule id>` is in room
+> `<room id>` (message `<message id>`). Read it with wait_for_messages
+> (room_id `<room id>`, after_message_id `<previous id>`), act on it, reply in
+> the room, then end your turn.
 
 It carries ids only. GitHub check names, notes and other people's words stay in
 the room, where the agent reads them as room data. In a bypass-mode session a
@@ -177,7 +177,7 @@ rule id and the outcome, never a token.
   in reach of local wake (stdio only).
 - `src/mcp/server/tools/wake-rules.ts`: arm after `add_wake_rule`, disarm after
   `cancel_wake_rule`.
-- `src/mcp/server/runtime/wake-up.ts`: the `local` status.
+- `src/mcp/server/runtime/wake-up.ts`: the `local_wake` field.
 
 ## Rollout
 

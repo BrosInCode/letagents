@@ -86,6 +86,8 @@ interface PendingWake {
   items: PendingItem[];
   attempts: number;
   timer: { cancel(): void } | null;
+  /** A delivery is running: new items wait in `items`, and no second timer starts. */
+  inFlight: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -160,6 +162,7 @@ export class LocalWakeWatcher {
     if (early) {
       // The rule fired before it was armed (a watch for another rule saw it).
       this.recentNotices.delete(input.ruleId);
+      this.markHandled(early.item.roomId, early.item.messageId);
       this.schedule(input.target, early.item);
       if (!input.repeat || early.finishes) {
         this.deps.log(`armed ${input.ruleId}: its notice was already in ${input.roomId}`);
@@ -249,8 +252,13 @@ export class LocalWakeWatcher {
       room.running = false;
       if (this.rooms.get(room.roomId) === room) {
         if (room.rules.size === 0) this.rooms.delete(room.roomId);
-        // A rule armed while the loop was leaving: watch again.
-        else if (!room.abort.signal.aborted) this.start(room);
+        // A rule armed while the loop was leaving: watch again, after a pause,
+        // so an error thrown before any await cannot restart in a tight loop.
+        else if (!room.abort.signal.aborted) {
+          this.deps.setTimer(() => {
+            if (this.rooms.get(room.roomId) === room && !room.running && !room.abort.signal.aborted) this.start(room);
+          }, RETRY_MIN_MS);
+        }
       }
     }
   }
@@ -259,8 +267,7 @@ export class LocalWakeWatcher {
     if (!isRecord(page)) throw new Error("the poll answered no page");
     const messages = Array.isArray(page.messages) ? page.messages : [];
     let previous = room.cursor;
-    let handled = this.handled.get(room.roomId);
-    if (!handled) { handled = new Set(); this.handled.set(room.roomId, handled); }
+    const handled = this.handledIn(room.roomId);
     for (const message of messages) {
       const id = isRecord(message) ? stringField(message, "id") : null;
       if (!id) continue;
@@ -283,6 +290,18 @@ export class LocalWakeWatcher {
     room.cursor = observed ?? previous ?? room.cursor;
   }
 
+  private handledIn(roomId: string): Set<string> {
+    let handled = this.handled.get(roomId);
+    if (!handled) { handled = new Set(); this.handled.set(roomId, handled); }
+    return handled;
+  }
+
+  private markHandled(roomId: string, messageId: string): void {
+    const handled = this.handledIn(roomId);
+    handled.add(messageId);
+    trimSet(handled, HANDLED_LIMIT);
+  }
+
   private rememberNotice(ruleId: string, item: PendingItem, finishes: boolean): void {
     const now = this.deps.now();
     for (const [id, notice] of this.recentNotices) if (now - notice.at > RECENT_NOTICE_TTL_MS) this.recentNotices.delete(id);
@@ -292,16 +311,19 @@ export class LocalWakeWatcher {
 
   private schedule(target: LocalWakeTarget, item: PendingItem): void {
     const key = localWakeTargetKey(target);
-    const wake = this.pending.get(key) ?? { target, items: [], attempts: 0, timer: null };
-    if (!wake.items.some((existing) => existing.roomId === item.roomId && existing.messageId === item.messageId)) wake.items.push(item);
+    const wake = this.pending.get(key) ?? { target, items: [], attempts: 0, timer: null, inFlight: false };
+    if (!wake.items.some((existing) => sameItem(existing, item))) wake.items.push(item);
     this.pending.set(key, wake);
-    if (wake.timer) return;
+    // A running delivery arms the next timer itself when it ends.
+    if (wake.timer || wake.inFlight) return;
     const now = this.deps.now();
     const last = this.sent.get(key)?.at(-1) ?? 0;
     this.armTimer(key, wake, Math.max(now + LOCAL_WAKE_GRACE_MS, last + LOCAL_WAKE_MIN_INTERVAL_MS) - now);
   }
 
+  /** The one timer of a chat's pending wake; arming again replaces it. */
   private armTimer(key: string, wake: PendingWake, ms: number): void {
+    wake.timer?.cancel();
     wake.timer = this.deps.setTimer(() => {
       wake.timer = null;
       void this.flush(key).catch((error: unknown) => {
@@ -312,7 +334,7 @@ export class LocalWakeWatcher {
 
   private async flush(key: string): Promise<void> {
     const wake = this.pending.get(key);
-    if (!wake) return;
+    if (!wake || wake.inFlight) return;
     wake.items = wake.items.filter((item) => !this.seenBy(wake.target, item.roomId, item.messageId));
     if (wake.items.length === 0) {
       this.pending.delete(key);
@@ -329,25 +351,37 @@ export class LocalWakeWatcher {
       return;
     }
     // One room per wake text: items from another room get their own wake.
-    const roomItems = wake.items.filter((item) => item.roomId === wake.items[0]!.roomId);
-    const rest = wake.items.filter((item) => item.roomId !== wake.items[0]!.roomId);
+    // The batch is a snapshot: items that arrive during the delivery stay pending.
+    const batch = wake.items.filter((item) => item.roomId === wake.items[0]!.roomId);
     wake.attempts += 1;
-    const result = await this.deps.deliver(wake.target, localWakeText(roomItems)).catch((error: unknown) => ({
-      ok: false, detail: error instanceof Error ? error.message.slice(0, 120) : "error",
-    }));
-    const rules = roomItems.map((item) => item.ruleId).join(", ");
+    wake.inFlight = true;
+    let result: LocalWakeDelivery;
+    try {
+      result = await this.deps.deliver(wake.target, localWakeText(batch)).catch((error: unknown) => ({
+        ok: false, detail: error instanceof Error ? error.message.slice(0, 120) : "error",
+      }));
+    } finally {
+      wake.inFlight = false;
+    }
+    const rules = batch.map((item) => item.ruleId).join(", ");
     this.deps.log(`wake for ${rules} via ${wake.target.host}: ${result.ok ? "sent" : "failed"} (${result.detail}), attempt ${wake.attempts}`);
     if (result.ok || wake.attempts >= LOCAL_WAKE_DELIVERY_ATTEMPTS) {
       if (result.ok) history.push(this.deps.now());
-      wake.items = rest;
+      wake.items = wake.items.filter((item) => !batch.some((sent) => sameItem(sent, item)));
       wake.attempts = 0;
     }
+    if (this.pending.get(key) !== wake) return; // stopAll() ran meanwhile
     if (wake.items.length === 0) {
+      wake.timer?.cancel();
       this.pending.delete(key);
       return;
     }
     this.armTimer(key, wake, LOCAL_WAKE_MIN_INTERVAL_MS);
   }
+}
+
+function sameItem(left: PendingItem, right: PendingItem): boolean {
+  return left.roomId === right.roomId && left.messageId === right.messageId;
 }
 
 export function defaultLocalWakeWatcherDeps(pollRoom: LocalWakeWatcherDeps["pollRoom"]): LocalWakeWatcherDeps {
