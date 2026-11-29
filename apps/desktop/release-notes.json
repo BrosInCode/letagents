@@ -2,6 +2,32 @@
   "format": 1,
   "releases": [
     {
+      "version": "0.1.147",
+      "date": "2026-11-29",
+      "headline": "Light mode, made clearer",
+      "items": [
+        {
+          "kind": "improved",
+          "title": "Main buttons stand out in light mode",
+          "body": "The main action on a page, such as Connect GitHub, Ask to join or Done, is now a dark button in light mode. Before, it was a pale button that was easy to miss.",
+          "action": {
+            "label": "Open Styling",
+            "target": "settings:styling"
+          }
+        },
+        {
+          "kind": "fixed",
+          "title": "The App Agent is readable in light mode",
+          "body": "The App Agent's prompt box, progress, choices and confirm cards now follow light mode. Before, they showed as dark boxes with dark text."
+        },
+        {
+          "kind": "improved",
+          "title": "See which button has keyboard focus",
+          "body": "When you move with the Tab key, the main and secondary buttons show a blue ring, so you can see where Enter will go."
+        }
+      ]
+    },
+    {
       "version": "0.1.146",
       "date": "2026-11-29",
       "headline": "Updates arrive within a minute",
