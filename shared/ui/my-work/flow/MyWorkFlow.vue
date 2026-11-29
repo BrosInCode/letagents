@@ -26,7 +26,7 @@
       </div>
       <div ref="listWrap" class="flow-list-wrap">
         <div class="flow-kb" :data-show="kbRow !== null" :style="kbStyle" aria-hidden="true" />
-        <div ref="list" class="flow-list" @pointerover="tipOver" @pointerleave="hideTip()" @pointermove="kbOff">
+        <div ref="list" class="flow-list" :aria-busy="firstLoad" @pointerover="tipOver" @pointerleave="hideTip()" @pointermove="kbOff">
           <section
             v-for="section in sections"
             :key="section.id"
@@ -75,9 +75,31 @@
               </div>
             </div>
           </section>
-          <div v-if="!sections.length && !error" class="flow-empty" data-testid="my-work-empty">
-            <h2>{{ loading ? "Loading your work…" : "Nothing assigned to you" }}</h2>
-            <p v-if="!loading">Tickets and board tasks assigned to you or your agents appear here.</p>
+          <!-- First load: the real layout in grey, so nothing moves when the rows arrive. -->
+          <div v-if="firstLoad" class="flow-skeleton" data-testid="my-work-loading" aria-hidden="true">
+            <section v-for="(group, g) in SKELETON" :key="g" class="flow-group">
+              <div class="flow-group-head flow-skel-head"><span class="flow-skel" :style="{ width: `${group.head}px` }" /><span class="flow-skel" style="width: 14px" /></div>
+              <div v-for="(title, r) in group.rows" :key="r" class="flow-row flow-skel-row" :style="{ '--i': g * 4 + r }">
+                <span class="flow-skel" style="width: 44px" />
+                <span class="flow-skel" :style="{ width: `${title}%` }" />
+                <span class="flow-skel-status"><i class="flow-skel" /><span class="flow-skel" style="width: 64px" /></span>
+                <span class="flow-skel" style="width: 54px" />
+                <span class="flow-skel flow-skel-avatar" />
+                <span />
+              </div>
+            </section>
+          </div>
+          <!-- Older pages still loading: one faint row holds the place at the end. -->
+          <div v-else-if="autoLoading && sections.length" class="flow-skeleton flow-skeleton-tail" aria-hidden="true">
+            <div class="flow-row flow-skel-row" style="--i: 0">
+              <span class="flow-skel" style="width: 44px" /><span class="flow-skel" style="width: 46%" />
+              <span class="flow-skel-status"><i class="flow-skel" /><span class="flow-skel" style="width: 64px" /></span>
+              <span class="flow-skel" style="width: 54px" /><span class="flow-skel flow-skel-avatar" /><span />
+            </div>
+          </div>
+          <div v-if="!sections.length && !error && !loading && !autoLoading" class="flow-empty" data-testid="my-work-empty">
+            <h2>Nothing assigned to you</h2>
+            <p>Tickets and board tasks assigned to you or your agents appear here.</p>
           </div>
         </div>
       </div>
@@ -194,6 +216,20 @@ const who = ref<FlowWho>("all");
 const now = ref(Date.now());
 const collapsed = ref(new Set<FlowGroup>(["quiet", "done"]));
 const sections = computed(() => flowSections(cards.value, who.value, now.value));
+/** Placeholder sections for the first load: a header width and each row's title width (%). */
+const SKELETON = [
+  { head: 64, rows: [62, 48, 70] },
+  { head: 78, rows: [54, 66, 40, 58] },
+];
+const firstLoad = computed(() => !cards.value.length && !error.value && (loading.value || autoLoading.value));
+/* When the first rows arrive they fade in from the top, a few at a time. */
+watch(firstLoad, (now, was) => {
+  if (!was || now || reduced) return;
+  void nextTick(() => {
+    [...(list.value?.querySelectorAll<HTMLElement>(".flow-group-head, .flow-row") ?? [])].slice(0, 14).forEach((el, index) =>
+      el.animate([{ opacity: 0, transform: "translateY(3px)" }, { opacity: 1, transform: "none" }], { duration: 220, delay: index * 18, easing: "cubic-bezier(0.23, 1, 0.32, 1)", fill: "backwards" }));
+  });
+});
 const freshGroup = ref<FlowGroup | null>(null);
 
 /* Sessions on this computer (desktop only): read when My work opens and when the window comes back. */

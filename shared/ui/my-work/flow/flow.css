@@ -133,6 +133,20 @@
 .flow-row[data-selected="true"] { background: var(--bg); border-radius: 6px; border-bottom-color: transparent; box-shadow: inset 2px 0 0 var(--flow-text), 0 0 0 1px var(--work-line); }
 .flow-heading, .flow-seg, .flow-group-head { transition: opacity 200ms ease, color 120ms ease; }
 
+/* Loading: the real layout in grey, with the room's light sweep running down the rows */
+.flow-skeleton { display: flex; flex-direction: column; gap: 32px; animation: flow-skel-in 240ms ease-out 150ms both; }
+@keyframes flow-skel-in { from { opacity: 0; } }
+.flow-skeleton-tail { opacity: 0.5; margin-top: -32px; animation-delay: 0ms; }
+.flow-skel-head { pointer-events: none; }
+.flow-skel-row { cursor: default; pointer-events: none; }
+.flow-skel { position: relative; display: block; height: 10px; overflow: hidden; border-radius: 999px; background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.075)); }
+.flow-skel::after { content: ""; position: absolute; inset: 0; transform: translateX(-100%); background: linear-gradient(90deg, transparent, light-dark(rgba(255, 255, 255, 0.42), rgba(255, 255, 255, 0.11)), transparent); animation: flow-skel-sheen 1.35s ease-in-out infinite; animation-delay: calc(var(--i, 0) * 80ms); }
+@keyframes flow-skel-sheen { to { transform: translateX(100%); } }
+.flow-skel-row .flow-skel:nth-child(2) { height: 12px; }
+.flow-skel-status { display: inline-flex; align-items: center; gap: 7px; }
+.flow-skel-status > i.flow-skel { width: 6px; height: 6px; flex: none; }
+.flow-skel-avatar { width: 22px; height: 22px; border-radius: 50%; }
+
 /* Keyboard highlight: placed at once, never animated */
 .flow-kb { position: absolute; left: 0; right: 0; top: 0; z-index: 0; border-radius: 8px; background: var(--work-hover); box-shadow: inset 2px 0 0 var(--flow-text); opacity: 0; pointer-events: none; }
 .flow-kb[data-show="true"] { opacity: 1; }
@@ -274,6 +288,6 @@
   .flow-panel, .flow-panel[data-show="true"] { transform: none; }
   .flow-tip, .flow-tip[data-show="true"] { transform: translate(-50%, calc(-100% - 8px)); }
   .flow-tip[data-below="true"], .flow-tip[data-below="true"][data-show="true"] { transform: translate(-50%, 8px); }
-  .flow-panel[data-stagger="true"] .flow-panel-body > *, .flow-needs-dot, .flow-avatar-state, .flow-session small[data-working="true"]::before, .flow-spin, .flow-draw path, .flow-draw circle { animation: none; stroke-dashoffset: 0; }
+  .flow-panel[data-stagger="true"] .flow-panel-body > *, .flow-needs-dot, .flow-avatar-state, .flow-skel::after, .flow-skeleton, .flow-session small[data-working="true"]::before, .flow-spin, .flow-draw path, .flow-draw circle { animation: none; stroke-dashoffset: 0; }
   .flow-row:active, .flow-button:active, .flow-icon-button:active, .flow-text-button:active { transform: none; }
 }
