@@ -57,6 +57,7 @@ import { pageThemeModeOf } from "./room-pages";
 import { pageUpdateChanges, pendingPageVersion, previousLiveVersion, rolledBackFrom, type PageGrantSheetState } from "./room-page-admin";
 import { requestRoomPagesRefresh } from "./useRoomPages";
 import type { DesktopRoomPageInfo } from "../../../../../../electron/ipc-types";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 type PageStatus = "loading" | "running" | "failed" | "stopped";
 
@@ -145,7 +146,7 @@ async function undo(version: number): Promise<void> {
     requestRoomPagesRefresh();
     await loadInfo();
   } catch (error) {
-    bannerError.value = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "") : "The page could not be rolled back.";
+    bannerError.value = safeUserVisibleErrorDetail(error, "The page could not be rolled back.");
   } finally {
     undoing.value = false;
   }
@@ -205,7 +206,7 @@ async function start(): Promise<void> {
   } catch (error) {
     if (run !== generation) return;
     status.value = "failed";
-    errorText.value = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "") : "";
+    errorText.value = safeUserVisibleErrorDetail(error, "");
   }
 }
 

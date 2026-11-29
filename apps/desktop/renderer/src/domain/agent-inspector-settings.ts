@@ -3,6 +3,7 @@ import type {
   DesktopSupervisorAgentConfiguration,
   DesktopSupervisorRoomMove,
 } from "../../../electron/ipc-types";
+import { errorTextForMatching } from "./user-visible-error";
 
 export type AgentInspectorConfigurationDraft = Pick<
   DesktopSupervisorAgentConfiguration,
@@ -120,7 +121,7 @@ export function supervisorGenerationIsCurrent(previousGeneration: number | null,
 }
 
 export function isStaleDaemonGenerationError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error ?? "");
+  const message = errorTextForMatching(error);
   return /stale daemon generation|stale or invalid|changed generation/i.test(message);
 }
 

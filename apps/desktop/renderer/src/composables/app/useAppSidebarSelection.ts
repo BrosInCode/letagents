@@ -14,6 +14,7 @@ import {
 } from "../../domain/sidebar-room-selection";
 import { applySidebarRoomOrder } from "../../domain/sidebar-room-order";
 import type { AppContextOf } from "./context";
+import { safeUserVisibleErrorDetail } from "../../domain/user-visible-error";
 
 /** Sidebar entry selection, multi-select, and batch room actions. */
 export function useAppSidebarSelection(context: unknown) {
@@ -183,9 +184,7 @@ export function useAppSidebarSelection(context: unknown) {
         : await app.batchHideSidebarRooms(targets);
     } catch (caught) {
       sidebarBatchActionBusy.value = null;
-      sidebarBatchDialogError.value = caught instanceof Error
-        ? caught.message
-        : `The selected rooms could not be ${action === "conclude" ? "concluded" : "hidden"}.`;
+      sidebarBatchDialogError.value = safeUserVisibleErrorDetail(caught, `The selected rooms could not be ${action === "conclude" ? "concluded" : "hidden"}.`);
       return;
     }
     sidebarBatchActionBusy.value = null;

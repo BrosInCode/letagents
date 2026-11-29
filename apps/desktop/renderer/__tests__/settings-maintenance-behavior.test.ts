@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { parse, compileScript } from "@vue/compiler-sfc";
 import ts from "typescript";
 import * as Vue from "vue";
+import * as userVisibleError from "../src/domain/user-visible-error";
 import type { DesktopUpdateStatus } from "../../electron/ipc-types";
 import { desktopUpdateAgentsNotice, desktopUpdatePresentation } from "../src/domain/desktop-update-status";
 
@@ -29,6 +30,7 @@ async function component(maintenance: { getStatus(): Promise<{ held: boolean; re
   const modules: Record<string, any> = {
     vue: Vue,
     "@lucide/vue": Object.fromEntries(["CircleCheck", "Download", "RefreshCw", "Sparkles", "TriangleAlert"].map(name => [name, { render: () => null }])),
+    "../../../../domain/user-visible-error": userVisibleError,
     "../../../../ipc/index.js": { desktopIpc: { maintenance } },
     "../../../../domain/desktop-update-status": { desktopUpdateAgentsNotice, desktopUpdatePresentation },
     "../SettingsRow.vue": { default: Vue.defineComponent({

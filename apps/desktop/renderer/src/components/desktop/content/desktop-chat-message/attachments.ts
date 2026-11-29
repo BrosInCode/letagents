@@ -4,6 +4,7 @@ import type {
 } from "../../../../../../electron/ipc-types";
 import { formatBytes } from "../attachments/formatting";
 import { isHtmlDemoFile } from "./live-demo/protocol";
+import { errorTextForMatching } from "../../../../domain/user-visible-error";
 
 export function formatDisplayBytes(bytes: number): string {
   return bytes > 0 ? formatBytes(bytes) : "";
@@ -58,9 +59,7 @@ export function isHtmlDemoAttachment(attachment: DesktopRoomMessageAttachment): 
 
 /** Main's reason for a failure, without Electron's IPC wrapper; `fallback` when it gave none. */
 export function ipcErrorText(error: unknown, fallback: string): string {
-  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  const text = raw.replace(/^Error invoking remote method '[^']*':\s*/, "").replace(/^(?:[A-Za-z]*Error:\s*)+/, "").trim();
-  return text || fallback;
+  return errorTextForMatching(error) || fallback;
 }
 
 /** Main's reason a demo did not open, without Electron's IPC wrapper. */
