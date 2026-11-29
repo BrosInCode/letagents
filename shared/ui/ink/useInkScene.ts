@@ -1,6 +1,29 @@
 import { onMounted, onUnmounted, ref, type Ref } from "vue";
 import { createInkScene, type InkMode, type InkScene } from "./ink-scene";
 
+/**
+ * The hidden catch-up to a formed mark takes 38 frames (59 in light mode). It is judged by
+ * its frames, not its total time: the device is too slow when at least 5 frames took over
+ * 100 ms and so did the median frame (a device drawing WebGL on its CPU took ~450 ms a
+ * frame). A few long app tasks, even the first frames of a busy start-up, or a phone at
+ * 24-30 fps, keep the ink.
+ */
+const CATCH_UP_SLOW_FRAMES = 5;
+const CATCH_UP_SLOW_FRAME_MS = 100;
+
+/**
+ * Whether the frame gaps of a hidden catch-up show a device too slow for the ink. The
+ * caller leaves out a gap that spans a hidden page (it is a pause, not drawing).
+ */
+export function catchUpTooSlow(frameGaps: readonly number[]): boolean {
+  if (frameGaps.filter((gap) => gap > CATCH_UP_SLOW_FRAME_MS).length < CATCH_UP_SLOW_FRAMES) return false;
+  const sorted = frameGaps.slice().sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)]! > CATCH_UP_SLOW_FRAME_MS;
+}
+
+/** Set once the ink proved unavailable or too slow here: later loaders show the static mark at once. */
+let inkUnavailable = false;
+
 export interface InkMarkPlacement {
   /** Where the mark forms, in uv (y up). */
   center: [number, number];
@@ -41,7 +64,10 @@ export interface UseInkSceneOptions {
  * - A new window shape makes the scene again (the grids are sized to the shape), but a change
  *   of height alone by under 15% (a phone address bar) does not.
  * - A device that could not hold the opening near 60 fps gets no extra ink work.
- * - Missing WebGL2 half-float targets or a lost context switch to `fallback` (a static mark).
+ * - Missing WebGL2 half-float targets, software WebGL, a lost context, or a hidden catch-up
+ *   whose frames are too slow (`catchUpTooSlow`) switch to `fallback` (a static mark). No
+ *   scene and a too-slow catch-up hold for the rest of the page's life; a lost context
+ *   (often a GPU reset) does not.
  * - Unmounting gives the WebGL context back at once.
  */
 export function useInkScene(options: UseInkSceneOptions) {
@@ -67,6 +93,23 @@ export function useInkScene(options: UseInkSceneOptions) {
   let pendingMode: InkMode | null = null;
   let mountedCanvas: HTMLCanvasElement | null = null;
   let removalFrame = 0;
+  /** The gaps between frames of the current hidden catch-up. */
+  let catchUpGaps: number[] = [];
+  /** The page was hidden since the last frame: the next gap is a pause, not drawing. */
+  let pausedSinceFrame = false;
+  const onVisibility = () => { if (document.hidden) pausedSinceFrame = true; };
+
+  function giveUp() {
+    inkUnavailable = true;
+    cancelAnimationFrame(frame);
+    stopLive();
+    observer?.disconnect();
+    document.removeEventListener("visibilitychange", onVisibility);
+    clearTimeout(rebuildTimer);
+    scene?.dispose(true);
+    scene = null;
+    fallback.value = true;
+  }
 
   function openingTime(now = performance.now()) {
     if (!scene) return 0;
@@ -78,6 +121,13 @@ export function useInkScene(options: UseInkSceneOptions) {
     if (!scene) return;
     // The clock starts on the first drawn frame, as CSS animations do.
     if (!startedAt) startedAt = now;
+    // A hidden catch-up whose frames are too slow for this device (each slice held the
+    // page): show the static mark and let the page go on.
+    if (veiled.value && lastFrame && !pausedSinceFrame) {
+      catchUpGaps.push(now - lastFrame);
+      if (catchUpTooSlow(catchUpGaps)) { giveUp(); return; }
+    }
+    pausedSinceFrame = false;
     const t = openingTime(now);
     const caughtUp = scene.render(t);
     if (caughtUp && !veiled.value && t < scene.end && lastFrame) frameTimes.push(now - lastFrame);
@@ -92,6 +142,7 @@ export function useInkScene(options: UseInkSceneOptions) {
   function runOpening() {
     cancelAnimationFrame(frame);
     lastFrame = 0;
+    catchUpGaps = [];
     frame = requestAnimationFrame(tick);
   }
 
@@ -152,9 +203,13 @@ export function useInkScene(options: UseInkSceneOptions) {
   function start() {
     const canvas = options.canvas.value;
     if (!canvas || scene) return;
+    // Known here already: no WebGL context only to learn it again. The page still places
+    // its mark (the website's static mark is positioned from that measure).
+    if (inkUnavailable) { options.placeMark?.(); fallback.value = true; return; }
     mountedCanvas = canvas;
     scene = build(canvas);
-    if (!scene) { fallback.value = true; return; }
+    if (!scene) { inkUnavailable = true; fallback.value = true; return; }
+    document.addEventListener("visibilitychange", onVisibility);
     canvas.addEventListener("webglcontextlost", onContextLost, { once: true });
     observer = new ResizeObserver(onResize);
     observer.observe(canvas);
@@ -234,6 +289,7 @@ export function useInkScene(options: UseInkSceneOptions) {
     scene = null;
   }
   onUnmounted(() => {
+    document.removeEventListener("visibilitychange", onVisibility);
     clearTimeout(rebuildTimer);
     cancelAnimationFrame(frame);
     cancelAnimationFrame(waitFrame);

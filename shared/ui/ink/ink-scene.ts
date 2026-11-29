@@ -196,10 +196,39 @@ export interface InkScene {
   pulse(x: number, y: number): void;
 }
 
-/** Returns null when the browser cannot render half-float textures; the page then shows its static mark. */
+/**
+ * A WebGL renderer that draws on the CPU: Windows' WARP ("Microsoft Basic Render Driver"),
+ * SwiftShader, Mesa's llvmpipe. With no GPU the browser also composites in software and
+ * reads every WebGL frame back, so each slice of the fluid holds the page's main thread:
+ * a GPU-less Windows machine froze the desktop's first load for 15 s.
+ */
+const SOFTWARE_RENDERER = /\b(?:swiftshader|llvmpipe|softpipe|lavapipe)\b|basic render driver|software (?:adapter|rasterizer|renderer)/i;
+
+export function isSoftwareWebGlRenderer(name: string | null | undefined): boolean {
+  return Boolean(name && SOFTWARE_RENDERER.test(name));
+}
+
+function webGlRendererName(gl: WebGL2RenderingContext): string | null {
+  try {
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const name: unknown = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    return typeof name === "string" ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns null when the browser cannot render half-float textures, or renders WebGL in
+ * software; the page then shows its static mark.
+ */
 export function createInkScene(canvas: HTMLCanvasElement, options: InkSceneOptions = {}): InkScene | null {
   const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false });
   if (!gl) return null;
+  if (isSoftwareWebGlRenderer(webGlRendererName(gl))) {
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return null;
+  }
   // Half-float colour targets: some mobile GPUs offer only the half-float extension.
   if (!gl.getExtension("EXT_color_buffer_float") && !gl.getExtension("EXT_color_buffer_half_float")) return null;
   gl.getExtension("OES_texture_float_linear");
