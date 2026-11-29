@@ -33,6 +33,7 @@ import type { DesktopAuthStatus, DesktopRentalProviderSettings, DesktopRentalPro
 import { desktopIpc } from "../../../../ipc/index.js";
 import DesktopSelectField from "../../controls/DesktopSelectField.vue";
 import { thisComputerLabel } from "../../../../domain/supervised-agents-support";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 const thisComputer = thisComputerLabel();
 const props = defineProps<{ authStatus: DesktopAuthStatus | null }>();
 const settings = ref<DesktopRentalProviderSettings | null>(null);
@@ -45,8 +46,8 @@ const concurrentSelection = computed({ get: () => String(draft.maxConcurrentSess
 const defaultDurationSelection = computed({ get: () => String(draft.defaultTimeLimitMinutes), set: (value: string) => { draft.defaultTimeLimitMinutes = Number(value); } });
 watch(settings, (next) => { if (!next) return; draft.maxConcurrentSessions = next.maxConcurrentSessions; draft.defaultTimeLimitMinutes = next.defaultTimeLimitMinutes; }, { immediate: true });
 onMounted(() => { void load(); });
-async function load(): Promise<void> { error.value = null; try { const bridge = desktopIpc.rental; if (!bridge?.getProviderSettings) throw new Error('Restart LetAgents Desktop to load renting settings.'); settings.value = await bridge.getProviderSettings(); } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Could not load renting settings.'; } }
-async function save(input: DesktopRentalProviderSettingsInput): Promise<void> { if (!desktopIpc.rental?.updateProviderSettings) return; saving.value = true; error.value = null; try { settings.value = await desktopIpc.rental.updateProviderSettings(input); } catch (cause) { error.value = cause instanceof Error ? cause.message : 'Could not save renting settings.'; } finally { saving.value = false; } }
+async function load(): Promise<void> { error.value = null; try { const bridge = desktopIpc.rental; if (!bridge?.getProviderSettings) throw new Error('Restart LetAgents Desktop to load renting settings.'); settings.value = await bridge.getProviderSettings(); } catch (cause) { error.value = safeUserVisibleErrorDetail(cause, 'Could not load renting settings.'); } }
+async function save(input: DesktopRentalProviderSettingsInput): Promise<void> { if (!desktopIpc.rental?.updateProviderSettings) return; saving.value = true; error.value = null; try { settings.value = await desktopIpc.rental.updateProviderSettings(input); } catch (cause) { error.value = safeUserVisibleErrorDetail(cause, 'Could not save renting settings.'); } finally { saving.value = false; } }
 function toggleRuntime(providerId: DesktopRentalRuntimeId, enabled: boolean): void { const runtimes = (settings.value?.runtimes || []).map((runtime) => ({ providerId: runtime.providerId, enabled: runtime.providerId === providerId ? enabled : runtime.enabled })); void save({ runtimes }); }
 </script>
 

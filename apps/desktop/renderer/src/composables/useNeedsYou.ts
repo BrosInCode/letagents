@@ -5,6 +5,7 @@ import type { DesktopRoomThreadInboxPage } from '../../../electron/ipc-types.js'
 import { desktopBridgeUpgradeMessage, desktopIpc } from '../ipc/index.js';
 import { roomReadKey } from '../domain/desktop-room-read-state';
 import { reuseUnchanged } from '../domain/reuse-unchanged';
+import { safeUserVisibleErrorDetail } from "../domain/user-visible-error";
 
 export function useNeedsYou() {
   const data = ref<DesktopNeedsYou | null>(null);
@@ -37,7 +38,7 @@ export function useNeedsYou() {
         // A poll that found nothing new keeps every reference, so Inbox does not re-render.
         data.value = reuseUnchanged(toRaw(data.value), result); error.value = '';
       }
-    } catch (cause) { if (current === generation) error.value = cause instanceof Error ? cause.message : 'Unable to load Inbox.'; }
+    } catch (cause) { if (current === generation) error.value = safeUserVisibleErrorDetail(cause, 'Unable to load Inbox.'); }
     finally {
       if (current === generation) {
         loading.value = false;

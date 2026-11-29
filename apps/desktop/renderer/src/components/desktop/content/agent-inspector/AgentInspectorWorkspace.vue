@@ -22,6 +22,7 @@ import ContributionDescription from '../room-chat/ContributionDescription.vue';
 import { formatShortDateTime } from '../../../../domain/time';
 import WorkspaceDiff from './WorkspaceDiff.vue';
 import WorkspaceReader from './WorkspaceReader.vue';
+import { desktopIpc } from "../../../../ipc/index.js";
 const props = defineProps<{ work: readonly DesktopRoomAgentWork[]; agentKey: string | null; sourceMessageId?: string | null; requestVersion?: number; filePath?: string; status: string }>();
 const selected = ref<DesktopRoomAgentWork | null>(null);
 const turn = ref(false);
@@ -52,12 +53,12 @@ watch([selected, retryReview], async ([work], _, onCleanup) => {
   let cancelled = false;
   const requestId = crypto.randomUUID();
   activeRequestId.value = requestId;
-  onCleanup(() => { cancelled = true; void window.letagentsDesktop?.app.closeWorkspaceReview?.({ requestId }).catch(() => {}); });
+  onCleanup(() => { cancelled = true; void desktopIpc.app?.closeWorkspaceReview?.({ requestId }).catch(() => {}); });
   review.value = null; reviewState.value = 'idle';
   if (!work || !('workspace' in work.summary)) return;
   const needsFullReview = [work.summary.workspace, work.summary.contribution?.changes].some(value => value && (value.patch_truncated || value.hidden_files));
   if (!needsFullReview) return;
-  const load = window.letagentsDesktop?.app.readWorkspaceReview;
+  const load = desktopIpc.app?.readWorkspaceReview;
   if (!load) { reviewState.value = 'unavailable'; return; }
   reviewState.value = 'loading';
   try {
@@ -75,7 +76,7 @@ watch([selected, retryReview], async ([work], _, onCleanup) => {
   } catch { if (!cancelled) reviewState.value = 'error'; }
 }, { immediate: true });
 async function loadPage(path: string, options: import('../../../../domain/workspace-diff').WorkspaceDiffPageOptions) {
-  const load = window.letagentsDesktop?.app.readWorkspaceReviewPage;
+  const load = desktopIpc.app?.readWorkspaceReviewPage;
   if (!load) throw new Error('Review is unavailable.');
   return load({ requestId: activeRequestId.value, view: turn.value ? 'contribution' : 'workspace', path, ...options });
 }

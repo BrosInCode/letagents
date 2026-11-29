@@ -1,5 +1,6 @@
 import type { DesktopApi } from "../../../electron/ipc-types/api.js";
 import { toIpcPayload } from "../domain/ipc-payload.js";
+import { toDesktopIpcError } from "../../../electron/ipc-error.js";
 
 export function desktopBridgeUpgradeMessage(): string {
   return "Restart LetAgents Desktop to load the latest room tools.";
@@ -15,12 +16,22 @@ function wrapArgs(args: unknown[]): unknown[] {
 
 type AnyFn = (...args: never[]) => unknown;
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return typeof (value as { then?: unknown } | null)?.then === "function";
+}
+
 function wrapMethod<T extends AnyFn>(method: T, methodPath: string): T {
   const wrapped = ((...args: never[]) => {
     if (typeof method !== "function") {
       throw new Error(`${desktopBridgeUpgradeMessage()} (missing ${methodPath})`);
     }
-    return method(...(wrapArgs(args) as never[]));
+    const result = method(...(wrapArgs(args) as never[]));
+    // A call that fails in main rejects with one error type: a clean message,
+    // a kind and the HTTP status (see electron/ipc-error.ts).
+    if (!isPromiseLike(result)) return result;
+    return Promise.resolve(result).catch((error: unknown) => {
+      throw toDesktopIpcError(error);
+    });
   }) as T;
   return wrapped;
 }
@@ -47,6 +58,10 @@ function wrapNamespace<T extends object>(
           (value as AnyFn).bind(namespace) as AnyFn,
           `letagentsDesktop.${namespaceName}.${prop}`,
         );
+      }
+      // A nested group of calls (`connectors.rules`) gets the same wrapping.
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        return wrapNamespace(`${namespaceName}.${prop}`, value);
       }
       return value;
     },
@@ -82,7 +97,8 @@ export const desktopIpc: DesktopApi = createDesktopIpcClient();
 
 /** Room namespace with upgrade-guard semantics for optional methods. */
 export function getRoomBridge(): Partial<DesktopApi["room"]> | undefined {
-  return getDesktopApi()?.room as Partial<DesktopApi["room"]> | undefined;
+  const room = getDesktopApi()?.room;
+  return room ? wrapNamespace("room", room) as Partial<DesktopApi["room"]> : undefined;
 }
 
 export { toIpcPayload };

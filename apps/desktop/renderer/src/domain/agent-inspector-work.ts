@@ -8,6 +8,7 @@ import type {
 } from "../../../electron/ipc-types";
 import { roomArtifactTimelineItems, type RoomArtifactTimelineItem } from "./room-artifacts";
 import type { RetainedExecutionDetail } from "../../../shared/execution-protocol";
+import { safeUserVisibleErrorDetail } from "./user-visible-error";
 
 type RecordedTurn = Extract<RetainedExecutionDetail, { availability: "available" }>["turns"][number];
 type RuntimeControl = NonNullable<DesktopSupervisorAgentInspectorDetail["runtime_control"]>;
@@ -100,7 +101,7 @@ export async function readAgentInspectorWorkDetail(input: {
     return current;
   } catch (error) {
     if (input.isCurrent()) input.write({ status: "error", detail: previous ? { ...previous, runtime_control: null } : null,
-      error: error instanceof Error ? error.message : "Could not load work history.", sourceMessageId: source });
+      error: safeUserVisibleErrorDetail(error, "Could not load work history."), sourceMessageId: source });
     return null;
   }
 }

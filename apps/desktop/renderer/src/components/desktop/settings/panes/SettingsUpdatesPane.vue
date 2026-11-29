@@ -127,6 +127,7 @@ import { desktopIpc } from "../../../../ipc/index.js";
 import type { DesktopAppInfo, DesktopUpdateStatus } from "../../../../../../electron/ipc-types";
 import { desktopUpdateAgentsNotice, desktopUpdatePresentation } from "../../../../domain/desktop-update-status";
 import SettingsRow from "../SettingsRow.vue";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 const props = defineProps<{
   appInfo: DesktopAppInfo | null;
@@ -173,7 +174,7 @@ async function restartService(resume: boolean): Promise<void> {
   try {
     if (!desktopIpc.maintenance) throw new Error('Restart LetAgents Desktop to load service recovery controls.');
     await desktopIpc.maintenance.restart(resume);
-  } catch (error) { maintenanceError.value = error instanceof Error ? error.message : 'Could not restart the service.'; }
+  } catch (error) { maintenanceError.value = safeUserVisibleErrorDetail(error, 'Could not restart the service.'); }
   finally { maintenanceBusy.value = false; await refreshMaintenance(); }
 }
 onMounted(refreshMaintenance);

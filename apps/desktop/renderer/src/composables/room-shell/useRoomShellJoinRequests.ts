@@ -4,6 +4,7 @@ import { roomJoinRequests } from "../useRoomJoinRequests";
 import { joinRequestsForRoom } from "../../components/desktop/content/room-shell/join-requests";
 import { roomMembershipErrorMessage } from "../../components/desktop/content/room-shell/room-members";
 import type { RoomShellContextOf } from "./context";
+import { safeUserVisibleErrorDetail } from "../../domain/user-visible-error";
 
 /** The requests to join this room, shown to its admins at the top of the room. */
 export function useRoomShellJoinRequests(context: unknown) {
@@ -38,7 +39,7 @@ export function useRoomShellJoinRequests(context: unknown) {
       if (!result.ok && result.code !== "ROOM_JOIN_REQUEST_NOT_PENDING") joinRequestError.value = roomMembershipErrorMessage(result);
     } catch (cause) {
       if (version !== scopeVersion) return;
-      joinRequestError.value = cause instanceof Error && cause.message ? cause.message : "The request could not be decided.";
+      joinRequestError.value = safeUserVisibleErrorDetail(cause, "The request could not be decided.");
     } finally {
       if (version === scopeVersion) joinRequestBusy.value = null;
     }

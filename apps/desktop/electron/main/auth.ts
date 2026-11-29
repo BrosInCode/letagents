@@ -189,6 +189,14 @@ export class DesktopApiError extends Error {
   }
 }
 
+/** `apiFetch`'s own per-request timeout ran out before the server answered. */
+export class DesktopApiTimeoutError extends Error {
+  constructor(readonly path: string, readonly timeoutMs: number | null) {
+    super(`LetAgents API request to ${path} timed out after ${timeoutMs} ms.`);
+    this.name = "DesktopApiTimeoutError";
+  }
+}
+
 function getAuthStorePath(): string {
   return join(desktopUserDataPath(), "letagents-desktop-auth.json");
 }
@@ -611,9 +619,7 @@ export async function apiFetch<T>(
     // Surface our own timeout as a clear Error (not an opaque AbortError) so
     // callers like snapshot loadSource degrade gracefully on `error.message`.
     if (timeoutSignal?.aborted && !callerSignal) {
-      throw new Error(
-        `LetAgents API request to ${path} timed out after ${timeoutMs} ms.`,
-      );
+      throw new DesktopApiTimeoutError(path, timeoutMs);
     }
     throw error;
   }

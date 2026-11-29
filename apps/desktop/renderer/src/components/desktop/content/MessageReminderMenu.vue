@@ -9,6 +9,7 @@
 import { nextTick, ref } from 'vue';
 import { reminderDueAt, reminderPresets, type ReminderPreset } from '../../../domain/message-reminder-time';
 import { scheduleMessageReminder } from '../../../composables/useMessageReminders';
+import { safeUserVisibleErrorDetail } from "../../../domain/user-visible-error";
 const props = defineProps<{ room: string; message: string }>();
 const emit = defineEmits<{ scheduled: [dueAt: string] }>();
 const trigger = ref<HTMLButtonElement | null>(null), menu = ref<HTMLElement | null>(null);
@@ -30,7 +31,7 @@ function keydown(event: KeyboardEvent) {
 async function schedule(preset: ReminderPreset) {
   const dueAt = reminderDueAt(preset); pending.value = true; error.value = '';
   try { await scheduleMessageReminder(props.room, props.message, dueAt); emit('scheduled', dueAt); }
-  catch (cause) { error.value = cause instanceof Error ? cause.message : 'Reminder could not be set.'; }
+  catch (cause) { error.value = safeUserVisibleErrorDetail(cause, 'Reminder could not be set.'); }
   finally { pending.value = false; }
 }
 </script>
