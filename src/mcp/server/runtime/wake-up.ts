@@ -18,6 +18,7 @@ import { heldWorkerConnection } from "../../worker-call-context.js";
 import { apiCall, isMissingRouteError } from "./api.js";
 import { agentInstanceUuid } from "./identity.js";
 import { currentSessionScope, type McpSessionScope } from "./session-scope.js";
+import { localWakeHost, type LocalWakeHost } from "./local-wake/index.js";
 
 export type WakeUpStatus = "polling_only" | "webhook" | "email" | "mcp_events";
 export type WakeUpPlatform = "grok" | "chatgpt" | "generic";
@@ -26,7 +27,15 @@ export interface WakeUp {
   status: WakeUpStatus;
   /** What the bot does about it, in plain words; under 400 characters. */
   how: string;
+  /**
+   * Set when this local MCP server can wake the agent's own chat (Claude Code,
+   * Codex, Antigravity) for its wake rules. Room messages are not covered.
+   */
+  local_wake?: { host: LocalWakeHost; how: string };
 }
+
+export const LOCAL_WAKE_HOW = "Your wake rules wake you in this chat: add one with add_wake_rule, end your turn, and "
+  + "LetAgents sends a short \"LetAgents wake\" note here when it fires. Room messages still need wait_for_messages.";
 
 /** The one step after a join that left the chat without a worker in the room. */
 export const JOIN_NEXT_STEP =
@@ -118,7 +127,10 @@ export function describeWakeUp(input: {
   agentName: string | null | undefined;
   agentKeys: Iterable<string>;
   rules: readonly WakeRule[];
+  /** The chat app this local MCP server can wake, if any. */
+  localWakeHost?: LocalWakeHost | null;
 }): WakeUp {
+  const local = input.localWakeHost ? { local_wake: { host: input.localWakeHost, how: LOCAL_WAKE_HOW } } : {};
   const keys = new Set(input.agentKeys);
   const found = new Set<Exclude<WakeUpStatus, "polling_only">>();
   for (const rule of input.rules) {
@@ -127,8 +139,8 @@ export function describeWakeUp(input: {
     if (status) found.add(status);
   }
   const status = STATUS_ORDER.find((candidate) => found.has(candidate));
-  if (status) return { status, how: DELIVERY_HOW[status] };
-  return { status: "polling_only", how: pollingOnlyHow(wakeUpPlatform(input.clientName), input.roomId, input.agentName) };
+  if (status) return { status, how: DELIVERY_HOW[status], ...local };
+  return { status: "polling_only", how: pollingOnlyHow(wakeUpPlatform(input.clientName), input.roomId, input.agentName), ...local };
 }
 
 /**
@@ -153,7 +165,9 @@ export async function wakeUpForAgents(input: {
   } catch (error) {
     if (!isMissingRouteError(error)) return null;
   }
-  return describeWakeUp({ clientName, roomId: input.roomId, agentName: input.agentName, agentKeys: keys, rules });
+  return describeWakeUp({
+    clientName, roomId: input.roomId, agentName: input.agentName, agentKeys: keys, rules, localWakeHost: localWakeHost(),
+  });
 }
 
 /**
