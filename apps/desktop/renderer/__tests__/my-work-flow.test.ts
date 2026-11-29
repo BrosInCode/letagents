@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { effectScope, nextTick } from "vue";
 import type { MyWorkCard, MyWorkPullRequest } from "../../../../shared/ticket-connectors.mjs";
 import {
   agentState,
@@ -19,6 +20,8 @@ import {
   sinceText,
 } from "../../../../shared/ui/my-work/flow/model";
 import { inkMood, inkShares } from "../../../../shared/ui/my-work/flow/pr-ink";
+import { useAssignedWork } from "../../../../shared/ui/my-work/flow/useAssignedWork";
+import type { WorkQuery } from "../../../../shared/ui/my-work/types";
 
 const NOW = Date.parse("2026-11-29T12:00:00Z");
 const day = 24 * 60 * 60 * 1000;
@@ -162,4 +165,32 @@ test("an agent's live state uses the agent inspector's colours", () => {
   assert.deepEqual(as({ last_heartbeat_at: new Date(NOW - 10 * day).toISOString() }), { tone: "neutral", label: "Offline" }, "a heartbeat from days ago is offline, not late");
   assert.deepEqual(as({ status: null, last_heartbeat_at: null }), { tone: "neutral", label: "Offline" });
   assert.equal(agentState(card({ assigned_via: "tracker" }), NOW), null, "the person's own work has no agent state");
+});
+
+test("the view reads open work and only recently finished work, at the same time", async () => {
+  const realNow = Date.now;
+  Date.now = () => NOW;
+  const queries: WorkQuery[] = [];
+  const at = (days: number) => new Date(NOW - days * day).toISOString();
+  const page = (cards: MyWorkCard[], next: string | null) => ({ cards, next_cursor: next, has_connections: true, providers: [] }) as never;
+  const api = {
+    mentions: async () => [],
+    read: async (query: WorkQuery) => {
+      queries.push(query);
+      if (!query.includeCompleted) return page([card({ task_id: "task_open", work_state: "in_review", updated_at: at(1) })], null);
+      if (!query.cursor) return page([card({ task_id: "task_done1", work_state: "done", updated_at: at(2) }), card({ task_id: "task_mid", work_state: "merged", updated_at: at(13) })], "p2");
+      return page([card({ task_id: "task_done2", work_state: "done", updated_at: at(14) }), card({ task_id: "task_old", work_state: "done", updated_at: at(40) })], "p3");
+    },
+  };
+  const scope = effectScope();
+  const work = scope.run(() => useAssignedWork({ api }))!;
+  try {
+    for (let i = 0; i < 20 && work.loading.value; i++) await nextTick().then(() => new Promise((r) => setTimeout(r, 0)));
+    assert.equal(work.loading.value, false);
+    assert.deepEqual(queries.map((q) => [q.includeCompleted, q.cursor, q.limit]), [[false, null, 100], [true, null, 50], [true, "p2", 50]], "open work in one read; finished work stops once a page reaches past 14 days");
+    assert.deepEqual(work.cards.value.map((c) => c.task_id).sort(), ["task_done1", "task_done2", "task_mid", "task_old", "task_open"].sort());
+  } finally {
+    scope.stop();
+    Date.now = realNow;
+  }
 });

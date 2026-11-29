@@ -42,7 +42,6 @@
 .flow-empty { padding: 48px 0; text-align: center; color: var(--work-muted); }
 .flow-empty h2 { margin: 0 0 6px; font-size: 15px; font-weight: 550; color: var(--flow-text); }
 .flow-empty p { margin: 0; font-size: 12px; }
-.flow-more { display: flex; justify-content: center; }
 
 /* Whose work: a clipped copy of the buttons shows the chosen one */
 .flow-seg { position: relative; display: inline-flex; align-self: flex-start; gap: 2px; padding: 2px; border: 1px solid var(--work-line); border-radius: 8px; }
@@ -136,7 +135,6 @@
 /* Loading: the real layout in grey, with the room's light sweep running down the rows */
 .flow-skeleton { display: flex; flex-direction: column; gap: 32px; animation: flow-skel-in 240ms ease-out 150ms both; }
 @keyframes flow-skel-in { from { opacity: 0; } }
-.flow-skeleton-tail { opacity: 0.5; margin-top: -32px; animation-delay: 0ms; }
 .flow-skel-head { pointer-events: none; }
 .flow-skel-row { cursor: default; pointer-events: none; }
 .flow-skel { position: relative; display: block; height: 10px; overflow: hidden; border-radius: 999px; background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.075)); }
@@ -205,7 +203,6 @@
 .flow-button { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 39px; padding: 0 12px; border: 1px solid var(--work-line); border-radius: 6px; background: transparent; color: var(--work-muted); font-size: 12px; font-weight: 500; text-decoration: none; transition: transform 160ms var(--ease-out), background-color 150ms ease, color 150ms ease; }
 .flow-button:active { transform: scale(0.97); }
 .flow-button.primary { background: var(--flow-text); border-color: var(--flow-text); color: var(--work-bg); font-weight: 550; }
-.flow-more .flow-button { flex: 0 0 auto; padding: 0 18px; }
 
 /* PR card: ink and colour follow the PR's state */
 .flow-pr-card { --hero: var(--work-muted); position: relative; margin-top: 22px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--hero) 32%, var(--work-line)); border-radius: 10px; background: var(--bg-card); isolation: isolate; transition: border-color 500ms ease; }

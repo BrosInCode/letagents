@@ -89,25 +89,12 @@
               </div>
             </section>
           </div>
-          <!-- Older pages still loading: one faint row holds the place at the end. -->
-          <div v-else-if="autoLoading && nextCursor && sections.length" class="flow-skeleton flow-skeleton-tail" aria-hidden="true">
-            <div class="flow-row flow-skel-row" style="--i: 0">
-              <span class="flow-skel" style="width: 44px" /><span class="flow-skel" style="width: 46%" />
-              <span class="flow-skel-status"><i class="flow-skel" /><span class="flow-skel" style="width: 64px" /></span>
-              <span class="flow-skel" style="width: 54px" /><span class="flow-skel flow-skel-avatar" /><span />
-            </div>
-          </div>
-          <div v-if="!sections.length && !error && !loading && !autoLoading" class="flow-empty" data-testid="my-work-empty">
+          <div v-if="!sections.length && !error && !loading" class="flow-empty" data-testid="my-work-empty">
             <h2>Nothing assigned to you</h2>
             <p>Tickets and board tasks assigned to you or your agents appear here.</p>
           </div>
         </div>
       </div>
-      <footer v-if="nextCursor && !autoLoading" class="flow-more">
-        <button type="button" class="flow-button" :disabled="loading" data-testid="my-work-more" @click="loadMore()">
-          {{ loading ? "Loading…" : "Load more" }}
-        </button>
-      </footer>
     </div>
     <Teleport to="body">
       <div class="flow-layer flow-tokens" :data-panel="selected ? 'open' : undefined">
@@ -150,7 +137,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } fro
 import type { MyWorkCard, MyWorkLocalSession, MyWorkPullRequest } from "../../../ticket-connectors.mjs";
 import WorkIcon from "../WorkIcon.vue";
 import type { MyWorkApi } from "../types";
-import { useMyWork } from "../useMyWork";
+import { useAssignedWork } from "./useAssignedWork";
 import { myWorkCardKey, sessionProviderLabel, sessionsForCards } from "../model";
 import FlowAvatar from "./FlowAvatar.vue";
 import FlowPanel from "./FlowPanel.vue";
@@ -199,37 +186,7 @@ const CI_ICON = {
 const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 const prefix = `my-work-flow-${useId()}`;
 
-const { cards, nextCursor, loading, error, reload, loadMore } = useMyWork(props);
-/** All assigned work fits in a few pages; read them so no section is cut short. */
-const AUTO_PAGES = 8;
-const autoLoading = ref(true);
-let stopped = false;
-/** Resolves once no read is in flight. */
-function idle(): Promise<void> {
-  if (!loading.value) return Promise.resolve();
-  return new Promise((resolve) => {
-    const stop = watch(loading, (busy) => {
-      if (busy) return;
-      stop();
-      resolve();
-    });
-  });
-}
-/* Read page after page until the server has no more, then stop showing the loading row. A
-   loop that waits for each read, not a watcher that reacts to changes, so it always ends. */
-async function readAllPages() {
-  try {
-    for (let page = 1; page < AUTO_PAGES && !stopped; page++) {
-      await idle();
-      if (!nextCursor.value || error.value) break;
-      await loadMore();
-    }
-    await idle();
-  } finally {
-    autoLoading.value = false;
-  }
-}
-void readAllPages();
+const { cards, loading, error, reload } = useAssignedWork(props);
 
 const surface = ref<HTMLElement>(), list = ref<HTMLElement>(), listWrap = ref<HTMLElement>(), panel = ref<HTMLElement>();
 const seg = ref<HTMLElement>(), segActive = ref<HTMLElement>(), tip = ref<HTMLElement>();
@@ -242,7 +199,7 @@ const SKELETON = [
   { head: 64, rows: [62, 48, 70] },
   { head: 78, rows: [54, 66, 40, 58] },
 ];
-const firstLoad = computed(() => !cards.value.length && !error.value && (loading.value || autoLoading.value));
+const firstLoad = computed(() => !cards.value.length && !error.value && loading.value);
 /* When the first rows arrive they fade in from the top, a few at a time. */
 watch(firstLoad, (now, was) => {
   if (!was || now || reduced) return;
@@ -573,7 +530,6 @@ onMounted(() => {
   });
 });
 onBeforeUnmount(() => {
-  stopped = true;
   sessionsRequest++;
   clearTimeout(tipTimer);
   clearTimeout(closeTimer);
