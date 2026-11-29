@@ -55,6 +55,7 @@ import { findLocalMessageById, findRemoteMessageById } from "./message-lookup.js
 import { fetchRecentRemoteMessages } from "./read-tool.js";
 import { jsonToolResponse } from "./response.js";
 import { currentSessionScope, scopedMap } from "../../runtime/session-scope.js";
+import { noteMessagesReturnedToAgent } from "../../runtime/local-wake/index.js";
 
 const DEFAULT_POLL_TIMEOUT_MS = 30000;
 
@@ -788,6 +789,8 @@ export function registerWaitForMessagesTool(server: McpServer): void {
         maxBytes: AGENT_MESSAGE_BODY_MAX_BYTES,
       });
       const routing = filterSilentActivationMessages(bounded.messages);
+      // A wake notice the agent reads here needs no wake in its chat.
+      noteMessagesReturnedToAgent([targetRoomId, roomIdFromResponse], routing.messages);
       const threadContext = await collectThreadContextMessages({
         messages: routing.messages,
         localRoomId,
