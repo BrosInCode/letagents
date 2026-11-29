@@ -97,6 +97,8 @@ export interface DesktopUpdaterControllerOptions {
   announcementDelayMs?: () => number;
   sleep?: (delayMs: number) => Promise<void>;
   now?: () => Date;
+  /** A clock that only moves forward, in ms, for the spacing of announced checks. Defaults to performance.now(). */
+  elapsedMs?: () => number;
 }
 
 function defaultSleep(delayMs: number): Promise<void> {
@@ -199,6 +201,8 @@ export class DesktopUpdaterController {
   private announcedVersion: string | null = null;
   private announcementRun: Promise<void> | null = null;
   private lastAnnouncedCheckAt: number | null = null;
+  /** Whether the last failed download failed on the network, so a reconnect may try it again. */
+  private downloadFailureRetryable = true;
 
   constructor(options: DesktopUpdaterControllerOptions) {
     this.options = options;
@@ -265,9 +269,18 @@ export class DesktopUpdaterController {
     if (this.announcedVersion && !isNewerReleaseVersion(announced, this.announcedVersion)) return;
     this.announcedVersion = announced;
     this.report({ event: "release_announced", stage: "check", version: announced });
-    this.announcementRun ??= this.checkAnnouncedReleases().finally(() => {
-      this.announcementRun = null;
+    this.startAnnouncedChecks();
+  }
+
+  private startAnnouncedChecks(): void {
+    if (this.announcementRun) return;
+    const run = this.checkAnnouncedReleases().finally(() => {
+      if (this.announcementRun === run) this.announcementRun = null;
+      // An announcement that came after the loop's last look, but before
+      // this point, found the run still recorded and started none.
+      if (this.announcedVersion) this.startAnnouncedChecks();
     });
+    this.announcementRun = run;
   }
 
   install(): Promise<DesktopUpdateStatus> {
@@ -463,14 +476,15 @@ export class DesktopUpdaterController {
     while (this.announcedVersion) {
       const sinceLastCheck = this.lastAnnouncedCheckAt === null
         ? Number.POSITIVE_INFINITY
-        : this.nowMs() - this.lastAnnouncedCheckAt;
-      await sleep(Math.max(0, announcementDelayMs(), ANNOUNCED_CHECK_SPACING_MS - sinceLastCheck));
+        : this.elapsedMs() - this.lastAnnouncedCheckAt;
+      const spacingMs = Math.min(ANNOUNCED_CHECK_SPACING_MS, ANNOUNCED_CHECK_SPACING_MS - sinceLastCheck);
+      await sleep(Math.max(0, announcementDelayMs(), spacingMs));
       // A check that is already running may have read the feed before the release.
       await this.checkOperation?.catch(() => undefined);
       const version = this.announcedVersion;
       this.announcedVersion = null;
       if (!version || !this.announcementNeedsCheck(version)) continue;
-      this.lastAnnouncedCheckAt = this.nowMs();
+      this.lastAnnouncedCheckAt = this.elapsedMs();
       await this.check().catch(() => undefined);
     }
   }
@@ -481,6 +495,12 @@ export class DesktopUpdaterController {
     const { phase, availableVersion } = this.status;
     if (phase === "installing" || phase === "unsupported") return false;
     if ((phase === "downloading" || phase === "ready") && availableVersion) {
+      return isNewerReleaseVersion(version, availableVersion);
+    }
+    // A download that failed for a reason other than the network (a full
+    // disk, a bad checksum) would fail again on each reconnect: only a newer
+    // release, the timed check or a manual check tries that version again.
+    if (phase === "error" && this.status.failureStage === "download" && !this.downloadFailureRetryable && availableVersion) {
       return isNewerReleaseVersion(version, availableVersion);
     }
     return true;
@@ -580,6 +600,7 @@ export class DesktopUpdaterController {
     attempt?: number,
     attemptLimit?: number,
   ): DesktopUpdateStatus {
+    if (stage === "download") this.downloadFailureRetryable = isRetryableUpdateTransportError(error);
     this.update({
       phase: "error",
       error: errorMessage(error),
@@ -648,8 +669,9 @@ export class DesktopUpdaterController {
     return this.options.now?.().toISOString() || new Date().toISOString();
   }
 
-  private nowMs(): number {
-    return this.options.now?.().getTime() ?? Date.now();
+  /** A clock that only moves forward, for waits: a change of the system time does not move it. */
+  private elapsedMs(): number {
+    return this.options.elapsedMs?.() ?? performance.now();
   }
 
   private transportAttemptLimit(): number {

@@ -357,11 +357,13 @@ test("an announced newer release is checked for after a short random wait", asyn
 });
 
 test("announcements join a waiting check, and announced checks are a minute apart", async () => {
-  let nowMs = Date.parse("2026-08-10T12:00:00.000Z");
+  let wallMs = Date.parse("2026-08-10T12:00:00.000Z");
+  let elapsed = 0;
   const sleeps: number[] = [];
   let offline = true;
   const { updater, events } = controller({
-    now: () => new Date(nowMs),
+    now: () => new Date(wallMs),
+    elapsedMs: () => elapsed,
     checkForUpdates: async () => {
       events.push("check");
       if (offline) throw new Error("net::ERR_INTERNET_DISCONNECTED");
@@ -369,7 +371,7 @@ test("announcements join a waiting check, and announced checks are a minute apar
     },
     transportAttemptLimit: 1,
     announcementDelayMs: () => 0,
-    sleep: async (delayMs) => { sleeps.push(delayMs); nowMs += delayMs; },
+    sleep: async (delayMs) => { sleeps.push(delayMs); elapsed += delayMs; wallMs += delayMs; },
   });
 
   updater.announceRelease("0.2.0");
@@ -377,13 +379,15 @@ test("announcements join a waiting check, and announced checks are a minute apar
   await until(() => updater.getStatus().phase === "error", "the offline check to fail");
   assert.deepEqual(events, ["check"], "two announcements, one check");
 
-  // The network comes back 5 s later; the stream opens again and names the release.
+  // The network comes back 5 s later and the system clock is set back an
+  // hour; the stream opens again and names the release.
   offline = false;
-  nowMs += 5_000;
+  elapsed += 5_000;
+  wallMs -= 60 * 60_000;
   updater.announceRelease("0.2.0");
   await until(() => updater.getStatus().phase === "ready", "the second check to download");
   assert.deepEqual(events, ["check", "check", "download"]);
-  assert.deepEqual(sleeps, [0, 55_000], "the second check waits out the rest of the minute");
+  assert.deepEqual(sleeps, [0, 55_000], "the second check waits out the rest of the minute, by a clock that only moves forward");
 });
 
 test("an announcement during a check waits for it; a downloaded update is replaced only by a newer release", async () => {
@@ -427,6 +431,58 @@ test("an announcement during a check waits for it; a downloaded update is replac
   updater.announceRelease("0.3.0");
   await settle();
   assert.equal(events.length, 4);
+});
+
+test("a download that fails for a reason other than the network is not retried on each reconnect", async () => {
+  let failure = new Error("ENOSPC: no space left on device");
+  const { updater, events } = controller({
+    checkForUpdates: async () => { events.push("check"); return { isUpdateAvailable: true, version: "0.2.0" }; },
+    downloadUpdate: async () => { events.push("download"); throw failure; },
+    announcementDelayMs: () => 0,
+    sleep: async () => {},
+  });
+  updater.announceRelease("0.2.0");
+  await until(() => updater.getStatus().phase === "error", "the download to fail");
+  assert.equal(updater.getStatus().failureStage, "download");
+  for (let reconnect = 0; reconnect < 3; reconnect += 1) updater.announceRelease("0.2.0");
+  await settle();
+  assert.deepEqual(events, ["check", "download"], "the same release is not downloaded again");
+
+  // A newer release may not fail the same way: it is checked for.
+  updater.announceRelease("0.3.0");
+  await until(() => events.length === 4, "the newer release to be tried");
+
+  // A download that failed on the network is tried again when the stream reconnects.
+  failure = Object.assign(new Error("net::ERR_INTERNET_DISCONNECTED"), {});
+  await updater.check();
+  assert.equal(updater.getStatus().failureStage, "download");
+  const before = events.length;
+  updater.announceRelease("0.2.0");
+  await until(() => events.length > before, "the network failure to be retried");
+});
+
+test("an announcement at any moment after an announced check still gets its own check", async () => {
+  for (let steps = 0; steps < 24; steps += 1) {
+    let checks = 0;
+    const { updater } = controller({
+      checkForUpdates: async () => {
+        checks += 1;
+        if (checks === 1) {
+          // The stream delivers the next announcement `steps` promise steps
+          // after this check answers, wherever the controller then is.
+          let chain = Promise.resolve();
+          for (let step = 0; step < steps; step += 1) chain = chain.then(() => undefined);
+          void chain.then(() => updater.announceRelease("0.2.0"));
+        }
+        return { isUpdateAvailable: false };
+      },
+      announcementDelayMs: () => 0,
+      sleep: async () => {},
+      transportAttemptLimit: 1,
+    });
+    updater.announceRelease("0.2.0");
+    await until(() => checks === 2, `the second check (announced ${steps} steps after the first)`);
+  }
 });
 
 test("an unsupported build and an installing update ignore announcements", async () => {
