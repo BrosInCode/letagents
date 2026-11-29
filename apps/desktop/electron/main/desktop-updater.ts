@@ -46,6 +46,30 @@ export function updaterConfigNamesPublisher(config: string): boolean {
   return /(?:^|[{,])\s*["']?publisherName["']?\s*:/m.test(config);
 }
 
+type Listener = (...args: unknown[]) => void;
+
+/** Runs `start` and returns the listeners it added for `event`. */
+export function listenersAddedBy(
+  emitter: { listeners(event: string): Function[] },
+  event: string,
+  start: () => void,
+): Listener[] {
+  const before = new Set(emitter.listeners(event));
+  start();
+  return emitter.listeners(event).filter((listener) => !before.has(listener)) as Listener[];
+}
+
+/**
+ * electron-updater 6.8.9 MacUpdater keeps `squirrelDownloadedUpdate` set
+ * once Squirrel.Mac has staged an update, and its quitAndInstall then
+ * installs that staged bundle without serving the newer file. A new download
+ * clears it, so a restart after a cancelled one installs what was just
+ * downloaded.
+ */
+export function forgetSquirrelStagedUpdate(updater: object): void {
+  if ("squirrelDownloadedUpdate" in updater) (updater as { squirrelDownloadedUpdate: boolean }).squirrelDownloadedUpdate = false;
+}
+
 export interface DesktopDownloadedUpdate {
   releaseName?: string | null;
   releaseNotes?: string | null;
@@ -729,6 +753,7 @@ export class DesktopUpdaterController {
 
   private async recoverFromInstallFailureOnce(error: unknown): Promise<DesktopUpdateStatus> {
     this.clearStallTimer();
+    this.abandonWaitingInstaller();
     this.forgetInstallAttempt();
     let detail = errorMessage(error);
     if (this.options.recoverAfterInstallFailure) {
@@ -745,11 +770,7 @@ export class DesktopUpdaterController {
 
   private async cancelInstallOnce(): Promise<DesktopUpdateStatus> {
     this.clearStallTimer();
-    try {
-      this.options.abandonInstall?.();
-    } catch {
-      // A late installer answer then installs at the next quit, as a manual install would.
-    }
+    this.abandonWaitingInstaller();
     this.forgetInstallAttempt();
     let recoveryError: string | null = null;
     if (this.options.recoverAfterInstallFailure) {
@@ -796,6 +817,15 @@ export class DesktopUpdaterController {
     if (this.stallTimer === null) return;
     (this.options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>)))(this.stallTimer);
     this.stallTimer = null;
+  }
+
+  /** The restart is over: its installer must not quit the app later. */
+  private abandonWaitingInstaller(): void {
+    try {
+      this.options.abandonInstall?.();
+    } catch {
+      // A late installer answer then installs at the next quit, as a manual install would.
+    }
   }
 
   private forgetInstallAttempt(): void {

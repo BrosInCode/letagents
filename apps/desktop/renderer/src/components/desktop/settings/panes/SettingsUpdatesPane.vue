@@ -13,6 +13,12 @@
         <Transition name="update-swap" mode="out-in">
           <p :key="hero.detailKey" :data-alert="hero.alert || null">{{ hero.detail }}</p>
         </Transition>
+        <p
+          v-if="confirmingInstall"
+          class="update-status-confirm"
+          role="alert"
+          data-testid="install-desktop-update-agents-warning"
+        >Running agents on this computer will stop. Restart anyway?</p>
         <div v-if="hero.raw || hero.manual" class="update-error-tools">
           <button
             v-if="hero.raw"
@@ -36,7 +42,7 @@
           </div>
         </div>
       </div>
-      <div v-if="hero.action || confirmingInstall" class="update-status-actions">
+      <div v-if="heroAction || confirmingInstall" class="update-status-actions">
         <button
           v-if="confirmingInstall"
           class="update-button"
@@ -46,14 +52,14 @@
           @click="confirmingInstall = false"
         >Cancel</button>
         <button
-          v-if="hero.action"
+          v-if="heroAction"
           class="update-button"
-          :data-variant="hero.action.primary ? 'primary' : 'quiet'"
+          :data-variant="heroAction.primary ? 'primary' : 'quiet'"
           type="button"
-          :disabled="hero.action.disabled"
-          :data-testid="hero.action.testId"
-          @click="hero.action.run()"
-        >{{ hero.action.label }}</button>
+          :disabled="heroAction.disabled"
+          :data-testid="heroAction.testId"
+          @click="heroAction.run()"
+        >{{ heroAction.label }}</button>
       </div>
     </header>
 
@@ -295,17 +301,14 @@ const hero = computed<Hero>(() => {
     };
   }
   if (status.phase === "ready") {
-    const agents = status.agentsSurviveInstall === false
-      ? confirmingInstall.value ? "Running agents will stop. Restart anyway?" : "Running agents stop for the restart."
-      : "Your agents keep running.";
+    const agents = status.agentsSurviveInstall === false ? "Running agents stop for the restart." : "Your agents keep running.";
     return {
       ring: "ready",
       progress: null,
       title: version ? `${version} is ready` : "The update is ready",
       detail: `Restart to finish. ${agents}`,
-      detailKey: confirmingInstall.value ? "confirm" : "ready",
-      alert: confirmingInstall.value,
-      action: { label: confirmingInstall.value ? "Stop agents & restart" : "Restart to update", primary: true, testId: "install-desktop-update", run: requestInstall },
+      detailKey: "ready",
+      action: { label: "Restart to update", primary: true, testId: "install-desktop-update", run: requestInstall },
     };
   }
   if (status.phase === "installing" && status.installStalled) {
@@ -348,6 +351,14 @@ const hero = computed<Hero>(() => {
 
 
 const installedVersion = computed(() => props.updateStatus?.currentVersion || props.appInfo?.appVersion || "");
+
+// Every action that restarts asks again where the restart stops running
+// agents (Windows), whatever state the page is in.
+const heroAction = computed<HeroAction | null>(() => {
+  const action = hero.value.action;
+  if (!action || action.run !== requestInstall || !confirmingInstall.value) return action;
+  return { ...action, label: "Stop agents & restart" };
+});
 
 // The notes that matter now: the update on its way, or the version you run.
 const lead = computed(() => {

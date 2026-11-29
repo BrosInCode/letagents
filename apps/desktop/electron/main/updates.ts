@@ -8,6 +8,8 @@ import type { DesktopUpdateStatus } from "../ipc-types.js";
 import {
   DesktopUpdaterController,
   desktopUpdateFeedBaseUrl,
+  forgetSquirrelStagedUpdate,
+  listenersAddedBy,
   updaterConfigNamesPublisher,
 } from "./desktop-updater.js";
 import { supervisorDaemonClient } from "./supervisor-daemon.js";
@@ -169,10 +171,11 @@ export const desktopUpdater = new DesktopUpdaterController({
   },
   quitAndInstall: () => {
     const native = nativeAutoUpdater();
-    const before = new Set(native?.listeners("update-downloaded") ?? []);
-    desktopAutoUpdater().quitAndInstall(false, true);
-    pendingInstallListeners = (native?.listeners("update-downloaded") ?? [])
-      .filter((listener) => !before.has(listener)) as Array<(...args: unknown[]) => void>;
+    const quit = () => desktopAutoUpdater().quitAndInstall(false, true);
+    if (!native) return quit();
+    // Kept across restarts: a failed or cancelled restart's listener must
+    // never quit the app later.
+    pendingInstallListeners.push(...listenersAddedBy(native, "update-downloaded", quit));
   },
   abandonInstall: () => {
     const native = nativeAutoUpdater();
@@ -263,10 +266,17 @@ export function initializeDesktopUpdates(): void {
     // A late error must restore daemon supervision after the completed handoff.
     void desktopUpdater.fail(error);
   });
-  electronUpdater.on("update-downloaded", (info) => desktopUpdater.markDownloaded({
-    releaseName: info.releaseName || `LetAgents ${info.version}`,
-    releaseNotes: releaseNotes(info),
-  }));
+  electronUpdater.on("update-downloaded", (info) => {
+    // A cancelled restart can leave Squirrel.Mac to finish staging the older
+    // update; MacUpdater then keeps squirrelDownloadedUpdate set and would
+    // install that staged bundle at the next restart. A new download clears
+    // it, so the restart serves Squirrel the update that was just downloaded.
+    forgetSquirrelStagedUpdate(electronUpdater);
+    desktopUpdater.markDownloaded({
+      releaseName: info.releaseName || `LetAgents ${info.version}`,
+      releaseNotes: releaseNotes(info),
+    });
+  });
   // The server names its current release on the account stream when the
   // stream opens and when a newer one publishes: a newer one is checked for
   // at once. The timed check below stays for a signed-out app.

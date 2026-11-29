@@ -13,7 +13,6 @@ function signedWord(status: DesktopUpdateStatus): string {
   return status.releaseSigned ? "signed " : "";
 }
 
-/** The copy that tells a person what a restart to update does to running agents. */
 export function formatUpdateBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];

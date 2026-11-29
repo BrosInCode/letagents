@@ -5,9 +5,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { HttpError } from "builder-util-runtime";
 
+import { EventEmitter } from "node:events";
 import {
   DesktopUpdaterController,
   desktopUpdateFeedBaseUrl,
+  forgetSquirrelStagedUpdate,
+  listenersAddedBy,
   isNewerReleaseVersion,
   isRetryableUpdateTransportError,
   updaterConfigNamesPublisher,
@@ -736,6 +739,7 @@ test("an installer refusal after the handoff takes the agents back and forgets t
   const calls: string[] = [];
   const { updater } = controller({
     checkForUpdates: async () => ({ isUpdateAvailable: true, version: "0.2.0" }),
+    abandonInstall: () => { calls.push("abandon"); },
     recordInstallAttempt: (version) => { calls.push(`record ${version}`); },
     clearInstallAttempt: () => { calls.push("clear"); },
     recoverAfterInstallFailure: async () => { calls.push("recover"); },
@@ -743,7 +747,8 @@ test("an installer refusal after the handoff takes the agents back and forgets t
   });
   await updater.check();
   const status = await updater.install();
-  assert.deepEqual(calls, ["record 0.2.0", "quit", "clear", "recover"]);
+  // The failed restart's installer listener goes too: it must not quit the app later.
+  assert.deepEqual(calls, ["record 0.2.0", "quit", "abandon", "clear", "recover"]);
   assert.equal(status.phase, "ready");
   assert.equal(status.installFailure, "after-handoff");
   assert.match(status.error ?? "", /Code signature/);
@@ -806,16 +811,19 @@ test("a cancelled restart whose recovery fails says so", async () => {
 
 test("a restart that finishes in time is never marked stalled", async () => {
   const timers: Array<() => void> = [];
+  const cleared: unknown[] = [];
   const { updater } = controller({
     checkForUpdates: async () => ({ isUpdateAvailable: true, version: "0.2.0" }),
-    setTimer: (run) => { timers.push(run); return 1; },
-    clearTimer: () => {},
+    setTimer: (run) => { timers.push(run); return 7; },
+    clearTimer: (handle) => { cleared.push(handle); },
     quitAndInstall: () => {},
   });
   await updater.check();
   await updater.install();
-  // The installer fails late; the app takes its agents back before the timer fires.
+  // The installer fails late; the app takes its agents back and stops the stall timer.
   await updater.fail(new Error("Squirrel staging failed"));
+  assert.deepEqual(cleared, [7]);
+  // Even a timer that fires anyway (a race) leaves a recovered restart alone.
   timers[0]!();
   assert.equal(updater.getStatus().phase, "ready");
   assert.equal(updater.getStatus().installStalled, false);
@@ -830,4 +838,28 @@ test("launch notes name the version updated from, or the one that did not instal
   updater.noteLaunch({ failedInstallVersion: "0.2.0" });
   assert.equal(updater.getStatus().failedInstallVersion, "0.2.0");
   assert.deepEqual(diagnostics, ["install_not_applied 0.2.0"]);
+});
+
+test("only the listeners a restart adds are tracked, and removing them stops a late quit", () => {
+  const native = new EventEmitter();
+  const own = () => {};
+  native.on("update-downloaded", own);
+  let quits = 0;
+  const added = listenersAddedBy(native, "update-downloaded", () => {
+    native.on("update-downloaded", () => { quits += 1; });
+  });
+  assert.equal(added.length, 1);
+  for (const listener of added) native.removeListener("update-downloaded", listener);
+  native.emit("update-downloaded");
+  assert.equal(quits, 0, "a cancelled restart does not quit when Squirrel answers late");
+  assert.deepEqual(native.listeners("update-downloaded"), [own], "electron-updater's own listener stays");
+});
+
+test("a new download makes the next restart serve the new update to Squirrel", () => {
+  const macUpdater = { squirrelDownloadedUpdate: true };
+  forgetSquirrelStagedUpdate(macUpdater);
+  assert.equal(macUpdater.squirrelDownloadedUpdate, false);
+  const nsisUpdater: Record<string, unknown> = {};
+  forgetSquirrelStagedUpdate(nsisUpdater);
+  assert.equal("squirrelDownloadedUpdate" in nsisUpdater, false, "other updaters are left alone");
 });

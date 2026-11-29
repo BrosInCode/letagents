@@ -91,7 +91,7 @@ export function classifyInstallFailure(
   if (/Supervisor recovery also failed/i.test(text)) return service;
   // After the handoff only the system installer can have refused the update.
   if (side === "after-handoff") return { kind: "installer", ...describeUpdateError(text, "install") };
-  if (/supervisor daemon|still owns its socket|did not retire|database preparation|released its socket/i.test(text)) return service;
+  // Only the service's own "Update deferred" means an agent asked to wait.
   if (/^Update deferred:/.test(text)) {
     const agent = deferredAgent(text);
     const who = agent ?? "An agent";
@@ -104,9 +104,9 @@ export function classifyInstallFailure(
     else if (/evidence|still stopping/i.test(text)) detail = "LetAgents is still saving agent records. Try again in a moment.";
     return { kind: "deferred", detail, manualDownload: false };
   }
-  // Before the handoff the app never quit: whatever stopped it, nothing was installed or lost.
-  if (side === "before-handoff") {
-    return { kind: "deferred", detail: "LetAgents could not hand your agents over yet. Try again in a moment.", manualDownload: false };
-  }
+  // Anything else before the handoff is the background service failing to
+  // hand over (an unverifiable daemon, a socket it kept, a timeout).
+  if (side === "before-handoff") return service;
+  if (/supervisor|daemon|still owns its socket|did not retire|database preparation|released its socket|control socket/i.test(text)) return service;
   return { kind: "installer", ...describeUpdateError(text, "install") };
 }

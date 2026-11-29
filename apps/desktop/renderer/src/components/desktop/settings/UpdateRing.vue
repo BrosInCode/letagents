@@ -1,7 +1,17 @@
 <template>
   <!-- One ring for every update state: it fills while downloading, draws a
        check when ready or current, turns while checking or restarting. -->
-  <svg class="update-ring" :data-state="state" viewBox="0 0 18 18" aria-hidden="true">
+  <svg
+    class="update-ring"
+    :data-state="state"
+    viewBox="0 0 18 18"
+    :role="state === 'downloading' ? 'progressbar' : undefined"
+    :aria-hidden="state === 'downloading' ? undefined : 'true'"
+    :aria-label="state === 'downloading' ? 'Update download progress' : undefined"
+    :aria-valuemin="state === 'downloading' ? 0 : undefined"
+    :aria-valuemax="state === 'downloading' ? 100 : undefined"
+    :aria-valuenow="state === 'downloading' ? Math.round(arc * 100) : undefined"
+  >
     <circle class="update-ring-track" cx="9" cy="9" r="7" pathLength="1" />
     <circle class="update-ring-arc" cx="9" cy="9" r="7" pathLength="1" :style="{ '--progress': arc }" />
     <path class="update-ring-check" d="M6.1 9.2 8.1 11.2 11.9 7" pathLength="1" />

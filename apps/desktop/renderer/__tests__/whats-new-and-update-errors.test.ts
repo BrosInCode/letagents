@@ -5,6 +5,7 @@ import notes from "../../release-notes.json";
 import { classifyInstallFailure, describeUpdateError } from "../src/domain/update-errors";
 import {
   compareVersions,
+  nextPendingWhatsNew,
   parseFeedReleaseNotes,
   parsePendingWhatsNew,
   parseWhatsNewReleases,
@@ -35,6 +36,14 @@ test("What's new is offered once after an update, for every release since the ol
   assert.equal(whatsNewOffer(releases, null, null, "0.1.146"), null);
   // An update into a version without notes offers nothing rather than an empty sheet.
   assert.equal(whatsNewOffer(releases, { from: "9.0.0", to: "9.0.1" }, null, "9.0.1"), null);
+});
+
+test("an update that was never opened keeps its notes when the next one arrives", () => {
+  // Updated to 0.1.145 but never opened What's new; then updated to 0.1.146.
+  const pending = nextPendingWhatsNew({ from: "0.1.144", to: "0.1.145" }, "0.1.145", "0.1.146");
+  assert.deepEqual(pending, { from: "0.1.144", to: "0.1.146" });
+  assert.deepEqual(whatsNewOffer(releases, pending, null, "0.1.146")?.releases.map((release) => release.version), ["0.1.146", "0.1.145"]);
+  assert.deepEqual(nextPendingWhatsNew(null, "0.1.145", "0.1.146"), { from: "0.1.145", to: "0.1.146" });
 });
 
 test("pending What's new survives storage only in its own shape", () => {
@@ -81,8 +90,12 @@ test("every logged restart failure reads as its real cause", () => {
 test("the handoff side decides between a waiting agent and a refusing installer", () => {
   // After the handoff only the installer can have refused, whatever it said.
   assert.equal(classifyInstallFailure("Something unexpected", "after-handoff").kind, "installer");
-  // Before it, the app never quit: nothing was installed or lost.
-  assert.equal(classifyInstallFailure("Something unexpected", "before-handoff").kind, "deferred");
+  // Before it, only the service's own "Update deferred" means an agent asked to wait;
+  // anything else is the service failing to hand over, which Force restart can fix.
+  assert.equal(classifyInstallFailure("Something unexpected", "before-handoff").kind, "service");
+  assert.equal(classifyInstallFailure("Retired daemon process ended without releasing its control socket.", "before-handoff").kind, "service");
+  assert.equal(classifyInstallFailure("Refusing daemon handoff because the serving daemon process identity is unverifiable.", "before-handoff").kind, "service");
+  assert.equal(classifyInstallFailure("Update deferred: agents are still finishing work.", "before-handoff").kind, "deferred");
   // A failed recovery is the service, on either side.
   assert.equal(classifyInstallFailure("Code signature did not pass validation. Supervisor recovery also failed: timeout", "after-handoff").kind, "service");
   assert.equal(classifyInstallFailure("Agent supervision is paused for service maintenance. Resume it in Settings → Updates.").kind, "maintenance");

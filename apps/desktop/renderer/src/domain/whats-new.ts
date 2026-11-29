@@ -124,6 +124,16 @@ export function parsePendingWhatsNew(text: string | null): PendingWhatsNew | nul
 }
 
 /**
+ * The update to offer after this launch. An earlier update the person never
+ * opened (its row hides while another update downloads) keeps its lower
+ * bound, so its notes are offered together with the new ones.
+ */
+export function nextPendingWhatsNew(pending: PendingWhatsNew | null, updatedFrom: string, current: string): PendingWhatsNew {
+  const from = pending && compareVersions(pending.from, updatedFrom) < 0 ? pending.from : updatedFrom;
+  return { from, to: current };
+}
+
+/**
  * What the sidebar offers after an update: the releases after `pending.from`
  * up to this version, until the person opens or dismisses them. Nothing when
  * the update was seen already or the app ships no notes for it.

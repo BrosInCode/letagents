@@ -185,11 +185,13 @@ test("a Windows update says running agents stop and asks again before it restart
     assert.match(content(install()), /Restart to update/);
     await install().props.onClick(); await flush();
     assert.deepEqual(installs, [], "the first click only warns");
-    assert.match(text(root), /Running agents will stop\. Restart anyway\?/);
+    const warning = find(root, "install-desktop-update-agents-warning");
+    assert.equal(warning?.props.role, "alert");
+    assert.match(content(warning), /Running agents on this computer will stop\. Restart anyway\?/);
     assert.match(content(install()), /Stop agents & restart/);
 
     await find(root, "cancel-desktop-update")!.props.onClick(); await flush();
-    assert.doesNotMatch(text(root), /Restart anyway/);
+    assert.equal(find(root, "install-desktop-update-agents-warning"), undefined);
     assert.deepEqual(installs, []);
 
     await install().props.onClick(); await flush();
@@ -273,4 +275,25 @@ test("an app that came back on the old version says the update did not install",
     assert.match(text(root), /you're still on 0\.1\.96/);
     assert.match(text(root), /Download from letagents\.chat/);
   } finally { app.unmount(); }
+});
+
+test("on Windows every restart action warns first, the failed-restart retries too", async () => {
+  for (const updateStatus of [
+    status({ agentsSurviveInstall: false, failureStage: "install", installFailure: "after-handoff", error: "Code signature did not pass validation" }),
+    status({ agentsSurviveInstall: false, failureStage: "install", installFailure: "before-handoff", error: "Update deferred: agents are still finishing work." }),
+    status({ agentsSurviveInstall: false, failedInstallVersion: "0.1.97" }),
+  ]) {
+    const root = node(); const installs: string[] = [];
+    const pane = await component(undefined);
+    const app = renderer.createApp(pane, { appInfo: null, updateStatus, onInstall: () => { installs.push("install"); } }); app.mount(root);
+    try {
+      await flush();
+      await find(root, "install-desktop-update")!.props.onClick(); await flush();
+      assert.deepEqual(installs, [], `the first click only warns: ${updateStatus.error ?? updateStatus.failedInstallVersion}`);
+      assert.ok(find(root, "install-desktop-update-agents-warning"));
+      assert.match(content(find(root, "install-desktop-update")), /Stop agents & restart/);
+      await find(root, "install-desktop-update")!.props.onClick(); await flush();
+      assert.deepEqual(installs, ["install"]);
+    } finally { app.unmount(); }
+  }
 });

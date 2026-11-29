@@ -2,9 +2,9 @@ import { computed, ref, watch, type Ref } from "vue";
 import type { DesktopUpdateStatus } from "../../../../electron/ipc-types";
 import notes from "../../../../release-notes.json";
 import {
+  nextPendingWhatsNew,
   parsePendingWhatsNew,
   parseWhatsNewReleases,
-  releasesSince,
   WHATS_NEW_PENDING_KEY,
   WHATS_NEW_SEEN_KEY,
   whatsNewOffer,
@@ -44,7 +44,7 @@ export function useWhatsNew(updateStatus: Ref<DesktopUpdateStatus | null>) {
 
   watch(() => [updateStatus.value?.updatedFrom, updateStatus.value?.currentVersion] as const, ([from, current]) => {
     if (!from || !current || pending.value?.to === current) return;
-    pending.value = { from, to: current };
+    pending.value = nextPendingWhatsNew(pending.value, from, current);
     write(WHATS_NEW_PENDING_KEY, JSON.stringify(pending.value));
   }, { immediate: true });
 
@@ -73,22 +73,12 @@ export function useWhatsNew(updateStatus: Ref<DesktopUpdateStatus | null>) {
     markSeen();
   }
 
-  /** Open one version's notes (from Settings → Updates). */
-  function openVersion(version: string): void {
-    const release = releasesSince(bundledReleases, null, version).find((entry) => entry.version === version);
-    if (!release) return;
-    sheetReleases.value = [release];
-    sheetFrom.value = null;
-    sheetOpen.value = true;
-  }
-
   return {
     offer: computed(() => offer.value ? { version: offer.value.version, headline: offer.value.headline } : null),
     sheetOpen,
     sheetReleases,
     sheetFrom,
     openOffer,
-    openVersion,
     dismiss: markSeen,
     close: () => { sheetOpen.value = false; },
   };
