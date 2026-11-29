@@ -13,7 +13,7 @@
       </div>
       <h2 :id="titleId">{{ card.title }}</h2>
       <div v-if="needs && !(needs.ci && card.pull_requests.length)" class="flow-attention">{{ needs.text }}</div>
-      <PrStateCard v-if="card.pull_requests.length" :prs="card.pull_requests" />
+      <PrStateCard v-if="card.pull_requests.length" :prs="card.pull_requests" :quiet="quiet" />
       <section class="flow-section" :aria-label="`Assigned to ${owner.kind === 'you' ? 'you' : owner.name}`">
         <div class="flow-person">
           <FlowAvatar :card="card" :state="state" :me-name="meName" :me-avatar-url="meAvatarUrl" size="panel" />
@@ -77,6 +77,8 @@ const props = defineProps<{
   canOpenSession: boolean;
   opening: boolean;
   sessionError: string;
+  /** Opened from the keyboard (or with reduced motion): no replay, no drawn-in icons. */
+  quiet?: boolean;
 }>();
 const emit = defineEmits<{
   close: [];

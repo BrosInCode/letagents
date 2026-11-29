@@ -10,6 +10,9 @@ import type { PrMood } from "./model";
  *
  * WebGL 1, one full-screen triangle, only the ink is drawn (the card's own surface, and its
  * texture, show through). Without WebGL the card keeps its flat colours.
+ *
+ * Frames are drawn only while something moves: never while the window is hidden, once per
+ * change with reduced motion, and not at all once a still picture (closed work) has settled.
  */
 
 type Rgb = [number, number, number];
@@ -85,6 +88,7 @@ export class PrInk {
   private gl: WebGLRenderingContext | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private raf = 0;
+  private onVisibility = () => this.wake();
   private last = 0;
   private flow = 0;
   private pulse = 0;
@@ -136,21 +140,21 @@ export class PrInk {
   }
 
   /** First picture. Merged pull requests replay their merge once: blue joins purple. */
-  start(prs: readonly InkPr[]): void {
+  start(prs: readonly InkPr[], { replay = true }: { replay?: boolean } = {}): void {
     this.prs = prs.map((pr) => ({ ...pr }));
-    const merged = this.prs.filter((pr) => pr.mood === "merged");
-    if (merged.length && !this.reduced) this.branch = new Set(merged.map((pr) => pr.key));
+    const merged = replay && !this.reduced ? this.prs.filter((pr) => pr.mood === "merged") : [];
+    if (merged.length) this.branch = new Set(merged.map((pr) => pr.key));
     this.tgt = this.targets();
     this.cur = this.tgt.map(copy);
     this.speed = SPEED[inkMood(this.prs)];
     merged.forEach((pr, order) => this.later(300 + order * 220, () => {
       this.branch.delete(pr.key);
       this.tgt = this.targets();
+      this.wake();
       if (!this.branch.size) this.later(480, () => this.burst(this.middleOf("merged"), 1));
     }));
+    document.addEventListener("visibilitychange", this.onVisibility);
     this.resize();
-    this.last = performance.now();
-    this.raf = requestAnimationFrame(this.frame);
   }
 
   /** New states arrived: shares move between bands, and each change pulses where it lands. */
@@ -160,6 +164,7 @@ export class PrInk {
     this.branch.clear();
     this.tgt = this.targets();
     this.speed = SPEED[inkMood(this.prs)];
+    this.wake();
     if (this.reduced) return;
     for (const pr of this.prs) {
       const before = was.get(pr.key);
@@ -180,15 +185,19 @@ export class PrInk {
     this.canvas.width = Math.max(1, Math.round(box.width * scale));
     this.canvas.height = Math.max(1, Math.round(box.height * scale));
     this.gl?.viewport(0, 0, this.canvas.width, this.canvas.height);
+    this.wake();
   }
 
   /** The theme changed: read the colours again. */
   recolor(): void {
     this.tgt = this.targets();
+    this.wake();
   }
 
   destroy(): void {
     cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    document.removeEventListener("visibilitychange", this.onVisibility);
     for (const timer of this.timers) clearTimeout(timer);
     this.gl?.getExtension("WEBGL_lose_context")?.loseContext();
     this.gl = null;
@@ -201,6 +210,14 @@ export class PrInk {
   private burst(y: number, strength: number) {
     this.pulse = strength;
     this.pulseY = y;
+    this.wake();
+  }
+
+  /** Start drawing again if the loop has stopped. */
+  private wake() {
+    if (this.raf || !this.gl || document.hidden) return;
+    this.last = performance.now();
+    this.raf = requestAnimationFrame(this.frame);
   }
 
   /** Where a band sits on the card (uv, y up), from the target shares or the current ones. */
@@ -235,8 +252,10 @@ export class PrInk {
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
     const k = 1 - Math.exp(-dt * 4.5), glide = 1 - Math.exp(-dt * 2.6);
+    let moving = 0;
     this.cur.forEach((cur, index) => {
       const tgt = this.tgt[index]!;
+      moving = Math.max(moving, Math.abs(tgt.w - cur.w), Math.abs(tgt.prog - cur.prog), Math.abs(tgt.en - cur.en));
       cur.w += (tgt.w - cur.w) * glide;
       cur.brk += (tgt.brk - cur.brk) * k;
       cur.prog += (tgt.prog - cur.prog) * k;
@@ -261,7 +280,10 @@ export class PrInk {
     gl.uniform1fv(u.uLo!, b.lo); gl.uniform1fv(u.uHi!, b.hi); gl.uniform1fv(u.uBrk!, b.brk);
     gl.uniform1fv(u.uProg!, b.prog); gl.uniform1fv(u.uEn!, b.en); gl.uniform3fv(u.uCol!, b.col);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    this.raf = requestAnimationFrame(this.frame);
+    // Keep going only while something moves: flowing ink, a pulse, or bands still settling.
+    const still = this.reduced || inkMood(this.prs) === "closed";
+    const settling = moving > 0.002 || this.pulse > 0;
+    this.raf = document.hidden || (still && !settling) ? 0 : requestAnimationFrame(this.frame);
   };
 }
 

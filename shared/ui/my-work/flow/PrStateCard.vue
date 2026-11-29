@@ -3,6 +3,7 @@
     ref="root"
     class="flow-pr-card"
     :data-pr="text.mood"
+    :data-quiet="quiet || undefined"
     data-testid="my-work-pr-card"
   >
     <canvas ref="canvas" aria-hidden="true" />
@@ -48,7 +49,11 @@ import { safeWorkUrl } from "../model";
 import { prCardText, prFact, prMood, prNumber, prsByUrgency, type PrMood } from "./model";
 import { PrInk, type InkPr } from "./pr-ink";
 
-const props = defineProps<{ prs: MyWorkPullRequest[] }>();
+const props = defineProps<{
+  prs: MyWorkPullRequest[];
+  /** Opened from the keyboard: show the settled picture at once, no merge replay. */
+  quiet?: boolean;
+}>();
 
 const MOOD_ICON: Record<PrMood, string> = {
   run: '<svg class="flow-spin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="8" r="5.5" opacity=".25"/><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" stroke-linecap="round"/></svg>',
@@ -105,7 +110,7 @@ onMounted(() => {
   if (!canvas.value) return;
   ink = new PrInk(canvas.value, readColor, reduced, thud);
   if (!ink.ready) { ink = null; return; }
-  ink.start(inkPrs());
+  ink.start(inkPrs(), { replay: !props.quiet });
   observer = new ResizeObserver(() => ink?.resize());
   observer.observe(canvas.value);
   themeWatch = matchMedia("(prefers-color-scheme: dark)");

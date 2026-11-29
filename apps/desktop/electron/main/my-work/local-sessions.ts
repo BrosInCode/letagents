@@ -4,9 +4,10 @@
  *
  * The reader keeps to an index. It reads the Claude app's own session records
  * (title, folder, archive flag, the pull requests the app bound to the
- * session) and the first line plus the tail of each Codex thread file (folder,
- * Git facts, turn start and end). It never reads prompts, answers or tool
- * output, and nothing it returns leaves this computer.
+ * session) and the first line plus the last 256 KB of each Codex thread file
+ * (folder, Git facts, and the turn start and end markers it looks for there).
+ * It returns none of the conversation text, and nothing it returns leaves
+ * this computer.
  *
  * Sessions outside every bound project folder are dropped, so private work in
  * other folders stays out of My Work.

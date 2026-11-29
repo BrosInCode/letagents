@@ -47,7 +47,7 @@
                 tabindex="0"
                 :data-key="myWorkCardKey(card)"
                 :data-selected="selectedKey === myWorkCardKey(card)"
-                :aria-label="`${flowKey(card)}, ${card.title}, ${flowStatus(card)}`"
+                :aria-label="rowLabel(card)"
                 aria-haspopup="dialog"
                 data-testid="my-work-row"
                 @click="openFromRow(card, $event)"
@@ -122,6 +122,7 @@
             :can-open-session="Boolean(api.openSession)"
             :opening="sessionOpening"
             :session-error="sessionOpenError"
+            :quiet="!panelStagger"
             @close="closePanel()"
             @open-card="openCard"
             @open-session="openSession"
@@ -245,6 +246,19 @@ async function openSession(session: MyWorkLocalSession) {
   }
 }
 
+/** What a screen reader hears for a row: everything the row shows, including its colours. */
+function rowLabel(card: MyWorkCard): string {
+  const owner = flowOwner(card), state = liveState(card), pr = rowPullRequest(card), needs = flowNeeds(card);
+  return [
+    flowKey(card),
+    card.title,
+    flowStatus(card),
+    needs?.text,
+    pr && `${prNumber(pr.pr)} ${prFact(pr.pr).text}${pr.more ? `, ${pr.more} more` : ""}`,
+    owner.kind === "you" ? "You" : owner.name,
+    state?.label,
+  ].filter(Boolean).join(", ");
+}
 /** The colour on an avatar: the agent's live state, or the person's session on this computer. */
 function liveState(card: MyWorkCard) {
   return flowOwner(card).kind === "agent" ? agentState(card, now.value) : sessionState(cardSession(card));
@@ -480,9 +494,10 @@ async function showTip(el: HTMLElement, html: string, instant = false) {
     left: `${Math.min(innerWidth - width / 2 - 12, Math.max(width / 2 + 12, box.left + box.width / 2))}px`,
     top: `${tipBelow.value ? box.bottom : box.top}px`,
   };
-  if (instant) tipShown.value = true;
-  else requestAnimationFrame(() => (tipShown.value = true));
   tipFor = el;
+  if (instant) tipShown.value = true;
+  // The pointer may have left in the meantime: show only if this is still the target.
+  else requestAnimationFrame(() => { if (tipFor === el) tipShown.value = true; });
 }
 function hideTip(now = false) {
   clearTimeout(tipTimer);
@@ -505,7 +520,23 @@ function tipOver(event: PointerEvent) {
 }
 
 watch(sections, () => void nextTick(() => placeKb()));
-watch(selected, (card) => { if (!card && selectedKey.value) closePanel(true); });
+/* The open card left the list (reassigned, finished long ago): close the panel and give focus back. */
+watch(selected, (card) => {
+  if (card || !selectedKey.value) return;
+  selectedKey.value = null;
+  sessionOpenError.value = "";
+  panelInstant.value = true;
+  panelShown.value = false;
+  requestAnimationFrame(() => (panelInstant.value = false));
+  const back = returnFocus?.isConnected ? returnFocus : list.value?.querySelector<HTMLElement>(".flow-row");
+  back?.focus({ preventScroll: true });
+});
+/* The clock behind ages and the agent dots moves with every read and every 30 s while the
+   window is visible, so a silent agent turns amber, then grey, without a reload. */
+watch(cards, () => (now.value = Date.now()));
+const clock = setInterval(() => {
+  if (document.visibilityState === "visible") now.value = Date.now();
+}, 30_000);
 const onResize = () => { placeSeg(); placeKb(); };
 /* A click outside the panel closes it; a click on another row switches to that row. */
 function outside(event: PointerEvent) {
@@ -530,6 +561,7 @@ onMounted(() => {
   });
 });
 onBeforeUnmount(() => {
+  clearInterval(clock);
   sessionsRequest++;
   clearTimeout(tipTimer);
   clearTimeout(closeTimer);

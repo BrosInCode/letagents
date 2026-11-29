@@ -4,8 +4,9 @@
   --work-line: light-dark(#dedde2, #262628);
   --work-muted: var(--text-secondary, #98979f);
   --work-faint: var(--text-tertiary, #717078);
-  --work-hover: light-dark(#f1f0f4, #19191b);
-  --work-press: light-dark(#e9e8ed, #202023);
+  /* See-through tints, so hover and press keep the surface's texture under them. */
+  --work-hover: light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.045));
+  --work-press: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.075));
   --work-surface: light-dark(#f7f7f8, #141415);
   --flow-text: var(--text, light-dark(#1b1b1f, #eae9ec));
   --flow-amber: light-dark(#806138, #cbb18a);
@@ -223,6 +224,7 @@
 .flow-pr-card-icon svg { width: 17px; height: 17px; }
 .flow-pr-card-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--work-muted); font-size: 12px; }
 .flow-draw path, .flow-draw circle { stroke-dasharray: 1; stroke-dashoffset: 1; animation: flow-draw 420ms var(--ease-out) 80ms forwards; }
+.flow-pr-card[data-quiet] .flow-draw path, .flow-pr-card[data-quiet] .flow-draw circle { animation: none; stroke-dashoffset: 0; }
 @keyframes flow-draw { to { stroke-dashoffset: 0; } }
 .flow-pr-list { display: flex; flex-direction: column; margin-top: 8px; overflow: hidden; border: 1px solid var(--work-line); border-radius: 8px; }
 .flow-pr-line { display: flex; align-items: center; gap: 9px; min-height: 40px; padding: 0 12px; border-top: 1px solid var(--work-line); color: var(--flow-text); text-decoration: none; transition: background-color 120ms ease; }
