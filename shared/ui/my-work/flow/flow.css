@@ -53,9 +53,11 @@
 
 /* List */
 .flow-list-wrap { position: relative; }
-.flow-list { display: flex; flex-direction: column; gap: 32px; }
+/* Closed sections sit 12px apart. An open section adds 20px below its rows, inside the part that
+   opens and closes, so a header never moves when its own section opens. */
+.flow-list { display: flex; flex-direction: column; gap: 12px; }
+.flow-rows::after { content: ""; display: block; height: 20px; }
 .flow-group { display: flex; flex-direction: column; }
-.flow-group[data-collapsed="true"] + .flow-group[data-collapsed="true"] { margin-top: -20px; }
 .flow-group-head { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 2px; border: 0; border-bottom: 1px solid var(--work-line); background: transparent; color: var(--work-muted); font-size: 12px; text-align: left; transition: color 120ms ease; }
 .flow-group-head svg { width: 14px; height: 14px; }
 .flow-chev { transition: transform 200ms var(--ease-out); }
