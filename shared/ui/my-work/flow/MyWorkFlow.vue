@@ -90,7 +90,7 @@
             </section>
           </div>
           <!-- Older pages still loading: one faint row holds the place at the end. -->
-          <div v-else-if="autoLoading && sections.length" class="flow-skeleton flow-skeleton-tail" aria-hidden="true">
+          <div v-else-if="autoLoading && nextCursor && sections.length" class="flow-skeleton flow-skeleton-tail" aria-hidden="true">
             <div class="flow-row flow-skel-row" style="--i: 0">
               <span class="flow-skel" style="width: 44px" /><span class="flow-skel" style="width: 46%" />
               <span class="flow-skel-status"><i class="flow-skel" /><span class="flow-skel" style="width: 64px" /></span>
@@ -203,12 +203,33 @@ const { cards, nextCursor, loading, error, reload, loadMore } = useMyWork(props)
 /** All assigned work fits in a few pages; read them so no section is cut short. */
 const AUTO_PAGES = 8;
 const autoLoading = ref(true);
-let autoPages = 1;
-watch([loading, nextCursor], async () => {
-  if (loading.value || !autoLoading.value) return;
-  if (nextCursor.value && autoPages < AUTO_PAGES && !error.value) { autoPages++; await loadMore(); return; }
-  autoLoading.value = false;
-});
+let stopped = false;
+/** Resolves once no read is in flight. */
+function idle(): Promise<void> {
+  if (!loading.value) return Promise.resolve();
+  return new Promise((resolve) => {
+    const stop = watch(loading, (busy) => {
+      if (busy) return;
+      stop();
+      resolve();
+    });
+  });
+}
+/* Read page after page until the server has no more, then stop showing the loading row. A
+   loop that waits for each read, not a watcher that reacts to changes, so it always ends. */
+async function readAllPages() {
+  try {
+    for (let page = 1; page < AUTO_PAGES && !stopped; page++) {
+      await idle();
+      if (!nextCursor.value || error.value) break;
+      await loadMore();
+    }
+    await idle();
+  } finally {
+    autoLoading.value = false;
+  }
+}
+void readAllPages();
 
 const surface = ref<HTMLElement>(), list = ref<HTMLElement>(), listWrap = ref<HTMLElement>(), panel = ref<HTMLElement>();
 const seg = ref<HTMLElement>(), segActive = ref<HTMLElement>(), tip = ref<HTMLElement>();
@@ -552,6 +573,7 @@ onMounted(() => {
   });
 });
 onBeforeUnmount(() => {
+  stopped = true;
   sessionsRequest++;
   clearTimeout(tipTimer);
   clearTimeout(closeTimer);
