@@ -1,6 +1,14 @@
 import { onMounted, onUnmounted, ref, type Ref } from "vue";
 import { createInkScene, type InkMode, type InkScene } from "./ink-scene";
 
+/**
+ * The hidden catch-up to a formed mark takes ~34 frames (0.6 s at 60 fps). Past 2 s of
+ * drawing the device is too slow for it, and the page shows the static mark instead.
+ */
+export const CATCH_UP_LIMIT_MS = 2_000;
+/** A longer gap between two frames is a paused page, not drawing time. */
+const CATCH_UP_GAP_CAP_MS = 1_000;
+
 export interface InkMarkPlacement {
   /** Where the mark forms, in uv (y up). */
   center: [number, number];
@@ -41,7 +49,9 @@ export interface UseInkSceneOptions {
  * - A new window shape makes the scene again (the grids are sized to the shape), but a change
  *   of height alone by under 15% (a phone address bar) does not.
  * - A device that could not hold the opening near 60 fps gets no extra ink work.
- * - Missing WebGL2 half-float targets or a lost context switch to `fallback` (a static mark).
+ * - Missing WebGL2 half-float targets, software WebGL, a lost context, or a hidden catch-up
+ *   that has not formed the mark within CATCH_UP_LIMIT_MS of drawing switch to `fallback`
+ *   (a static mark).
  * - Unmounting gives the WebGL context back at once.
  */
 export function useInkScene(options: UseInkSceneOptions) {
@@ -67,6 +77,18 @@ export function useInkScene(options: UseInkSceneOptions) {
   let pendingMode: InkMode | null = null;
   let mountedCanvas: HTMLCanvasElement | null = null;
   let removalFrame = 0;
+  /** Time spent drawing the current hidden catch-up, in visible frames only. */
+  let hiddenCatchUpMs = 0;
+
+  function giveUp() {
+    cancelAnimationFrame(frame);
+    stopLive();
+    observer?.disconnect();
+    clearTimeout(rebuildTimer);
+    scene?.dispose(true);
+    scene = null;
+    fallback.value = true;
+  }
 
   function openingTime(now = performance.now()) {
     if (!scene) return 0;
@@ -78,6 +100,12 @@ export function useInkScene(options: UseInkSceneOptions) {
     if (!scene) return;
     // The clock starts on the first drawn frame, as CSS animations do.
     if (!startedAt) startedAt = now;
+    // A hidden catch-up that has not formed the mark in time is too slow for this device
+    // (each slice held the page): show the static mark and let the page go on.
+    if (veiled.value && lastFrame && !document.hidden) {
+      hiddenCatchUpMs += Math.min(now - lastFrame, CATCH_UP_GAP_CAP_MS);
+      if (hiddenCatchUpMs > CATCH_UP_LIMIT_MS) { giveUp(); return; }
+    }
     const t = openingTime(now);
     const caughtUp = scene.render(t);
     if (caughtUp && !veiled.value && t < scene.end && lastFrame) frameTimes.push(now - lastFrame);
@@ -92,6 +120,7 @@ export function useInkScene(options: UseInkSceneOptions) {
   function runOpening() {
     cancelAnimationFrame(frame);
     lastFrame = 0;
+    hiddenCatchUpMs = 0;
     frame = requestAnimationFrame(tick);
   }
 
