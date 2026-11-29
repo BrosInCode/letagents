@@ -232,9 +232,7 @@ export function useDesktopAccountRoomSettings(options: DesktopAccountRoomSetting
       await options.refresh();
       return { ok: true, refreshError: null };
     } catch (caught) {
-      const refreshError = caught instanceof Error
-        ? caught.message
-        : "The room list could not be refreshed.";
+      const refreshError = safeUserVisibleErrorDetail(caught, "The room list could not be refreshed.");
       return { ok: true, refreshError };
     } finally {
       settingsRoomActionBusyKey.value = null;
@@ -424,9 +422,7 @@ export function useDesktopAccountRoomSettings(options: DesktopAccountRoomSetting
       }
       failures.push({
         entryId: entry.id,
-        message: result.reason instanceof Error
-          ? result.reason.message
-          : `Could not update ${entry.title}.`,
+        message: safeUserVisibleErrorDetail(result.reason, `Could not update ${entry.title}.`),
       });
     });
 
@@ -435,9 +431,7 @@ export function useDesktopAccountRoomSettings(options: DesktopAccountRoomSetting
       try {
         await refreshRooms();
       } catch (caught) {
-        refreshError = caught instanceof Error
-          ? caught.message
-          : "The room list could not be refreshed.";
+        refreshError = safeUserVisibleErrorDetail(caught, "The room list could not be refreshed.");
       }
     }
     return {

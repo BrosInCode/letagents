@@ -44,6 +44,7 @@ function listSteps(steps: string[]): string {
 
 export function taskDeletionConfirmText(task: DesktopTaskSummary, plan: TaskDeletionPlan): string {
   const steps: string[] = [];
+  if (plan.cancel) steps.push("cancel the task");
   if (plan.work) {
     const name = holder(plan.work, task.assignee);
     steps.push(name ? `remove ${name}'s assignment` : "remove the current assignment");
@@ -52,16 +53,15 @@ export function taskDeletionConfirmText(task: DesktopTaskSummary, plan: TaskDele
     const name = holder(review);
     steps.push(name ? `release ${name}'s review` : "release the review");
   }
-  if (plan.cancel) steps.push("cancel the task");
   if (!steps.length) return `Permanently delete “${task.title}”? ${KEPT}`;
   const state = plan.cancel ? STATUS_PHRASES[task.status] : "still has an active assignment";
   return `“${task.title}” ${state}. LetAgents will ${listSteps(steps)}, then delete it permanently. ${KEPT}`;
 }
 
 export interface TaskDeletionApi {
-  releaseWork(leaseId: string): Promise<DesktopTaskSummary | null | undefined>;
-  releaseReview(lease: TaskLease): Promise<DesktopTaskSummary | null | undefined>;
-  cancel(): Promise<DesktopTaskSummary | null | undefined>;
+  cancel(): Promise<unknown>;
+  releaseWork(leaseId: string): Promise<unknown>;
+  releaseReview(lease: TaskLease): Promise<unknown>;
   remove(): Promise<unknown>;
 }
 
@@ -69,43 +69,45 @@ export type TaskDeletionOutcome =
   | { deleted: true }
   | { deleted: false; changed: "released" | "cancelled" | null; error: unknown };
 
-/** A release the server answers with "not found" or "conflict" found the lease already gone. */
-function leaseAlreadyGone(error: unknown): boolean {
-  return isDesktopIpcError(error) && (error.code === "conflict" || error.code === "not_found");
+/**
+ * A release refused only because no such lease is active any more. Other
+ * refusals stop the delete: a 409 can also mean that a different lease is
+ * active now (a handoff) or that the review moved to a new session.
+ */
+function leaseAlreadyGone(kind: "work" | "review", error: unknown): boolean {
+  if (!isDesktopIpcError(error)) return false;
+  return kind === "work"
+    ? error.reason === "coordination_missing_lease"
+    : error.code === "not_found";
 }
 
-/** Runs the plan in order and stops at the first step that fails. */
+/**
+ * Runs the plan in order and stops at the first step that fails. The cancel
+ * comes first: releasing the work lease of an active task puts it back in the
+ * open queue (accepted, no owner), where any agent may claim it.
+ */
 export async function runTaskDeletion(
-  task: DesktopTaskSummary,
+  _task: DesktopTaskSummary,
   plan: TaskDeletionPlan,
   api: TaskDeletionApi,
 ): Promise<TaskDeletionOutcome> {
-  let status = task.status;
   let changed: "released" | "cancelled" | null = null;
-  const release = async (step: () => Promise<DesktopTaskSummary | null | undefined>): Promise<unknown> => {
+  const release = async (kind: "work" | "review", step: () => Promise<unknown>): Promise<void> => {
     try {
-      const next = await step();
-      if (next?.status) status = next.status;
-      changed = "released";
-      return null;
+      await step();
+      changed ??= "released";
     } catch (error) {
-      return leaseAlreadyGone(error) ? null : error;
+      if (!leaseAlreadyGone(kind, error)) throw error;
     }
   };
-  if (plan.work) {
-    const lease = plan.work;
-    const error = await release(() => api.releaseWork(lease.id));
-    if (error) return { deleted: false, changed, error };
-  }
-  for (const review of plan.reviews) {
-    const error = await release(() => api.releaseReview(review));
-    if (error) return { deleted: false, changed, error };
-  }
   try {
-    if (ACTIVE_STATUSES.has(status)) {
+    if (plan.cancel) {
       await api.cancel();
       changed = "cancelled";
     }
+    const work = plan.work;
+    if (work) await release("work", () => api.releaseWork(work.id));
+    for (const review of plan.reviews) await release("review", () => api.releaseReview(review));
     await api.remove();
     return { deleted: true };
   } catch (error) {

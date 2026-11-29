@@ -286,7 +286,7 @@ import { desktopMessageOutbox, reconcileDesktopMessageOutbox } from "../../../do
 import type { DesktopOutgoingMessageAttachment } from "../../../../../electron/ipc-types";
 
 import { deleteRoomContentKey } from "./room-chat/content-deletion";
-import { safeUserVisibleErrorDetail } from "../../../domain/user-visible-error";
+import { safeUserVisibleErrorDetail, errorTextForMatching } from "../../../domain/user-visible-error";
 
 const props = defineProps<{
   active: boolean;
@@ -686,7 +686,7 @@ async function loadThread(threadRootId: string): Promise<void> {
     fetchedThreadHasOlder.value = page.hasOlder;
 
   } catch (error) {
-    if (/Thread not found/.test(String(error)) && isCurrent()) {
+    if (/Thread not found/.test(errorTextForMatching(error)) && isCurrent()) {
       fetchedThreadRoot.value = null;
       fetchedThreadReplies.value = [];
       closeThread();

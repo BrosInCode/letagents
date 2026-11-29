@@ -59,6 +59,10 @@ function wrapNamespace<T extends object>(
           `letagentsDesktop.${namespaceName}.${prop}`,
         );
       }
+      // A nested group of calls (`connectors.rules`) gets the same wrapping.
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        return wrapNamespace(`${namespaceName}.${prop}`, value);
+      }
       return value;
     },
     has(_target, prop) {

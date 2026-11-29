@@ -15,7 +15,9 @@ test("the IPC client rejects with a DesktopIpcError that carries a clean message
   globalThis.window = { letagentsDesktop: { room: {
     deleteContent: () => Promise.reject(new Error(REFUSAL)),
     getStatus: () => Promise.resolve("ok"),
-  } } } as unknown as typeof globalThis.window;
+  }, connectors: { rules: {
+    save: () => Promise.reject(new Error("Error invoking remote method 'desktop:connectors:rules:create': DesktopIpcError[invalid;400]: A rule needs a name.")),
+  } } } } as unknown as typeof globalThis.window;
   try {
     for (const call of [
       () => desktopIpc.room.deleteContent("room", { kind: "task", id: "task_1" }),
@@ -28,6 +30,12 @@ test("the IPC client rejects with a DesktopIpcError that carries a clean message
       assert.equal(error.status, 409);
     }
     assert.equal(await (desktopIpc.room as unknown as { getStatus(): Promise<string> }).getStatus(), "ok");
+    // A nested group of calls is wrapped too.
+    const rules = (desktopIpc as unknown as { connectors: { rules: { save(): Promise<void> } } }).connectors.rules;
+    const nested = await rules.save().then(() => null, (cause: unknown) => cause);
+    assert.ok(nested instanceof DesktopIpcError);
+    assert.equal(nested.message, "A rule needs a name.");
+    assert.equal(nested.code, "invalid");
   } finally {
     globalThis.window = originalWindow;
   }
@@ -45,6 +53,15 @@ test("text helpers drop the transport prefix and the header", () => {
  * of people. Screens use `safeUserVisibleErrorDetail` to show an error and
  * `errorTextForMatching` to match one.
  */
+const BANNED = [
+  // `x instanceof Error ? x.message : …`, also split over lines or with `&& x.message`.
+  /instanceof Error\s*(?:&&\s*[\w.]+\.message\s*)?\?\s*[\w.]+\.message\b/g,
+  // "DesktopIpcError: …" or "Error: Error invoking remote method …" on screen.
+  /String\((?:error|cause|err|caught|reason)\)/g,
+  // A private copy of Electron's transport prefix.
+  /invoking remote method '/g,
+];
+
 test("renderer code shows errors only through the shared helpers", () => {
   const src = fileURLToPath(new URL("../src", import.meta.url));
   const helper = join(src, "domain", "user-visible-error.ts");
@@ -54,11 +71,12 @@ test("renderer code shows errors only through the shared helpers", () => {
       const path = join(dir, name);
       if (statSync(path).isDirectory()) { walk(path); continue; }
       if (!/\.(ts|vue)$/.test(name) || path === helper) continue;
-      readFileSync(path, "utf8").split("\n").forEach((line, index) => {
-        if (/instanceof Error\s*\?\s*[\w.]+\.message\b/.test(line) || /invoking remote method '/.test(line)) {
-          offenders.push(`${relative(src, path)}:${index + 1}`);
+      const text = readFileSync(path, "utf8");
+      for (const pattern of BANNED) {
+        for (const match of text.matchAll(pattern)) {
+          offenders.push(`${relative(src, path)}:${text.slice(0, match.index).split("\n").length}`);
         }
-      });
+      }
     }
   };
   walk(src);

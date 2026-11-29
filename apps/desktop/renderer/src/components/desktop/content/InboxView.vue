@@ -310,13 +310,13 @@ async function decideJoinRequest(decision: 'approve' | 'decline') {
   finally { if (alive) sending.value = false; }
 }
 function refreshApproval() { if (selected.value?.roomIdentifier) void refreshHostApprovals(selected.value.roomIdentifier); }
-async function openSource(url: string) { try { await desktopIpc.app.openExternalUrl(url); } catch (error) { sendError.value = String(error); } }
+async function openSource(url: string) { try { await desktopIpc.app.openExternalUrl(url); } catch (error) { sendError.value = safeUserVisibleErrorDetail(error, "The link could not be opened."); } }
 async function loadOlder(room: string) {
   const page = props.data?.rooms.find(item => item.roomIdentifier === room)?.updates?.threads;
   const before = page?.threads.at(-1)?.summary.latestReply?.id; if (!before || loadingOlder.value) return;
   loadingOlder.value = true; sendError.value = '';
   try { const next = await desktopIpc.room.getThreads(room, 'unread', before, 75); if (alive) emit('threads-loaded', room, next); }
-  catch (error) { if (alive) sendError.value = String(error); }
+  catch (error) { if (alive) sendError.value = safeUserVisibleErrorDetail(error, 'Older threads could not be loaded.'); }
   finally { if (alive) loadingOlder.value = false; }
 }
 async function respond() {

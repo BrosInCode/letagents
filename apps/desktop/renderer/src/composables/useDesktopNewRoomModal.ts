@@ -379,12 +379,12 @@ export function useDesktopNewRoomModal(options: DesktopNewRoomModalOptions) {
         }
       }
     } catch (error) {
-      newRoomFeedback.value =
-        error instanceof Error
-          ? error.message
-          : newRoomStorage.value === "local"
-            ? "LetAgents could not create a local room."
-            : "LetAgents could not create a shared room.";
+      newRoomFeedback.value = safeUserVisibleErrorDetail(
+        error,
+        newRoomStorage.value === "local"
+          ? "LetAgents could not create a local room."
+          : "LetAgents could not create a shared room.",
+      );
       newRoomFeedbackState.value = "error";
       newRoomStep.value = "error";
     } finally {

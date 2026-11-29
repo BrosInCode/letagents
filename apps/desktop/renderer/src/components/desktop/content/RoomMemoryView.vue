@@ -116,7 +116,7 @@ async function showHistory(record: KnowledgeRecord) {
   if (saving.value) return;
   edit(record); historyMode.value = true; history.value = []; historyLoading.value = true; const current = ++historyEpoch;
   try { if (!desktopIpc.room.getMemoryHistory) throw new Error(desktopBridgeUpgradeMessage()); const result = await desktopIpc.room.getMemoryHistory(props.roomIdentifier, record.id); if (current === historyEpoch) { history.value = result.records; historyTruncated.value = result.truncated; } }
-  catch (cause) { if (current === historyEpoch) editError.value = String(cause); }
+  catch (cause) { if (current === historyEpoch) editError.value = safeUserVisibleErrorDetail(cause, "Memory history could not be loaded."); }
   finally { if (current === historyEpoch) historyLoading.value = false; }
 }
 async function save(archived?: boolean) {

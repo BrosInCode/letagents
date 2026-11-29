@@ -57,8 +57,12 @@ export function describeDesktopIpcFailure(error: unknown): DesktopIpcErrorInfo {
       message: serverMessage || (errorIsCode ? "" : serverError) || STATUS_MESSAGES[code],
     };
   }
-  if (error instanceof Error && (error.name === "DesktopApiTimeoutError" || error.name === "TimeoutError")) {
+  if (error instanceof Error && error.name === "DesktopApiTimeoutError") {
     return { code: "timeout", status: null, reason: null, message: STATUS_MESSAGES.timeout };
+  }
+  // `AbortSignal.timeout` on a request that is not a LetAgents API call.
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return { code: "timeout", status: null, reason: null, message: "The request did not finish in time. Try again." };
   }
   if (isNetworkFailure(error)) {
     return { code: "network", status: null, reason: null, message: STATUS_MESSAGES.network };

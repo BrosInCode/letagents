@@ -98,6 +98,11 @@ test("each failure kind gets a plain sentence", () => {
   timeout.name = "DesktopApiTimeoutError";
   assert.equal(describeDesktopIpcFailure(timeout).code, "timeout");
   assert.doesNotMatch(describeDesktopIpcFailure(timeout).message, /\/rooms\//);
+  const localTimeout = new Error("The operation was aborted due to timeout");
+  localTimeout.name = "TimeoutError";
+  assert.deepEqual(describeDesktopIpcFailure(localTimeout), {
+    code: "timeout", status: null, reason: null, message: "The request did not finish in time. Try again.",
+  });
   assert.equal(describeDesktopIpcFailure(new TypeError("fetch failed")).code, "network");
   assert.deepEqual(describeDesktopIpcFailure("plain text"), { code: "failed", status: null, reason: null, message: "plain text" });
   assert.equal(describeDesktopIpcFailure(undefined).message, "Something went wrong. Try again.");

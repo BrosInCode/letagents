@@ -268,9 +268,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
           } catch (error) {
             failedAttempts.set(
               targetId,
-              error instanceof Error
-                ? error.message
-                : "The app's MCP settings could not be updated.",
+              safeUserVisibleErrorDetail(error, "The app's MCP settings could not be updated."),
             );
           }
 
@@ -327,9 +325,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
       }
       options.mcpWizardStep.value = "done";
     } catch (error) {
-      options.mcpInstallFeedback.value = error instanceof Error
-        ? error.message
-        : "LetAgents could not update these apps' MCP settings.";
+      options.mcpInstallFeedback.value = safeUserVisibleErrorDetail(error, "LetAgents could not update these apps' MCP settings.");
       // IPC/runtime failures should not leave the UI showing stale pre-install
       // state when one or more config writes may already have succeeded.
       try {

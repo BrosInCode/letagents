@@ -129,9 +129,7 @@ export function useRentSessionDetail(options: UseRentSessionDetailOptions) {
       ]);
     } catch (error) {
       errorMessage.value =
-        error instanceof Error
-          ? error.message
-          : `Could not ${decision} the access request.`;
+        safeUserVisibleErrorDetail(error, `Could not ${decision} the access request.`);
     } finally {
       contextActionBusyFor.value = null;
     }
