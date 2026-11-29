@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import {
@@ -92,7 +93,7 @@ function fakeDeliverDeps(overrides: Partial<LocalWakeDeliverDeps> & { executable
       throw new Error("ENOENT");
     },
     async newestFile(dir, pattern) {
-      return Object.keys(overrides.files ?? {}).find((path) => path.startsWith(`${dir}/`) && pattern.test(path.slice(dir.length + 1))) ?? null;
+      return Object.keys(overrides.files ?? {}).find((path) => dirname(path) === dir && pattern.test(path.slice(dir.length + 1))) ?? null;
     },
     ...overrides,
   };
@@ -135,8 +136,9 @@ test("Codex: queue the message for the thread, then open the wake link in the ba
 });
 
 test("Codex: the CLI on PATH comes before the app's, and an explicit path wins", async () => {
-  const onPath = fakeDeliverDeps({ env: { PATH: "/usr/bin:/opt/codex/bin" }, executables: ["/opt/codex/bin/codex", "/Applications/Codex.app/Contents/Resources/codex"] });
-  assert.equal(await resolveCodexCli(onPath.deps), "/opt/codex/bin/codex");
+  const onPathCodex = join("/opt/codex/bin", "codex");
+  const onPath = fakeDeliverDeps({ env: { PATH: "/usr/bin:/opt/codex/bin" }, executables: [onPathCodex, "/Applications/Codex.app/Contents/Resources/codex"] });
+  assert.equal(await resolveCodexCli(onPath.deps), onPathCodex);
   const explicit = fakeDeliverDeps({ env: { LETAGENTS_CODEX_PATH: "/x/codex", PATH: "/opt/codex/bin" }, executables: ["/x/codex", "/opt/codex/bin/codex"] });
   assert.equal(await resolveCodexCli(explicit.deps), "/x/codex");
   const none = fakeDeliverDeps({ platform: "linux" });
@@ -153,7 +155,7 @@ test("Codex: a failed queue is a failed wake, and no wake link is opened", async
 });
 
 test("Antigravity: the hub address and token come from the newest discovery file", async () => {
-  const file = "/Users/ada/.gemini/antigravity/daemon/hub_60527.json";
+  const file = join("/Users/ada", ".gemini", "antigravity", "daemon", "hub_60527.json");
   const { deps } = fakeDeliverDeps({ files: { [file]: { httpPort: 60527, csrfToken: "csrf" } } });
   assert.deepEqual(await readAntigravityHub(deps), { address: "127.0.0.1:60527", token: "csrf" });
   const bad = fakeDeliverDeps({ files: { [file]: { httpPort: "x", csrfToken: "csrf" } } });
@@ -161,8 +163,8 @@ test("Antigravity: the hub address and token come from the newest discovery file
 });
 
 test("Antigravity: agentapi send-message to the conversation, as system, with the hub env", async () => {
-  const file = "/Users/ada/.gemini/antigravity/daemon/hub_60527.json";
-  const shim = "/Users/ada/.gemini/antigravity/bin/agentapi";
+  const file = join("/Users/ada", ".gemini", "antigravity", "daemon", "hub_60527.json");
+  const shim = join("/Users/ada", ".gemini", "antigravity", "bin", "agentapi");
   const { deps, runs } = fakeDeliverDeps({
     files: { [file]: { httpPort: 60527, csrfToken: "csrf" } },
     executables: [shim],
