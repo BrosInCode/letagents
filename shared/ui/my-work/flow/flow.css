@@ -21,11 +21,14 @@
   --work-ink-merged: var(--flow-purple);
   --work-ink-quiet: var(--work-faint);
   --work-ink-branch: light-dark(#0969da, #58a6ff);
-  --work-ink-bg: var(--work-surface);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
+/* Surfaces are painted with the app's own colour tokens (--bg, --bg-card, --bg-elevated), so the
+   build step gives each one the film grain when the person turns textures on (Settings → Styling).
+   The page itself is see-through: the shell's background, and its grain, shows. */
+.my-work.work-flow { background: transparent; }
 .flow-tokens *, .flow-tokens *::before, .flow-tokens *::after { box-sizing: border-box; }
 .flow-tokens button, .flow-tokens a { font-family: inherit; }
 .flow-tokens button { cursor: pointer; }
@@ -109,7 +112,7 @@
 .work-flow[data-panel="open"] .flow-heading,
 .work-flow[data-panel="open"] .flow-seg { opacity: 0.38; }
 .work-flow[data-panel="open"] .flow-row:not([data-selected="true"]):hover { opacity: 0.7; }
-.flow-row[data-selected="true"] { background: var(--work-bg); border-radius: 6px; border-bottom-color: transparent; box-shadow: inset 2px 0 0 var(--flow-text), 0 0 0 1px var(--work-line); }
+.flow-row[data-selected="true"] { background: var(--bg); border-radius: 6px; border-bottom-color: transparent; box-shadow: inset 2px 0 0 var(--flow-text), 0 0 0 1px var(--work-line); }
 .flow-heading, .flow-seg, .flow-group-head { transition: opacity 200ms ease, color 120ms ease; }
 
 /* Keyboard highlight: placed at once, never animated */
@@ -120,7 +123,7 @@
 .flow-layer { position: relative; z-index: 60; color: var(--flow-text); font-size: 13px; }
 .flow-panel {
   position: fixed; top: 0; right: 0; bottom: 0; z-index: 61; width: min(440px, 100vw);
-  display: flex; flex-direction: column; background: var(--work-bg); border-left: 1px solid var(--work-line); box-shadow: -16px 0 64px rgb(0 0 0 / 22%);
+  display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--work-line); box-shadow: -16px 0 64px rgb(0 0 0 / 22%);
   transform: translateX(24px); opacity: 0;
   transition: transform 160ms var(--ease-out), opacity 160ms var(--ease-out);
 }
@@ -173,7 +176,7 @@
 .flow-more .flow-button { flex: 0 0 auto; padding: 0 18px; }
 
 /* PR card: ink and colour follow the PR's state */
-.flow-pr-card { --hero: var(--work-muted); position: relative; margin-top: 22px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--hero) 32%, var(--work-line)); border-radius: 10px; background: var(--work-surface); isolation: isolate; transition: border-color 500ms ease; }
+.flow-pr-card { --hero: var(--work-muted); position: relative; margin-top: 22px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--hero) 32%, var(--work-line)); border-radius: 10px; background: var(--bg-card); isolation: isolate; transition: border-color 500ms ease; }
 .flow-pr-card[data-pr="run"] { --hero: var(--work-ink-run); }
 .flow-pr-card[data-pr="fail"] { --hero: var(--flow-red); }
 .flow-pr-card[data-pr="pass"], .flow-pr-card[data-pr="open"] { --hero: var(--flow-green); }
@@ -211,7 +214,7 @@
 .flow-pr-fact[data-mood="closed"] { color: var(--flow-closed); }
 
 /* Tooltips: grow from the thing they explain; once one is open the next ones appear at once */
-.flow-tip { position: fixed; z-index: 70; display: flex; flex-direction: column; gap: 4px; width: max-content; max-width: min(300px, calc(100vw - 24px)); padding: 8px 11px; border: 1px solid var(--work-line); border-radius: 8px; background: var(--work-surface); box-shadow: 0 8px 28px rgb(0 0 0 / 22%); color: var(--flow-text); font-size: 12px; line-height: 1.4; pointer-events: none; opacity: 0; transform: translate(-50%, calc(-100% - 8px)) scale(0.97); transform-origin: 50% calc(100% + 8px); transition: opacity 100ms ease-out, transform 100ms ease-out; }
+.flow-tip { position: fixed; z-index: 70; display: flex; flex-direction: column; gap: 4px; width: max-content; max-width: min(300px, calc(100vw - 24px)); padding: 8px 11px; border: 1px solid var(--work-line); border-radius: 8px; background: var(--bg-elevated); box-shadow: 0 8px 28px rgb(0 0 0 / 22%); color: var(--flow-text); font-size: 12px; line-height: 1.4; pointer-events: none; opacity: 0; transform: translate(-50%, calc(-100% - 8px)) scale(0.97); transform-origin: 50% calc(100% + 8px); transition: opacity 100ms ease-out, transform 100ms ease-out; }
 .flow-tip[data-show="true"] { opacity: 1; transform: translate(-50%, calc(-100% - 8px)); transition-duration: 125ms; }
 .flow-tip[data-below="true"] { transform: translate(-50%, 8px) scale(0.97); transform-origin: 50% -8px; }
 .flow-tip[data-below="true"][data-show="true"] { transform: translate(-50%, 8px); }
@@ -233,7 +236,7 @@
 @media (hover: hover) and (pointer: fine) {
   .flow-row:hover { background: var(--work-hover); }
   .flow-row:hover:active { background: var(--work-press); }
-  .flow-row[data-selected="true"]:hover { background: var(--work-bg); }
+  .flow-row[data-selected="true"]:hover { background: var(--bg); }
   .flow-row:hover .flow-go { opacity: 1; transform: none; }
   .flow-key:hover, .flow-group-head:hover, .flow-seg button:hover, .flow-text-button:hover { color: var(--flow-text); }
   .flow-icon-button:hover { background: var(--work-hover); color: var(--flow-text); }

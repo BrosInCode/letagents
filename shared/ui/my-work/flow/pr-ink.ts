@@ -22,7 +22,7 @@ const SPEED: Record<PrMood, number> = { run: 1.05, fail: 0.45, pass: 0.25, open:
 const URGENCY: PrMood[] = ["fail", "run", "pass", "open", "draft", "merged", "closed"];
 
 const FRAGMENT = `precision mediump float;
-uniform vec2 uRes; uniform vec3 uBg; uniform float uFlow, uPulse, uPulseY; uniform int uN;
+uniform vec2 uRes; uniform float uFlow, uPulse, uPulseY; uniform int uN;
 uniform float uY[5], uBrk[5], uProg[5], uEn[5], uW[5]; uniform vec3 uCol[5];
 float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
 float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}
@@ -46,16 +46,17 @@ void main(){
     s*=uEn[i];
     col+=uCol[i]*s; sum+=s;
   }
-  vec3 ink=sum>0.?col/sum:uBg;
+  vec3 ink=sum>0.?col/sum:vec3(0.);
   float marble=fbm(q*5.+t*.4);
   float alpha=clamp(sum,0.,1.)*mix(.7,1.15,marble);
   float d=length((uv-vec2(.78,uPulseY))*vec2(asp,1.));
   float ring=uPulse*smoothstep(.07,0.,abs(d-(1.-uPulse)*1.25))*.55;
   float bloom=uPulse*exp(-d*2.2)*.45;
-  vec3 c=mix(uBg,ink,clamp(alpha,0.,1.));
-  c+=ink*(ring+bloom)*.8;
+  // Only the ink is drawn; the card's own surface (and its grain) shows through the rest.
   float keep=smoothstep(.28,.95,uv.x)*.88+.06;
-  gl_FragColor=vec4(mix(uBg,c,keep),1.);
+  float glow=(ring+bloom)*.8;
+  float a=clamp((clamp(alpha,0.,1.)+glow)*keep,0.,1.);
+  gl_FragColor=vec4(ink*(1.+glow),a);
 }`;
 
 export function inkMood(prs: readonly InkPr[]): PrMood {
@@ -72,7 +73,6 @@ export class PrInk {
   private pulse = 0;
   private pulseY = 0.5;
   private speed = 0.25;
-  private bg: Rgb = [0, 0, 0];
   private prs: InkPr[] = [];
   private cur: Stream[] = [];
   private tgt: Stream[] = [];
@@ -107,7 +107,7 @@ export class PrInk {
     const at = gl.getAttribLocation(program, "p");
     gl.enableVertexAttribArray(at);
     gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
-    for (const name of ["uRes", "uBg", "uFlow", "uPulse", "uPulseY", "uN", "uY", "uBrk", "uProg", "uEn", "uW", "uCol"])
+    for (const name of ["uRes", "uFlow", "uPulse", "uPulseY", "uN", "uY", "uBrk", "uProg", "uEn", "uW", "uCol"])
       this.uniforms[name] = gl.getUniformLocation(program, name);
     this.gl = gl;
   }
@@ -119,7 +119,6 @@ export class PrInk {
   /** First picture. Merged pull requests replay their merge once: each stream joins the base. */
   start(prs: readonly InkPr[]): void {
     this.prs = prs.slice(0, INK_MAX_PRS).map((pr) => ({ ...pr }));
-    this.bg = this.color("--work-ink-bg");
     this.tgt = this.targets(this.prs);
     this.cur = this.tgt.map(copy);
     this.speed = SPEED[inkMood(this.prs)];
@@ -173,7 +172,6 @@ export class PrInk {
 
   /** The theme changed: read the colours again. */
   recolor(): void {
-    this.bg = this.color("--work-ink-bg");
     this.tgt = this.targets(this.prs);
   }
 
@@ -241,7 +239,6 @@ export class PrInk {
       b.y[i] = s.y; b.brk[i] = s.brk; b.prog[i] = s.prog; b.en[i] = s.en; b.w[i] = s.w; b.col.set(s.col, i * 3);
     }
     gl.uniform2f(u.uRes!, this.canvas.width, this.canvas.height);
-    gl.uniform3fv(u.uBg!, this.bg);
     gl.uniform1f(u.uFlow!, this.reduced ? 3 : this.flow);
     gl.uniform1f(u.uPulse!, this.pulse);
     gl.uniform1f(u.uPulseY!, this.pulseY);
