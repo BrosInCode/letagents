@@ -23,6 +23,7 @@ import {
 import { requireValidWorkerBearerRuntime } from "../../runtime/worker-bearer.js";
 import { jsonToolResponse } from "./response.js";
 import { currentWorkerCall } from "../../../worker-call-context.js";
+import { noteMessagesReturnedToAgent } from "../../runtime/local-wake/index.js";
 
 export const DEFAULT_READ_MESSAGES_LIMIT = 100;
 
@@ -187,6 +188,8 @@ export function registerReadMessagesTool(server: McpServer): void {
         toAgentReadableMessages(recent.messages),
         { direction: "suffix", maxBytes: AGENT_MESSAGE_BODY_MAX_BYTES },
       );
+      // A wake notice the agent reads here needs no wake in its chat.
+      noteMessagesReturnedToAgent([targetRoomId, recent.roomIdFromResponse], bounded.messages);
       const output: Record<string, unknown> = {
         messages: bounded.messages,
       };
