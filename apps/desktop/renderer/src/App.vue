@@ -108,6 +108,10 @@
           @open-messages="openMessages"
           @open-my-work="openMyWork"
           @open-updates="openUpdatesSurface"
+          :whats-new="whatsNew.offer.value"
+          @open-whats-new="whatsNew.openOffer"
+          @dismiss-whats-new="whatsNew.dismiss"
+          @install-update="installDesktopUpdate"
           @open-settings="openSettingsSurface"
           @connect-account="openAccountAuthFlow"
           @sign-out="signOut"
@@ -332,6 +336,10 @@
         @install-mcp-targets="installSelectedMcpTargets"
         @check-update="checkDesktopUpdate"
         @install-update="installDesktopUpdate"
+        @cancel-install-update="cancelDesktopUpdateInstall"
+        @whats-new-action="followWhatsNewAction"
+        :upcoming-release="upcomingRelease"
+        :releases="bundledReleases"
         @leave-room="leaveAccountRoom"
         @open-room="openAccountRoomFromSettings"
         @open-agent="openServiceAgent"
@@ -500,6 +508,15 @@
       @retry="retryLastAction"
     />
   </Transition>
+
+  <WhatsNewSheet
+    :open="whatsNew.sheetOpen.value"
+    :releases="whatsNew.sheetReleases.value"
+    :previous-version="whatsNew.sheetFrom.value"
+    @close="whatsNew.close"
+    @action="followWhatsNewAction"
+    @open-release-notes="openReleaseNotes"
+  />
 </template>
 
 <script setup lang="ts">
@@ -564,6 +581,9 @@ import { useAppJoinRequestAlerts } from "./composables/app/useAppJoinRequestAler
 import { useAppConversationAlerts } from "./composables/app/useAppConversationAlerts";
 import { useAppMessageNotifications } from "./composables/app/useAppMessageNotifications";
 import { useAppCompany, useAppCompanyNavigation } from "./composables/app/useAppCompany";
+import { bundledReleases, useWhatsNew } from "./composables/app/useWhatsNew";
+import WhatsNewSheet from "./components/desktop/whats-new/WhatsNewSheet.vue";
+import { parseFeedReleaseNotes, type WhatsNewTarget } from "./domain/whats-new";
 import { normalizeRoomIdentifier } from "./domain/sidebar-rooms";
 import { markFirstRoomTour } from "./domain/first-room-tour";
 
@@ -603,7 +623,7 @@ const {
 } = Object.assign(app, useAppRentalActions(app));
 const {
   isSettingsSurface, showSidebarResizeHandle, desktopShellStyle, cycleSidebar,
-  settingsPaneForActiveEntry, openSettingsSurface, openUpdatesSurface, startSidebarResize,
+  settingsPaneForActiveEntry, openSettingsSurface, openUpdatesSurface, openStylingSurface, startSidebarResize,
   handleSidebarResizeKeydown, setAllProjectsCollapsed, handleSidebarParentRoomReorder,
   handleSidebarChildRoomReorder,
 } = Object.assign(app, useAppSidebarLayout(app));
@@ -629,9 +649,25 @@ const {
   startSignedOutAuthFlow, openAccountAuthFlow, startFirstRunRoomAuth,
 } = Object.assign(app, useAppSessionActions(app));
 const {
-  saveAppAgentSettings, refreshSettingsSurface, checkDesktopUpdate, installDesktopUpdate,
+  saveAppAgentSettings, refreshSettingsSurface, checkDesktopUpdate, installDesktopUpdate, cancelDesktopUpdateInstall,
   openAppAgentSettings, runAppAgent, setChatStorageMode, syncLocalChat,
 } = Object.assign(app, useAppSettingsActions(app));
+
+// What's new after an update, the notes of a downloaded update, and where
+// the notes' links lead.
+const whatsNew = useWhatsNew(updateStatus);
+const upcomingRelease = computed(() =>
+  parseFeedReleaseNotes(updateStatus.value?.releaseNotes, updateStatus.value?.availableVersion));
+function followWhatsNewAction(target: WhatsNewTarget): void {
+  whatsNew.close();
+  if (target === "my-work") openMyWork();
+  else if (target === "settings:updates") openUpdatesSurface();
+  else if (target === "settings:styling") openStylingSurface();
+}
+function openReleaseNotes(version: string): void {
+  if (!version) return;
+  void desktopIpc.app.openExternalUrl(`https://github.com/BrosInCode/letagents/releases/tag/desktop-v${version}`);
+}
 const {
   openServiceAgent, openRoomFromAppAgent,
 } = Object.assign(app, useAppArchivedRooms(app));

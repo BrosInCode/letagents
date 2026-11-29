@@ -258,6 +258,7 @@ const expectedDirectChannels = [
   "desktop:supervisor:update-agent-configuration",
   "desktop:supervisor:watch-agent-stream",
   "desktop:supervisor:watch-background-commands",
+  "desktop:updates:cancel-install",
   "desktop:updates:check",
   "desktop:updates:get-status",
   "desktop:updates:install",

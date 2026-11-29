@@ -78,6 +78,11 @@ export function useAppSidebarLayout(context: unknown) {
     app.activeEntry.value = settingsEntry;
   }
 
+  function openStylingSurface(): void {
+    requestedSettingsPane.value = "system:styling";
+    app.activeEntry.value = settingsEntry;
+  }
+
   function startSidebarResize(event: PointerEvent): void {
     if (!showSidebarResizeHandle.value) return;
     event.preventDefault();
@@ -149,7 +154,7 @@ export function useAppSidebarLayout(context: unknown) {
   }
   return {
     isSettingsSurface, showSidebarResizeHandle, desktopShellStyle, cycleSidebar,
-    settingsReopenPane, settingsPaneForActiveEntry, openSettingsSurface, openTicketTrackersSurface, openUpdatesSurface, startSidebarResize,
+    settingsReopenPane, settingsPaneForActiveEntry, openSettingsSurface, openTicketTrackersSurface, openUpdatesSurface, openStylingSurface, startSidebarResize,
     handleSidebarResizeKeydown, setSidebarWidth, setAllProjectsCollapsed,
     handleSidebarParentRoomReorder, handleSidebarChildRoomReorder,
   };

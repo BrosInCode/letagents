@@ -1,11 +1,5 @@
 import type { DesktopUpdateStatus } from "../../../electron/ipc-types";
 
-export interface DesktopUpdatePresentation {
-  title: string;
-  detail: string;
-  tone: "neutral" | "success" | "warning" | "error";
-}
-
 export interface DesktopUpdateSidebarPresentation {
   active: boolean;
   title: string;
@@ -17,13 +11,6 @@ export interface DesktopUpdateSidebarPresentation {
 /** "signed " for a build that installs code-signed releases, else "". */
 function signedWord(status: DesktopUpdateStatus): string {
   return status.releaseSigned ? "signed " : "";
-}
-
-/** The copy that tells a person what a restart to update does to running agents. */
-export function desktopUpdateAgentsNotice(status: DesktopUpdateStatus | null): string {
-  return status?.agentsSurviveInstall === false
-    ? "Running agents on this computer stop when LetAgents restarts to update. Start them again after the update."
-    : "Running agents stay open while LetAgents restarts. Agent controls pause briefly during the update.";
 }
 
 export function formatUpdateBytes(bytes: number): string {
@@ -111,93 +98,4 @@ export function desktopUpdateSidebarPresentation(
     percent: null,
     state: "settings",
   };
-}
-
-export function desktopUpdatePresentation(status: DesktopUpdateStatus | null): DesktopUpdatePresentation {
-  if (!status) {
-    return {
-      title: "Reading update status",
-      detail: "LetAgents is checking the local updater state.",
-      tone: "neutral",
-    };
-  }
-  switch (status.phase) {
-    case "unsupported":
-      return {
-        title: "Updates are off in this build",
-        detail: status.unsupportedReason || "Automatic updates are unavailable.",
-        tone: "neutral",
-      };
-    case "checking":
-      return {
-        title: "Checking for updates",
-        detail: `Looking for a newer ${signedWord(status)}LetAgents release.`,
-        tone: "neutral",
-      };
-    case "downloading":
-      if (status.error && status.downloadAttempt && status.downloadAttemptLimit) {
-        return {
-          title: "Reconnecting the update download",
-          detail: `The connection was interrupted. Automatic attempt ${status.downloadAttempt} of ${status.downloadAttemptLimit} is underway. You can keep working.`,
-          tone: "warning",
-        };
-      }
-      if (status.downloadProgress?.total) {
-        const progress = status.downloadProgress;
-        const transfer = transferSizeDetail(status);
-        return {
-          title: status.availableVersion
-            ? `Downloading LetAgents ${status.availableVersion}`
-            : "Downloading the update",
-          detail: `${transfer}${progress.bytesPerSecond ? ` · ${formatUpdateBytes(progress.bytesPerSecond)}/s` : ""}. You can keep working.`,
-          tone: "neutral",
-        };
-      }
-      return {
-        title: "Downloading the update",
-        detail: "You can keep working. LetAgents will ask before restarting.",
-        tone: "neutral",
-      };
-    case "up-to-date":
-      return {
-        title: "LetAgents is up to date",
-        detail: `Version ${status.currentVersion} is the newest available release.`,
-        tone: "success",
-      };
-    case "ready":
-      return {
-        title: `${status.releaseName || status.availableVersion || "An update"} is ready`,
-        detail: status.error
-          ? `The update is still downloaded. ${status.error}`
-          : "Restart when convenient to install it.",
-        tone: status.error ? "warning" : "success",
-      };
-    case "installing":
-      return {
-        title: "Preparing a safe restart",
-        detail: status.agentsSurviveInstall === false
-          ? "Stopping running agents and restarting LetAgents to install the update."
-          : "Preparing to restart LetAgents while keeping your agents running.",
-        tone: "warning",
-      };
-    case "error":
-      if (status.failureStage === "download") {
-        return {
-          title: "Update download interrupted",
-          detail: `The update was found, but its download did not finish after automatic retries. ${status.error || "Try the download again."}`,
-          tone: "error",
-        };
-      }
-      return {
-        title: "Update check failed",
-        detail: status.error || "LetAgents could not reach the update feed.",
-        tone: "error",
-      };
-    default:
-      return {
-        title: "Automatic updates are ready",
-        detail: `LetAgents checks periodically and downloads ${signedWord(status)}releases in the background.`,
-        tone: "neutral",
-      };
-  }
 }

@@ -5,9 +5,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { HttpError } from "builder-util-runtime";
 
+import { EventEmitter } from "node:events";
 import {
   DesktopUpdaterController,
   desktopUpdateFeedBaseUrl,
+  forgetSquirrelStagedUpdate,
+  listenersAddedBy,
   isNewerReleaseVersion,
   isRetryableUpdateTransportError,
   updaterConfigNamesPublisher,
@@ -58,6 +61,10 @@ test("desktop updater exposes a truthful unsupported state without touching the 
     agentsSurviveInstall: true,
     canCheck: false,
     canInstall: false,
+    installFailure: null,
+    installStalled: false,
+    failedInstallVersion: null,
+    updatedFrom: null,
   });
   await updater.check();
   assert.equal(checks, 0);
@@ -263,6 +270,10 @@ test("desktop updater tracks background download and release metadata", async ()
     // A downloaded update still lets the person check for a newer one.
     canCheck: true,
     canInstall: true,
+    installFailure: null,
+    installStalled: false,
+    failedInstallVersion: null,
+    updatedFrom: null,
   });
 });
 
@@ -706,4 +717,149 @@ test("the Windows update feed has its own folder, apart from the macOS x64 feed"
   assert.equal(desktopUpdateFeedBaseUrl("arm64", "win32"), null);
   assert.equal(desktopUpdateFeedBaseUrl("x64", "darwin"), desktopUpdateFeedBaseUrl("x64"));
   assert.equal(desktopUpdateFeedBaseUrl("x64", "linux"), null);
+});
+
+test("a restart the background service refuses keeps the update ready, before the handoff", async () => {
+  const records: Array<string | null> = [];
+  const { updater, events } = controller({
+    checkForUpdates: async () => ({ isUpdateAvailable: true, version: "0.2.0" }),
+    prepareForInstall: async () => { throw new Error("Update deferred: agents are still finishing work."); },
+    recordInstallAttempt: (version) => { records.push(version); },
+  });
+  await updater.check();
+  const status = await updater.install();
+  assert.equal(status.phase, "ready");
+  assert.equal(status.failureStage, "install");
+  assert.equal(status.installFailure, "before-handoff");
+  assert.deepEqual(records, [], "nothing is recorded when the app never quits");
+  assert.ok(!events.includes("install"));
+});
+
+test("an installer refusal after the handoff takes the agents back and forgets the attempt", async () => {
+  const calls: string[] = [];
+  const { updater } = controller({
+    checkForUpdates: async () => ({ isUpdateAvailable: true, version: "0.2.0" }),
+    abandonInstall: () => { calls.push("abandon"); },
+    recordInstallAttempt: (version) => { calls.push(`record ${version}`); },
+    clearInstallAttempt: () => { calls.push("clear"); },
+    recoverAfterInstallFailure: async () => { calls.push("recover"); },
+    quitAndInstall: () => { calls.push("quit"); throw new Error("Code signature did not pass validation"); },
+  });
+  await updater.check();
+  const status = await updater.install();
+  // The failed restart's installer listener goes too: it must not quit the app later.
+  assert.deepEqual(calls, ["record 0.2.0", "quit", "abandon", "clear", "recover"]);
+  assert.equal(status.phase, "ready");
+  assert.equal(status.installFailure, "after-handoff");
+  assert.match(status.error ?? "", /Code signature/);
+});
+
+test("a restart the installer never answers is marked stalled and can be cancelled", async () => {
+  const timers: Array<() => void> = [];
+  const calls: string[] = [];
+  const diagnostics: string[] = [];
+  const { updater } = controller({
+    checkForUpdates: async () => ({ isUpdateAvailable: true, version: "0.2.0" }),
+    setTimer: (run) => { timers.push(run); return timers.length; },
+    clearTimer: () => { calls.push("clear timer"); },
+    recordInstallAttempt: () => { calls.push("record"); },
+    clearInstallAttempt: () => { calls.push("forget"); },
+    abandonInstall: () => { calls.push("abandon"); },
+    recoverAfterInstallFailure: async () => { calls.push("recover"); },
+    quitAndInstall: () => { calls.push("quit"); },
+    diagnostic: (event) => { diagnostics.push(event.event); },
+  });
+  await updater.check();
+  await updater.install();
+  assert.equal(updater.getStatus().phase, "installing");
+  assert.equal(updater.getStatus().installStalled, false);
+
+  // Too early: a restart still in progress cannot be cancelled.
+  assert.equal((await updater.cancelInstall()).phase, "installing");
+
+  timers[0]!();
+  assert.equal(updater.getStatus().installStalled, true);
+  assert.ok(diagnostics.includes("install_stalled"));
+
+  const status = await updater.cancelInstall();
+  assert.equal(status.phase, "ready");
+  assert.equal(status.error, null);
+  assert.equal(status.installStalled, false);
+  assert.equal(status.canInstall, true);
+  // The timer already fired, so there is none left to clear.
+  assert.deepEqual(calls, ["record", "quit", "abandon", "forget", "recover"]);
+  assert.ok(diagnostics.includes("install_cancelled"));
+});
+
+test("a cancelled restart whose recovery fails says so", async () => {
+  const timers: Array<() => void> = [];
+  const { updater } = controller({
+    checkForUpdates: async () => ({ isUpdateAvailable: true, version: "0.2.0" }),
+    setTimer: (run) => { timers.push(run); return 1; },
+    clearTimer: () => {},
+    recoverAfterInstallFailure: async () => { throw new Error("Timed out waiting for the supervisor daemon"); },
+    quitAndInstall: () => {},
+  });
+  await updater.check();
+  await updater.install();
+  timers[0]!();
+  const status = await updater.cancelInstall();
+  assert.equal(status.phase, "ready");
+  assert.equal(status.installFailure, "after-handoff");
+  assert.match(status.error ?? "", /Supervisor recovery also failed/);
+});
+
+test("a restart that finishes in time is never marked stalled", async () => {
+  const timers: Array<() => void> = [];
+  const cleared: unknown[] = [];
+  const { updater } = controller({
+    checkForUpdates: async () => ({ isUpdateAvailable: true, version: "0.2.0" }),
+    setTimer: (run) => { timers.push(run); return 7; },
+    clearTimer: (handle) => { cleared.push(handle); },
+    quitAndInstall: () => {},
+  });
+  await updater.check();
+  await updater.install();
+  // The installer fails late; the app takes its agents back and stops the stall timer.
+  await updater.fail(new Error("Squirrel staging failed"));
+  assert.deepEqual(cleared, [7]);
+  // Even a timer that fires anyway (a race) leaves a recovered restart alone.
+  timers[0]!();
+  assert.equal(updater.getStatus().phase, "ready");
+  assert.equal(updater.getStatus().installStalled, false);
+});
+
+test("launch notes name the version updated from, or the one that did not install", () => {
+  const diagnostics: string[] = [];
+  const { updater } = controller({ diagnostic: (event) => { diagnostics.push(`${event.event} ${event.version ?? ""}`.trim()); } });
+  updater.noteLaunch({ updatedFrom: "0.0.9" });
+  assert.equal(updater.getStatus().updatedFrom, "0.0.9");
+  assert.equal(updater.getStatus().failedInstallVersion, null);
+  updater.noteLaunch({ failedInstallVersion: "0.2.0" });
+  assert.equal(updater.getStatus().failedInstallVersion, "0.2.0");
+  assert.deepEqual(diagnostics, ["install_not_applied 0.2.0"]);
+});
+
+test("only the listeners a restart adds are tracked, and removing them stops a late quit", () => {
+  const native = new EventEmitter();
+  const own = () => {};
+  native.on("update-downloaded", own);
+  let quits = 0;
+  const added = listenersAddedBy(native, "update-downloaded", () => {
+    native.on("update-downloaded", () => { quits += 1; });
+  });
+  assert.equal(added.length, 1);
+  for (const listener of added) native.removeListener("update-downloaded", listener);
+  native.emit("update-downloaded");
+  assert.equal(quits, 0, "a cancelled restart does not quit when Squirrel answers late");
+  assert.deepEqual(native.listeners("update-downloaded"), [own], "electron-updater's own listener stays");
+});
+
+test("a new download makes the next restart serve the new update to Squirrel", () => {
+  const macUpdater = { squirrelDownloadedUpdate: true };
+  forgetSquirrelStagedUpdate(macUpdater);
+  assert.equal(macUpdater.squirrelDownloadedUpdate, false);
+  const nsisUpdater: Record<string, unknown> = {};
+  forgetSquirrelStagedUpdate(nsisUpdater);
+  assert.equal("squirrelDownloadedUpdate" in nsisUpdater, false, "other updaters are left alone");
 });
