@@ -20,6 +20,7 @@
   --work-ink-pass: var(--flow-green);
   --work-ink-merged: var(--flow-purple);
   --work-ink-quiet: var(--work-faint);
+  --work-ink-closed: var(--flow-closed);
   --work-ink-branch: light-dark(#0969da, #58a6ff);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);

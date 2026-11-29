@@ -16,7 +16,7 @@ import {
   rowCi,
   rowPullRequest,
 } from "../../../../shared/ui/my-work/flow/model";
-import { inkMood } from "../../../../shared/ui/my-work/flow/pr-ink";
+import { inkMood, inkShares } from "../../../../shared/ui/my-work/flow/pr-ink";
 
 const NOW = Date.parse("2026-11-29T12:00:00Z");
 const day = 24 * 60 * 60 * 1000;
@@ -123,4 +123,20 @@ test("the PR card headline follows the most urgent pull request", () => {
   assert.equal(prCardText([pr({ review_summary: { total: 1, approved: 1, changes_requested: 0 } })]).head, "Ready to merge");
   assert.equal(prCardText([pr({ check_summary: { total: 27, success: 26, failure: 1, pending: 0 } }), running]).head, "1 check failing");
   assert.equal(inkMood([{ key: "a", mood: "merged", progress: 1 }, { key: "b", mood: "run", progress: 0.2 }]), "run");
+});
+
+test("the ink ribbon gives each state its share of the pull requests", () => {
+  const prs = [
+    { key: "a", mood: "merged" as const, progress: 1 },
+    { key: "b", mood: "merged" as const, progress: 1 },
+    { key: "c", mood: "merged" as const, progress: 1 },
+    { key: "d", mood: "merged" as const, progress: 1 },
+    { key: "e", mood: "closed" as const, progress: 1 },
+  ];
+  const shares = inkShares(prs);
+  assert.equal(Math.round(shares.merged * 100), 80, "four of five merged is 80% purple");
+  assert.equal(Math.round(shares.closed * 100), 20, "one of five closed is 20% red");
+  const replay = inkShares(prs, new Set(["a", "b"]));
+  assert.equal(Math.round(replay.branch * 100), 40, "during the merge replay, unjoined PRs show as the branch");
+  assert.equal(Math.round(replay.merged * 100), 40);
 });
