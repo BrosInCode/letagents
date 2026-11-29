@@ -7,8 +7,18 @@ import { catchUpTooSlow } from "../../../../shared/ui/ink/useInkScene";
 const frames = (count: number, ms: number) => Array.from({ length: count }, () => ms);
 
 test("a fast GPU keeps the ink through a busy start-up", () => {
-  // 38 catch-up frames at 60 fps, plus three 500 ms app tasks (sidebar, first IPC answers).
-  assert.equal(catchUpTooSlow([...frames(18, 16.7), 500, 500, 500, ...frames(17, 16.7)]), false);
+  // 38 catch-up frames at 60 fps, plus three 500 ms app tasks (sidebar, first IPC answers),
+  // late or at the very start, where the first-load loader meets them. Checked frame by frame.
+  for (const gaps of [
+    [...frames(18, 16.7), 500, 500, 500, ...frames(17, 16.7)],
+    [500, 500, 500, ...frames(35, 16.7)],
+    [16.7, 120, 130, 110, 16.7, ...frames(33, 16.7)],
+    [500, 500, 500, 500, ...frames(34, 16.7)],
+  ]) {
+    for (let count = 1; count <= gaps.length; count++) {
+      assert.equal(catchUpTooSlow(gaps.slice(0, count)), false, `${gaps.slice(0, 6).join(",")}… at frame ${count}`);
+    }
+  }
 });
 
 test("phones at 30 and 24 fps keep the ink (light mode: 59 frames)", () => {
@@ -22,7 +32,11 @@ test("a device drawing WebGL on its CPU gives up after 5 slow frames", () => {
   assert.equal(catchUpTooSlow([16, 16, ...frames(6, 450)]), true);
 });
 
-test("a hidden or minimised window is a pause, not drawing", () => {
+test("a device slower than 1 s a frame is still judged", () => {
+  assert.equal(catchUpTooSlow(frames(5, 1200)), true);
+});
+
+test("a few long gaps (a laptop lid, a long task) are not a slow device", () => {
   assert.equal(catchUpTooSlow([16, 4000, 16, 16, 3000, 16, 16, 1500, 16]), false);
 });
 
