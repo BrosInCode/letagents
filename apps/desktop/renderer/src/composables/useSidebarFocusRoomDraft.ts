@@ -22,6 +22,8 @@ export type SidebarFocusRoomDraft = {
   status: SidebarFocusRoomDraftStatus;
   error: string | null;
   createdRoomIdentifier: string | null;
+  /** Goes up when the field must take the caret again without a new draft. */
+  focusRequest: number;
 };
 
 export type SidebarFocusRoomCreated = {
@@ -31,6 +33,27 @@ export type SidebarFocusRoomCreated = {
   /** False when the person has already moved on to another draft: the room is made but not opened. */
   open: boolean;
 };
+
+/**
+ * What a key does in the name field. Nothing while an input method (Chinese,
+ * Japanese, Korean typing) is still composing: its Enter accepts the converted
+ * text and its Escape drops a candidate.
+ */
+export function sidebarFocusRoomDraftKeyAction(
+  event: Pick<KeyboardEvent, "key" | "isComposing" | "keyCode">,
+  status: SidebarFocusRoomDraftStatus,
+): "submit" | "escape" | null {
+  if (event.isComposing || event.keyCode === 229) return null;
+  if (status !== "editing") return null;
+  if (event.key === "Enter") return "submit";
+  if (event.key === "Escape") return "escape";
+  return null;
+}
+
+/** The field may take focus back only if the person has not moved on to another control. */
+export function focusIsFreeForField(active: Element | null, body: Element | null, field: Element | null): boolean {
+  return !active || active === body || active === field;
+}
 
 /**
  * The row in which a person names a new focus room under a main room in the
@@ -58,8 +81,11 @@ export function useSidebarFocusRoomDraft(options: {
   function start(projectId: string, parent: RoomEntry): void {
     if (!parent.roomIdentifier) return;
     const current = draft.value;
-    // A second "New focus room" on the same room keeps what was typed.
-    if (current && current.projectId === projectId && current.status === "editing") return;
+    // A second "New focus room" on the same room keeps what was typed and gives the field the caret again.
+    if (current && current.projectId === projectId && current.status === "editing") {
+      draft.value = { ...current, focusRequest: current.focusRequest + 1 };
+      return;
+    }
     clearTimer();
     clearClosed();
     sequence += 1;
@@ -71,6 +97,7 @@ export function useSidebarFocusRoomDraft(options: {
       status: "editing",
       error: null,
       createdRoomIdentifier: null,
+      focusRequest: 0,
     };
   }
 
@@ -105,13 +132,17 @@ export function useSidebarFocusRoomDraft(options: {
     }
   }
 
-  /** Escape, or leaving the field empty. Nothing is sent. */
-  function cancel(): void {
+  /**
+   * Escape, or leaving the field empty. Nothing is sent. Returns the main room
+   * the field was under, so Escape can give it focus even when the field is
+   * already gone (reduced motion removes it at once).
+   */
+  function cancel(): RoomEntry | null {
     const current = draft.value;
-    if (!current || current.status !== "editing") return;
+    if (!current || current.status !== "editing") return null;
     if (options.reducedMotion?.()) {
       draft.value = null;
-      return;
+      return current.parent;
     }
     draft.value = { ...current, status: "closing" };
     clearTimer();
@@ -122,6 +153,7 @@ export function useSidebarFocusRoomDraft(options: {
       closedTimer = setTimeout(clearClosed, CLOSE_MS * 3);
       finish(current.sequence);
     }, CLOSE_MS);
+    return current.parent;
   }
 
   function clearClosed(): void {
@@ -140,6 +172,7 @@ export function useSidebarFocusRoomDraft(options: {
   /** The room's project left the sidebar, or the person signed out. */
   function discard(): void {
     clearTimer();
+    clearClosed();
     draft.value = null;
   }
 

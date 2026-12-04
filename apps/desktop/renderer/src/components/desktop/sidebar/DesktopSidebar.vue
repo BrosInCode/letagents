@@ -171,7 +171,7 @@
                   @update:name="focusRoomDraft.setName"
                   @submit="focusRoomDraft.submit"
                   @cancel="focusRoomDraft.cancel"
-                  @return-focus="returnFocusFromDraft"
+                  @escape="escapeFocusRoomDraft"
                 />
                 <SidebarChildRoom
                   v-for="childRoom in visibleProjectChildRooms(project)"
@@ -356,7 +356,7 @@
                   @update:name="focusRoomDraft.setName"
                   @submit="focusRoomDraft.submit"
                   @cancel="focusRoomDraft.cancel"
-                  @return-focus="returnFocusFromDraft"
+                  @escape="escapeFocusRoomDraft"
                 />
                 <SidebarChildRoom
                   v-for="childRoom in visibleProjectChildRooms(project)"
@@ -605,7 +605,7 @@ import { isMacPlatform } from "../../../domain/room-switcher-shortcut";
 import { desktopUpdateSidebarPresentation } from "../../../domain/desktop-update-status";
 import { buildLetAgentsFocusRoomUrl, buildLetAgentsRoomCopyValue } from "../../../domain/room-urls";
 import {
-  SIDEBAR_PROJECT_ROOM_PREVIEW_LIMIT,
+  sidebarProjectRoomSlots,
   previewSidebarProjectRooms,
 } from "../../../domain/sidebar-project-room-preview";
 import {
@@ -1258,7 +1258,7 @@ function visibleProjectChildRooms(project: ProjectGroup): RoomEntry[] {
     activeEntryId: props.activeEntry.id,
     expanded: projectRoomListExpanded(project.id),
     // The name field holds the place its room will take, so the swap moves no row.
-    limit: SIDEBAR_PROJECT_ROOM_PREVIEW_LIMIT - (focusRoomDraftFor(project) ? 1 : 0),
+    limit: projectRoomSlots(project).limit,
   });
 }
 
@@ -1271,8 +1271,12 @@ function projectRowLayout(projectId: string): string {
   return `${visibleProjectChildRooms(project).length}${hasProjectRoomOverflow(project) ? "+" : ""}${focusRoomDraftFor(project) ? "d" : ""}`;
 }
 
+function projectRoomSlots(project: ProjectGroup): { limit: number; overflow: boolean } {
+  return sidebarProjectRoomSlots(projectChildRooms(project).length, focusRoomDraftFor(project) ? 1 : 0);
+}
+
 function hasProjectRoomOverflow(project: ProjectGroup): boolean {
-  return projectChildRooms(project).length + (focusRoomDraftFor(project) ? 1 : 0) > SIDEBAR_PROJECT_ROOM_PREVIEW_LIMIT;
+  return projectRoomSlots(project).overflow;
 }
 
 function projectRoomListExpanded(projectId: string): boolean {
@@ -1328,16 +1332,35 @@ watch(() => {
   if (!project) return "gone";
   return draft.createdRoomIdentifier && projectListsRoom(project, draft.createdRoomIdentifier) ? "listed" : null;
 }, (state) => {
-  if (state === "listed") focusRoomDraft.finish();
+  if (state === "listed") finishListedFocusRoomDraft();
   else if (state === "gone") focusRoomDraft.discard();
 });
 watch(() => props.authStatus?.authenticated, (authenticated) => {
   if (!authenticated) focusRoomDraft.discard();
 });
 
-function returnFocusFromDraft(): void {
-  const parentId = focusRoomDraft.draft.value?.parent.id;
-  if (parentId) sidebarRow(parentId)?.focus({ preventScroll: true });
+// The real row takes the field's place. If the field still had the caret, the
+// new room's row takes it, so keyboard and screen reader users land on the room.
+function finishListedFocusRoomDraft(): void {
+  const draft = focusRoomDraft.draft.value;
+  const field = sidebarElement.value?.querySelector('[data-testid="sidebar-focus-room-draft"]');
+  const fieldHadFocus = Boolean(field && document.activeElement && field.contains(document.activeElement));
+  focusRoomDraft.finish();
+  const identifier = draft?.createdRoomIdentifier;
+  if (!fieldHadFocus || !identifier) return;
+  void nextTick(() => {
+    const project = props.projectEntries.find((candidate) => candidate.id === draft.projectId);
+    const normalized = normalizeRoomIdentifier(identifier);
+    const room = project && projectChildRooms(project).find((candidate) => normalizeRoomIdentifier(candidate.roomIdentifier) === normalized);
+    if (room) sidebarRow(room.id)?.focus({ preventScroll: true });
+  });
+}
+
+// Escape: the field closes and its main room's row takes focus back. The field
+// may already be gone (reduced motion), so the row comes from cancel itself.
+function escapeFocusRoomDraft(): void {
+  const parent = focusRoomDraft.cancel();
+  if (parent) sidebarRow(parent.id)?.focus({ preventScroll: true });
 }
 
 function startParentDrag(event: DragEvent, project: ProjectGroup): void {

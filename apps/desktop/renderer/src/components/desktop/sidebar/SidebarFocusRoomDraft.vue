@@ -27,8 +27,7 @@
       enterkeyhint="done"
       data-testid="sidebar-focus-room-draft-input"
       @input="emit('update:name', ($event.target as HTMLInputElement).value)"
-      @keydown.enter.prevent="emit('submit')"
-      @keydown.esc.prevent.stop="cancelAndReturnFocus"
+      @keydown="handleKeydown"
       @blur="handleBlur"
     />
     <p
@@ -48,6 +47,8 @@ import { MessageSquare } from "@lucide/vue";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import {
   SIDEBAR_FOCUS_ROOM_NAME_MAX_LENGTH,
+  focusIsFreeForField,
+  sidebarFocusRoomDraftKeyAction,
   type SidebarFocusRoomDraft,
 } from "../../../composables/useSidebarFocusRoomDraft";
 
@@ -59,9 +60,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   "update:name": [name: string];
   submit: [];
+  /** Leaving the field empty. */
   cancel: [];
-  /** Escape: focus goes back to the main room's row the menu came from. */
-  "return-focus": [];
+  /** Escape: the field closes and focus goes back to its main room's row. */
+  escape: [];
 }>();
 
 const inputElement = ref<HTMLInputElement | null>(null);
@@ -81,9 +83,13 @@ function focusInputFromRow(event: MouseEvent): void {
   focusInput();
 }
 
-function cancelAndReturnFocus(): void {
-  emit("cancel");
-  emit("return-focus");
+function handleKeydown(event: KeyboardEvent): void {
+  const action = sidebarFocusRoomDraftKeyAction(event, props.draft.status);
+  if (!action) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (action === "submit") emit("submit");
+  else emit("escape");
 }
 
 // Leaving an empty field closes it; a typed name stays until Enter or Escape.
@@ -95,12 +101,17 @@ function handleBlur(): void {
 }
 
 onMounted(() => void nextTick(focusInput));
-// A failed create gives the field back with the name still in it.
+// A failed create gives the field back with the name still in it, unless the
+// person has gone on to type somewhere else meanwhile.
 watch(() => props.draft.error, (error) => {
-  if (error) void nextTick(focusInput);
+  if (!error) return;
+  void nextTick(() => {
+    if (focusIsFreeForField(document.activeElement, document.body, inputElement.value)) focusInput();
+  });
 });
-// "New focus room" again on a room whose field is open puts the caret back in it.
-watch(() => props.draft.sequence, () => void nextTick(focusInput));
+// "New focus room" again on a room whose field is open puts the caret back in
+// it, after the closing menu has given focus back to the room's row.
+watch(() => props.draft.focusRequest, () => void nextTick(focusInput));
 
 defineExpose({ focusInput });
 </script>

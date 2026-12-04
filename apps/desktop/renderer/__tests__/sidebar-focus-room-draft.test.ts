@@ -7,6 +7,8 @@ import type { DesktopFocusRoomInfo, DesktopFocusRoomMutationResult } from "../..
 import type { RoomEntry } from "../src/components/desktop/types";
 import {
   SIDEBAR_FOCUS_ROOM_NAME_MAX_LENGTH,
+  focusIsFreeForField,
+  sidebarFocusRoomDraftKeyAction,
   useSidebarFocusRoomDraft,
   type SidebarFocusRoomCreated,
 } from "../src/composables/useSidebarFocusRoomDraft";
@@ -131,7 +133,7 @@ describe("sidebar focus room draft", () => {
     assert.equal(calls, 0);
     assert.equal(draft.draft.value?.status, "editing");
 
-    draft.cancel();
+    assert.equal(draft.cancel()?.id, "room:git:letagents", "Escape gets the main room to give focus back to");
     assert.equal(draft.draft.value?.status, "closing");
     mock.timers.tick(120);
     assert.equal(draft.draft.value, null);
@@ -144,8 +146,31 @@ describe("sidebar focus room draft", () => {
       reducedMotion: () => true,
     });
     draft.start("p", parent());
-    draft.cancel();
+    // The field is gone at once, yet Escape still learns which row takes focus back.
+    assert.equal(draft.cancel()?.id, "room:git:letagents");
     assert.equal(draft.draft.value, null);
+  });
+
+  it("does not cancel or move focus while the room is being made", async () => {
+    const pending = deferred<DesktopFocusRoomMutationResult>();
+    const draft = useSidebarFocusRoomDraft({ create: () => pending.promise, onCreated: () => undefined });
+    draft.start("p", parent());
+    draft.setName("Busy");
+    const submitting = draft.submit();
+    assert.equal(draft.cancel(), null);
+    assert.equal(draft.draft.value?.status, "creating");
+    pending.resolve(made("focus_213", "Focus: Busy"));
+    await submitting;
+  });
+
+  it("forgets the closing fade when the room leaves the sidebar", () => {
+    const draft = useSidebarFocusRoomDraft({ create: async () => made("x", "x"), onCreated: () => undefined });
+    draft.start("p", parent());
+    draft.cancel();
+    mock.timers.tick(120);
+    assert.equal(draft.closedProjectId.value, "p");
+    draft.discard();
+    assert.equal(draft.closedProjectId.value, null);
   });
 
   it("keeps what was typed when New focus room is chosen again on the same room", () => {
@@ -153,9 +178,11 @@ describe("sidebar focus room draft", () => {
     draft.start("p", parent());
     draft.setName("Half typed");
     const sequence = draft.draft.value?.sequence;
+    assert.equal(draft.draft.value?.focusRequest, 0);
     draft.start("p", parent());
     assert.equal(draft.draft.value?.name, "Half typed");
     assert.equal(draft.draft.value?.sequence, sequence);
+    assert.equal(draft.draft.value?.focusRequest, 1, "the field asks for the caret again");
 
     draft.start("q", parent({ id: "room:other", roomIdentifier: "other" }));
     assert.equal(draft.draft.value?.projectId, "q");
@@ -181,6 +208,31 @@ describe("sidebar focus room draft", () => {
     const draft = useSidebarFocusRoomDraft({ create: async () => made("x", "x"), onCreated: () => undefined });
     draft.start("p", parent({ roomIdentifier: null }));
     assert.equal(draft.draft.value, null);
+  });
+
+  it("leaves Enter and Escape to an input method that is still composing", () => {
+    const key = (key: string, extra: Partial<KeyboardEvent> = {}) => ({ key, isComposing: false, keyCode: 0, ...extra });
+    assert.equal(sidebarFocusRoomDraftKeyAction(key("Enter"), "editing"), "submit");
+    assert.equal(sidebarFocusRoomDraftKeyAction(key("Escape"), "editing"), "escape");
+    // Japanese: Enter accepts the converted text, Escape drops a candidate.
+    assert.equal(sidebarFocusRoomDraftKeyAction(key("Enter", { isComposing: true }), "editing"), null);
+    assert.equal(sidebarFocusRoomDraftKeyAction(key("Escape", { isComposing: true }), "editing"), null);
+    // Safari and older Chromium end composition with keyCode 229 and isComposing false.
+    assert.equal(sidebarFocusRoomDraftKeyAction(key("Enter", { keyCode: 229 }), "editing"), null);
+    // While the room is made, neither key does anything.
+    assert.equal(sidebarFocusRoomDraftKeyAction(key("Enter"), "creating"), null);
+    assert.equal(sidebarFocusRoomDraftKeyAction(key("Escape"), "creating"), null);
+    assert.equal(sidebarFocusRoomDraftKeyAction(key("a"), "editing"), null);
+  });
+
+  it("gives the field focus back after an error only if the person has not moved on", () => {
+    const body = {} as Element;
+    const field = {} as Element;
+    const composer = {} as Element;
+    assert.equal(focusIsFreeForField(field, body, field), true);
+    assert.equal(focusIsFreeForField(body, body, field), true);
+    assert.equal(focusIsFreeForField(null, body, field), true);
+    assert.equal(focusIsFreeForField(composer, body, field), false);
   });
 
   it("caps the name where the server would cut \"Focus: <name>\" short", () => {
@@ -209,11 +261,19 @@ describe("sidebar focus room draft rendering contract", () => {
     assert.match(source("App.vue"), /@focus-room-created="handleSidebarFocusRoomCreated"/);
   });
 
-  it("is a labelled field: Enter makes the room, Escape gives focus back to the main room", () => {
+  it("is a labelled field: its keys go through the key rule, Escape gives focus back to the main room", () => {
     assert.match(row, /:aria-label="`New focus room in \$\{parentTitle\}`"/);
-    assert.match(row, /@keydown\.enter\.prevent="emit\('submit'\)"/);
-    assert.match(row, /@keydown\.esc\.prevent\.stop="cancelAndReturnFocus"/);
+    assert.match(row, /@keydown="handleKeydown"/);
+    assert.match(row, /sidebarFocusRoomDraftKeyAction\(event, props\.draft\.status\)/);
     assert.match(row, /role="alert"/);
+    assert.equal(sidebar.match(/@escape="escapeFocusRoomDraft"/g)?.length, 2);
+    assert.match(sidebar, /const parent = focusRoomDraft\.cancel\(\);\s*if \(parent\) sidebarRow\(parent\.id\)/);
+  });
+
+  it("puts the caret back on a second New focus room and moves focus to the new room's row after the swap", () => {
+    assert.match(row, /watch\(\(\) => props\.draft\.focusRequest, \(\) => void nextTick\(focusInput\)\)/);
+    assert.match(sidebar, /if \(state === "listed"\) finishListedFocusRoomDraft\(\)/);
+    assert.match(sidebar, /if \(room\) sidebarRow\(room\.id\)\?\.focus\(\{ preventScroll: true \}\)/);
   });
 
   it("keeps an empty field open when the person only switches to another app", () => {
