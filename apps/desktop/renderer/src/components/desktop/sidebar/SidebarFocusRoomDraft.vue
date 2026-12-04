@@ -87,7 +87,10 @@ function cancelAndReturnFocus(): void {
 }
 
 // Leaving an empty field closes it; a typed name stays until Enter or Escape.
+// Switching to another app also blurs the field, but the window then no longer
+// has focus: keep the field, and the browser gives it focus back on return.
 function handleBlur(): void {
+  if (typeof document !== "undefined" && !document.hasFocus()) return;
   if (props.draft.status === "editing" && !props.draft.name.trim()) emit("cancel");
 }
 

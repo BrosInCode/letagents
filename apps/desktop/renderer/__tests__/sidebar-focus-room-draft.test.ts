@@ -215,4 +215,8 @@ describe("sidebar focus room draft rendering contract", () => {
     assert.match(row, /@keydown\.esc\.prevent\.stop="cancelAndReturnFocus"/);
     assert.match(row, /role="alert"/);
   });
+
+  it("keeps an empty field open when the person only switches to another app", () => {
+    assert.match(row, /function handleBlur\(\): void \{\s*if \(typeof document !== "undefined" && !document\.hasFocus\(\)\) return;/);
+  });
 });
