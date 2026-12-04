@@ -69,7 +69,15 @@ export function useAppSidebarSelection(context: unknown) {
     sidebarSelectedEntryIds.value = [...next];
   }
 
-  function openFocusRoomFromRoomsTab(roomIdentifier: string): void {
+  /**
+   * Opens a focus room by its id. One the sidebar does not list yet opens from
+   * what the caller knows of it; `known.parentRoomIdentifier` defaults to the
+   * open room, which is where the Rooms tab made it.
+   */
+  function openFocusRoomFromRoomsTab(
+    roomIdentifier: string,
+    known: { parentRoomIdentifier?: string | null; displayName?: string; focusKey?: string | null } = {},
+  ): void {
     const normalizedIdentifier = normalizeRoomIdentifier(roomIdentifier);
     if (!normalizedIdentifier) return;
     const existingFocusRoom = app.projectEntries.value
@@ -85,9 +93,12 @@ export function useAppSidebarSelection(context: unknown) {
       type: "room",
       kind: "focus",
       // Opened from the current room: its focus room belongs there until the sidebar lists it.
-      parentRoomIdentifier: app.currentParentRoom.value.roomIdentifier ?? null,
+      parentRoomIdentifier: known.parentRoomIdentifier !== undefined
+        ? known.parentRoomIdentifier
+        : app.currentParentRoom.value.roomIdentifier ?? null,
+      ...(known.focusKey ? { focusKey: known.focusKey, focusStatus: "active" as const } : {}),
       roomIdentifier,
-      title: roomIdentifier,
+      title: known.displayName || roomIdentifier,
       meta: "Focus room",
       sectionLabel: "Focus room",
       headline: "Focused work",

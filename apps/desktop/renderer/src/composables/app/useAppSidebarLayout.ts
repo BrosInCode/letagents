@@ -3,7 +3,9 @@ import { reopenedSettingsPane } from "../../components/desktop/settings/navigati
 import type { SettingsPaneId } from "../../components/desktop/settings/types";
 import { settingsEntry } from "../../domain/desktop-navigation";
 import { rememberStoredString } from "../../domain/desktop-storage";
+import type { SidebarFocusRoomCreated } from "../useSidebarFocusRoomDraft";
 import {
+  promoteSidebarChildRoom,
   rememberSidebarRoomOrder,
   reorderSidebarChildRooms,
   reorderSidebarParentRooms,
@@ -16,6 +18,7 @@ import type { AppContextOf } from "./context";
 export function useAppSidebarLayout(context: unknown) {
   const app = context as AppContextOf<
       "useAppNavigation"
+    | "useAppRoomData"
     | "useAppSidebarEntries"
     | "useAppSidebarSelection"
     | "useAppState"
@@ -152,11 +155,31 @@ export function useAppSidebarLayout(context: unknown) {
     sidebarRoomOrder.value = next;
     rememberSidebarRoomOrder(window.localStorage, sidebarRoomOrderStorageKey, next);
   }
+  /** A focus room made from the sidebar: first under its main room, listed, and opened. */
+  function handleSidebarFocusRoomCreated(created: SidebarFocusRoomCreated): void {
+    const { focusRoom } = created;
+    // Snapshot and account lists key a focus room by its id; both are the room id today.
+    const entryIds = [`room:focus:${focusRoom.identifier}`, `room:focus:${focusRoom.roomId}`];
+    const next = promoteSidebarChildRoom(app.sidebarProjectEntries.value, sidebarRoomOrder.value, created.projectId, entryIds);
+    if (next) {
+      sidebarRoomOrder.value = next;
+      rememberSidebarRoomOrder(window.localStorage, sidebarRoomOrderStorageKey, next);
+    }
+    void app.refreshAccountRooms().catch(() => undefined);
+    if (created.open) {
+      app.openFocusRoomFromRoomsTab(focusRoom.identifier, {
+        parentRoomIdentifier: created.parent.roomIdentifier ?? null,
+        displayName: focusRoom.displayName,
+        focusKey: focusRoom.focusKey,
+      });
+    }
+  }
+
   return {
     isSettingsSurface, showSidebarResizeHandle, desktopShellStyle, cycleSidebar,
     settingsReopenPane, settingsPaneForActiveEntry, openSettingsSurface, openTicketTrackersSurface, openUpdatesSurface, openStylingSurface, startSidebarResize,
     handleSidebarResizeKeydown, setSidebarWidth, setAllProjectsCollapsed,
-    handleSidebarParentRoomReorder, handleSidebarChildRoomReorder,
+    handleSidebarParentRoomReorder, handleSidebarChildRoomReorder, handleSidebarFocusRoomCreated,
   };
 }
 
