@@ -64,6 +64,8 @@ export function focusIsFreeForField(active: Element | null, body: Element | null
 export function useSidebarFocusRoomDraft(options: {
   create: (parentRoomIdentifier: string, name: string) => Promise<DesktopFocusRoomMutationResult>;
   onCreated: (created: SidebarFocusRoomCreated) => void;
+  /** A create failed after its field was replaced or closed: there is no field left to show why. */
+  onLostFailure?: (name: string, detail: string) => void;
   reducedMotion?: () => boolean;
 }) {
   const draft = ref<SidebarFocusRoomDraft | null>(null);
@@ -123,7 +125,10 @@ export function useSidebarFocusRoomDraft(options: {
       }
       options.onCreated({ projectId: current.projectId, parent: current.parent, focusRoom: result.focusRoom, open });
     } catch (error) {
-      if (draft.value?.sequence !== current.sequence) return;
+      if (draft.value?.sequence !== current.sequence) {
+        options.onLostFailure?.(name, safeUserVisibleErrorDetail(error, "Try again from the room menu."));
+        return;
+      }
       draft.value = {
         ...draft.value,
         status: "editing",

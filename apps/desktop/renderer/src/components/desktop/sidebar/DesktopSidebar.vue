@@ -650,6 +650,7 @@ import {
   type SidebarFocusRoomCreated,
   type SidebarFocusRoomDraft as SidebarFocusRoomDraftState,
 } from "../../../composables/useSidebarFocusRoomDraft";
+import { useDesktopActionToasts } from "../../../composables/useDesktopActionToasts";
 import SidebarRoomActivity from "./SidebarRoomActivity.vue";
 import SidebarActiveRoomDock from "./SidebarActiveRoomDock.vue";
 import { useSidebarActiveRoomDock } from "../../../composables/useSidebarActiveRoomDock";
@@ -1301,9 +1302,11 @@ function projectChildListId(projectId: string): string {
 }
 
 // "New focus room" opens a name field as the main room's first child row.
+const { pushActionToast } = useDesktopActionToasts();
 const focusRoomDraft = useSidebarFocusRoomDraft({
   create: (parentRoomIdentifier, name) => desktopIpc.room.createAdHocFocusRoom(parentRoomIdentifier, name),
   onCreated: (created) => emit("focus-room-created", created),
+  onLostFailure: (name, detail) => pushActionToast(`Focus room “${name}” was not created. ${detail}`, "error"),
   reducedMotion: () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
 });
 
@@ -1355,6 +1358,23 @@ function finishListedFocusRoomDraft(): void {
     if (room) sidebarRow(room.id)?.focus({ preventScroll: true });
   });
 }
+
+// The field went another way (the room list never brought the room, the room
+// left the sidebar) while it had the caret: its main room's row takes it, so
+// focus does not fall to the page. Paths that already moved focus are left alone.
+watch(() => focusRoomDraft.draft.value, (next, previous) => {
+  if (!previous || next) return;
+  const field = sidebarElement.value?.querySelector('[data-testid="sidebar-focus-room-draft"]');
+  if (!field || !document.activeElement || !field.contains(document.activeElement)) return;
+  const parentId = previous.parent.id;
+  void nextTick(() => {
+    // A main room with no other rooms closes its child list with a short leave
+    // animation, so the old field can still hold focus here: that counts as free.
+    const active = document.activeElement;
+    if (active && active !== document.body && !field.contains(active)) return;
+    sidebarRow(parentId)?.focus({ preventScroll: true });
+  });
+});
 
 // Escape: the field closes and its main room's row takes focus back. The field
 // may already be gone (reduced motion), so the row comes from cancel itself.

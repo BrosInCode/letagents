@@ -204,6 +204,39 @@ describe("sidebar focus room draft", () => {
     assert.equal(draft.draft.value?.status, "editing");
   });
 
+  it("tells the person when a create fails after its field was replaced, since no field is left to show it", async () => {
+    const pending = deferred<DesktopFocusRoomMutationResult>();
+    const lost: Array<[string, string]> = [];
+    const draft = useSidebarFocusRoomDraft({
+      create: () => pending.promise,
+      onCreated: () => assert.fail("nothing was made"),
+      onLostFailure: (name, detail) => lost.push([name, detail]),
+    });
+    draft.start("p", parent());
+    draft.setName("Release notes");
+    const first = draft.submit();
+    draft.start("q", parent({ id: "room:other", roomIdentifier: "other" }));
+    pending.reject(new Error("Could not reach LetAgents."));
+    await first;
+    assert.deepEqual(lost, [["Release notes", "Could not reach LetAgents."]]);
+    assert.equal(draft.draft.value?.projectId, "q", "the new field is left as it is");
+    assert.equal(draft.draft.value?.error, null);
+  });
+
+  it("shows a failure in the field itself, not twice, while the field is still there", async () => {
+    let lostCalls = 0;
+    const draft = useSidebarFocusRoomDraft({
+      create: async () => { throw new Error("No."); },
+      onCreated: () => undefined,
+      onLostFailure: () => { lostCalls += 1; },
+    });
+    draft.start("p", parent());
+    draft.setName("Here");
+    await draft.submit();
+    assert.equal(draft.draft.value?.error, "No.");
+    assert.equal(lostCalls, 0);
+  });
+
   it("never starts without a server room to hang from", () => {
     const draft = useSidebarFocusRoomDraft({ create: async () => made("x", "x"), onCreated: () => undefined });
     draft.start("p", parent({ roomIdentifier: null }));
@@ -268,6 +301,13 @@ describe("sidebar focus room draft rendering contract", () => {
     assert.match(row, /role="alert"/);
     assert.equal(sidebar.match(/@escape="escapeFocusRoomDraft"/g)?.length, 2);
     assert.match(sidebar, /const parent = focusRoomDraft\.cancel\(\);\s*if \(parent\) sidebarRow\(parent\.id\)/);
+  });
+
+  it("gives focus to the main room's row when the field goes another way while it has the caret", () => {
+    assert.match(sidebar, /watch\(\(\) => focusRoomDraft\.draft\.value, \(next, previous\) => \{\s*if \(!previous \|\| next\) return;/);
+    // Focus still inside the leaving field (a child list closing around it) counts as free.
+    assert.match(sidebar, /if \(active && active !== document\.body && !field\.contains\(active\)\) return;\s*sidebarRow\(parentId\)/);
+    assert.match(sidebar, /onLostFailure: \(name, detail\) => pushActionToast\(`Focus room “\$\{name\}” was not created\. \$\{detail\}`, "error"\)/);
   });
 
   it("puts the caret back on a second New focus room and moves focus to the new room's row after the swap", () => {
