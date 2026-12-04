@@ -136,9 +136,13 @@ before(async () => {
       cancelAnimationFrame: clearTimeout, localStorage: { getItem: () => null, setItem: () => undefined },
       matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
       // Under reduced motion the move class has `transition: none` (sidebar-rooms.css).
-      getComputedStyle: () => (motion.reduced
-        ? { transitionDelay: "0s", transitionDuration: "0s", transitionProperty: "none", animationDelay: "", animationDuration: "" }
-        : { transitionDelay: "0s", transitionDuration: "0.18s", transitionProperty: "transform", animationDelay: "", animationDuration: "" }),
+      // Live, as in Chrome: a style read after its element left the page is "".
+      getComputedStyle: (element: FakeElement) => {
+        const values: Record<string, string> = motion.reduced
+          ? { transitionDelay: "0s", transitionDuration: "0s", transitionProperty: "none", animationDelay: "", animationDuration: "" }
+          : { transitionDelay: "0s", transitionDuration: "0.18s", transitionProperty: "transform", animationDelay: "", animationDuration: "" };
+        return new Proxy(values, { get: (target, key: string) => element.isConnected ? target[key] : "" });
+      },
     },
     requestAnimationFrame: (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()), 0),
     document: { body, activeElement: null, addEventListener() {}, removeEventListener() {}, querySelector: () => null, visibilityState: "visible", hasFocus: () => true },

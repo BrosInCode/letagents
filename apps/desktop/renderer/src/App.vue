@@ -121,6 +121,7 @@
           @delete-room="entry => entry.roomIdentifier && deleteAccountRoom({ roomIdentifier: entry.roomIdentifier, displayName: entry.title })"
           @archive-focus-room="archiveSidebarFocusRoom"
           @conclude-focus-room="openSidebarFocusRoomConclusion"
+          @focus-room-created="handleSidebarFocusRoomCreated"
           @mark-room-read="entry => markRoomEntryRead(entry, true)"
           @mark-room-unread="entry => roomUnread.mark(entry.roomIdentifier, latestMessageIdForEntry(entry) || '')"
           @pin-room="togglePinSidebarRoom"
@@ -627,7 +628,7 @@ const {
   isSettingsSurface, showSidebarResizeHandle, desktopShellStyle, cycleSidebar,
   settingsPaneForActiveEntry, openSettingsSurface, openUpdatesSurface, openStylingSurface, startSidebarResize,
   handleSidebarResizeKeydown, setAllProjectsCollapsed, handleSidebarParentRoomReorder,
-  handleSidebarChildRoomReorder,
+  handleSidebarChildRoomReorder, handleSidebarFocusRoomCreated,
 } = Object.assign(app, useAppSidebarLayout(app));
 const {
   openWorkspaceGitRoom, connectActiveRoomProject, disconnectProject, openWorktreeForAgent,
