@@ -45,7 +45,7 @@
   </main>
 
   <main
-    v-if="!showFirstRunSplash && !showFirstRunGate && showSignedOutGate"
+    v-if="!showFirstRunSplash && !showFirstRunGate && (showSignedOutGate || signedOutHold)"
     class="desktop-onboarding-shell desktop-signed-out-shell"
     data-testid="desktop-signed-out-gate"
   >
@@ -53,9 +53,11 @@
       :auth-status="authStatus"
       :busy="authBusy || loading"
       :feedback="authFeedback"
+      :closing="signedOutHold"
       @start-auth="startSignedOutAuthFlow"
+      @cancel-auth="cancelAuthFlow"
       @open-verification="openVerification"
-      @poll-auth="pollAuthFlow"
+      @continue="releaseSignedOutGate"
     />
   </main>
 
@@ -778,6 +780,22 @@ Object.assign(app, useAppRoomStreamWatchers(app));
 Object.assign(app, useAppAuthWatchers(app));
 
 Object.assign(app, useAppLifecycle(app));
+
+// Signed in from the signed-out screen: it keeps the window until its ink lets go
+// (it says when with `continue`), and never longer than 3 s.
+const signedOutHold = ref(false);
+let signedOutHoldLimit = 0;
+function releaseSignedOutGate() {
+  window.clearTimeout(signedOutHoldLimit);
+  signedOutHold.value = false;
+}
+watch(showSignedOutGate, (gate, was) => {
+  if (gate) { releaseSignedOutGate(); return; }
+  if (!was || showFirstRunSplash.value || showFirstRunGate.value) return;
+  signedOutHold.value = true;
+  window.clearTimeout(signedOutHoldLimit);
+  signedOutHoldLimit = window.setTimeout(releaseSignedOutGate, 3_000);
+}, { flush: "sync" });
 
 const { askAgentOpen, giveAgentToken } = useAppAgentAsks();
 const { legacyStateResetMessage, dismissLegacyStateResetNotice } = useAppLegacyResetNotice(
