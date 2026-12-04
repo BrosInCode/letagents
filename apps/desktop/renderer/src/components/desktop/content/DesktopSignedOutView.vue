@@ -17,11 +17,12 @@
 
       <!-- Every state shares one box of one height, so nothing above or below it moves. -->
       <div class="signed-out-stage">
-        <Transition name="stage" mode="out-in">
+        <Transition name="stage" mode="out-in" @before-leave="noteFocus" @after-enter="restoreFocus">
           <div v-if="state === 'waiting' && pending" key="code" class="stage-code" role="status" aria-live="polite">
             <p class="code-label">Enter this code on GitHub</p>
             <button type="button" class="code" data-testid="signed-out-device-code"
-              :aria-label="copied ? 'Approval code copied' : `Copy the code ${pending.userCode}`" @click="copyCode(pending.userCode)">
+              :aria-label="copyState === 'copied' ? 'Approval code copied' : copyState === 'failed' ? 'Could not copy the code' : `Copy the code ${pending.userCode}`"
+              @click="copyCode(pending.userCode)">
               <span v-for="(char, index) in codeChars" :key="`${pending.requestId}-${index}`" class="code-char"
                 :class="{ 'code-dash': char === '-' }" :style="{ animationDelay: `${index * 32}ms` }">{{ char === "-" ? "–" : char }}</span>
             </button>
@@ -31,7 +32,7 @@
             </span>
             <p class="code-actions">
               <button type="button" class="link" @click="copyCode(pending.userCode)">
-                <span class="link-swap"><Transition name="swap" mode="out-in"><span :key="copied ? 'done' : 'copy'">{{ copied ? "Copied" : "Copy code" }}</span></Transition></span>
+                <span class="link-swap"><Transition name="swap" mode="out-in"><span :key="copyState">{{ copyLabel }}</span></Transition></span>
               </button>
               <span aria-hidden="true">·</span>
               <button type="button" class="link" data-testid="signed-out-open-github"
@@ -39,6 +40,8 @@
               <span aria-hidden="true">·</span>
               <button type="button" class="link" data-testid="signed-out-cancel" @click="cancel">Cancel</button>
             </p>
+            <!-- Retries, a browser that did not open, a cancel that did not reach GitHub. -->
+            <p v-if="feedback" class="stage-note stage-note-code" data-testid="signed-out-auth-feedback">{{ feedback }}</p>
           </div>
 
           <div v-else-if="state === 'success'" key="done" class="stage-done" role="status" aria-live="polite">
@@ -51,7 +54,7 @@
 
           <div v-else key="start" class="stage-start">
             <button type="button" class="start" :data-busy="state === 'opening'" data-testid="signed-out-start-auth"
-              :disabled="state === 'opening'" :aria-busy="state === 'opening'" @click="start">
+              :aria-disabled="state === 'opening'" :aria-busy="state === 'opening'" @click="start">
               <span class="start-label">
                 <Transition name="swap" mode="out-in">
                   <span v-if="state === 'opening'" key="opening" class="start-inner"><i class="start-pulse" aria-hidden="true" />Making a code…</span>
@@ -133,27 +136,32 @@ const ink = useInkScene({
 
 // ---- Words: a greeting for the hour, or why the app signed out.
 /** The app ended the session (the token was refused): say so instead of a greeting. */
-const endedReason = props.authStatus?.error ?? null;
+const endedReason = ref(props.authStatus?.error ?? null);
 function greeting(hour = new Date().getHours()): string {
   if (hour < 5) return "Still up?";
   if (hour < 12) return "Good morning.";
   if (hour < 18) return "Good afternoon.";
   return "Good evening.";
 }
-const title = endedReason ? "You were signed out." : greeting();
-const lede = endedReason ?? "Your rooms are where you left them.";
+const hello = greeting();
+const title = computed(() => endedReason.value ? "You were signed out." : hello);
+const lede = computed(() => endedReason.value ?? "Your rooms are where you left them.");
 
 // ---- Sign-in: the real device flow.
 type State = "idle" | "opening" | "waiting" | "success" | "failed";
 const pressed = ref(false);
-const copied = ref(false);
+const copyState = ref<"copy" | "copied" | "failed">("copy");
+const copyLabel = computed(() => ({ copy: "Copy code", copied: "Copied", failed: "Couldn’t copy" })[copyState.value]);
 const account = computed(() => props.authStatus?.authenticated ? props.authStatus.account : null);
-const pending = computed(() => props.authStatus?.pendingDeviceAuth ?? null);
+const pending = computed(() => {
+  const code = props.authStatus?.pendingDeviceAuth ?? null;
+  return code && !(Date.parse(code.expiresAt) <= Date.now()) ? code : null;
+});
 const problem = computed(() => props.feedback || (pressed.value ? props.authStatus?.error : null) || null);
 const codeChars = computed(() => [...(pending.value?.userCode ?? "")]);
 
 const state = computed<State>(() => {
-  if (leaving.value || (account.value && pressed.value)) return "success";
+  if (leaving.value) return "success";
   if (pending.value) return "waiting";
   if (pressed.value && props.busy) return "opening";
   if (pressed.value && problem.value) return "failed";
@@ -175,55 +183,90 @@ function cancel() {
 
 let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 async function copyCode(code: string) {
-  copied.value = await copyTextToClipboard(code);
+  copyState.value = await copyTextToClipboard(code) ? "copied" : "failed";
   clearTimeout(copiedTimer);
-  copiedTimer = setTimeout(() => { copied.value = false; }, 1600);
+  copiedTimer = setTimeout(() => { copyState.value = "copy"; }, copyState.value === "failed" ? 3200 : 1600);
 }
 
 /** The hairline starts at the part of the code's time that is left and runs out with it. */
-const timeStyle = computed(() => {
-  const code = pending.value;
-  const end = Date.parse(code?.expiresAt ?? "");
-  const begin = Date.parse(code?.startedAt ?? "");
+/** Set once per code: each poll brings a new status object, and a new duration would speed the line up. */
+const timeStyle = ref<Record<string, string>>({});
+function measureTime(code: NonNullable<DesktopAuthStatus["pendingDeviceAuth"]>) {
+  const end = Date.parse(code.expiresAt);
+  const begin = Date.parse(code.startedAt ?? "");
   const left = Math.max(0, (end - Date.now()) / 1000);
   const whole = Number.isFinite(begin) && end > begin ? (end - begin) / 1000 : left;
   const from = Number.isFinite(left) && whole > 0 ? Math.min(1, left / whole) : 1;
-  return { "--from": String(from), animationDuration: `${Number.isFinite(left) ? left : 600}s` };
-});
+  timeStyle.value = { "--from": String(from), animationDuration: `${Number.isFinite(left) ? left : 600}s` };
+}
 
 // GitHub opens by itself once the code exists: the person only has to approve there.
+// A code from before this screen (saved at the last quit) shows, but opens nothing by itself.
 let openedFor: string | null = null;
+let mounting = true;
 watch(pending, (next) => {
   if (!next || openedFor === next.requestId) return;
-  // A code made before this screen (an earlier sign-in) still counts as a press.
   pressed.value = true;
   openedFor = next.requestId;
-  copied.value = false;
-  emit("open-verification", next.verificationUri);
+  copyState.value = "copy";
+  measureTime(next);
+  if (!mounting) emit("open-verification", next.verificationUri);
   ink.setMode("simmer");
 }, { immediate: true });
+mounting = false;
 
 // Approved: the ink lets go, then the app takes over.
 let continueTimer: ReturnType<typeof setTimeout> | undefined;
 let letGo = false;
-watch(account, (next) => {
+// An account with no code waiting: a retry after a failed first load starts a new code
+// while the old account is still there, so only the approval that ends a code counts.
+const approved = computed(() => (pending.value ? null : account.value));
+watch(approved, (next) => {
   if (!next || !pressed.value || leaving.value) return;
   leaving.value = true;
   ink.setMode("success");
   continueTimer = setTimeout(() => { letGo = true; emit("continue"); }, ink.reduced ? 200 : 1400);
+});
+// Approved, but the app could not open the rooms (the gate stays, with the reason):
+// take the ink back and offer Continue again, instead of "Signed in" forever.
+watch(() => props.feedback, (feedback) => {
+  if (!feedback || !leaving.value || props.closing) return;
+  clearTimeout(continueTimer);
+  leaving.value = false;
+  letGo = false;
+  ink.setMode("settle");
 });
 // The app signed in without this screen's sign-in (or after its ink let go): nothing to wait for.
 watch(() => props.closing, (closing) => {
   if (closing && (!leaving.value || letGo)) emit("continue");
 }, { immediate: true });
 
+// Until the person presses, the words follow why the app signed out.
+watch(() => props.authStatus?.error ?? null, (error) => { if (!pressed.value) endedReason.value = error; });
+
+// Focus stays with the sign-in when its stage changes (the focused button leaves the page).
+let stageHadFocus = false;
+function noteFocus(el: Element) { stageHadFocus = el.contains(document.activeElement); }
+function restoreFocus(el: Element) {
+  if (!stageHadFocus) return;
+  stageHadFocus = false;
+  if (document.activeElement && document.activeElement !== document.body) return;
+  (el.querySelector("button:not(:disabled)") as HTMLElement | null)?.focus({ preventScroll: true });
+}
+
 // A sign-in that ended without an account: settle the water back into the mark.
 watch(state, (next, previous) => {
   if (next === "failed" && previous !== "failed") ink.setMode("settle");
 });
 
-onMounted(() => { measureMark(); });
-onBeforeUnmount(() => { clearTimeout(copiedTimer); clearTimeout(continueTimer); });
+// Without WebGL nothing re-places the static mark: follow the window.
+const placeStaticMark = () => { if (ink.fallback.value) measureMark(); };
+onMounted(() => { measureMark(); window.addEventListener("resize", placeStaticMark); });
+onBeforeUnmount(() => {
+  clearTimeout(copiedTimer);
+  clearTimeout(continueTimer);
+  window.removeEventListener("resize", placeStaticMark);
+});
 </script>
 
 <style scoped>
@@ -292,13 +335,13 @@ onBeforeUnmount(() => { clearTimeout(copiedTimer); clearTimeout(continueTimer); 
   -webkit-app-region: no-drag;
 }
 @media (hover: hover) and (pointer: fine) {
-  .start:not(:disabled):hover { box-shadow: inset 0 1px 0 rgba(255, 255, 255, .9), inset 0 -1px 0 rgba(0, 0, 0, .12),
+  .start:not([aria-disabled="true"]):hover { box-shadow: inset 0 1px 0 rgba(255, 255, 255, .9), inset 0 -1px 0 rgba(0, 0, 0, .12),
     0 1px 2px rgba(0, 0, 0, .5), 0 16px 40px -12px rgba(236, 228, 205, .48); }
 }
 .start:active { transform: scale(.97); }
 .start:focus-visible { outline: 2px solid rgba(159, 230, 207, .8); outline-offset: 3px; }
 .start[data-busy="true"] { background: rgba(255, 255, 255, .06); color: var(--ink); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .12); cursor: default; }
-.start:disabled { opacity: 1; }
+.start[aria-disabled="true"]:active { transform: none; }
 .start-label { display: inline-grid; }
 .start-inner { display: inline-flex; align-items: center; gap: 10px; }
 .start-inner svg { width: 18px; height: 18px; flex: none; }
@@ -308,6 +351,8 @@ onBeforeUnmount(() => { clearTimeout(copiedTimer); clearTimeout(continueTimer); 
   font: 400 13px/1.5 ui-sans-serif, system-ui, sans-serif; text-wrap: balance;
   animation: fade-up .4s var(--ease) both;
 }
+
+.stage-note-code { margin-top: 10px; }
 
 /* ---- The code */
 .code-label {
@@ -341,7 +386,7 @@ onBeforeUnmount(() => { clearTimeout(copiedTimer); clearTimeout(continueTimer); 
 .link:hover { color: var(--ink); text-decoration-color: currentColor; }
 .link:focus-visible { outline: 2px solid rgba(159, 230, 207, .8); outline-offset: 2px; border-radius: 3px; }
 /* "Copy code" and "Copied" share one box, so the row never shifts. */
-.link-swap { display: inline-grid; min-width: 66px; }
+.link-swap { display: inline-grid; min-width: 88px; }
 
 /* ---- Signed in */
 .stage-done { gap: 12px; padding-top: 2px; }

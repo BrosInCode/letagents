@@ -31,6 +31,15 @@ test("signed-in hand-over waits for the signed-out ink, at most 3 s", () => {
   assert.match(appSource, /@cancel-auth="cancelAuthFlow"/);
   // Nothing to finish (a sign-in that did not start here): let go at once.
   assert.match(signedOutSource, /if \(closing && \(!leaving\.value \|\| letGo\)\) emit\("continue"\);/);
+  // Approved but the rooms did not load (the gate stays with a reason): not "Signed in" forever.
+  assert.match(signedOutSource, /watch\(\(\) => props\.feedback, \(feedback\) => {\s*if \(!feedback \|\| !leaving\.value \|\| props\.closing\) return;[\s\S]*?leaving\.value = false;/);
+  // A retry starts a new code while the old account is still there: only the approval that ends a code counts.
+  assert.match(signedOutSource, /const approved = computed\(\(\) => \(pending\.value \? null : account\.value\)\);/);
+});
+
+test("a code saved before the screen opened does not open the browser by itself", () => {
+  assert.match(signedOutSource, /if \(!mounting\) emit\("open-verification", next\.verificationUri\);/);
+  assert.match(signedOutSource, /return code && !\(Date\.parse\(code\.expiresAt\) <= Date\.now\(\)\) \? code : null;/);
 });
 
 test("signed-out surface owns the complete GitHub device flow without room chrome", () => {
