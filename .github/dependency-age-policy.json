@@ -95,6 +95,11 @@
       "name": "@isaacs/nonrecursive-glob-match",
       "version": "1.0.3",
       "reason": "Dependency of the patched minimatch 11.0.3 (GHSA-g3hv-75wg-m249), same author, no install scripts; development dependency only. Remove when it passes the normal cooldown."
+    },
+    {
+      "name": "cross-spawn",
+      "version": "7.1.2",
+      "reason": "Exact patched release required to remediate GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f (Windows cmd.exe argument injection) before the normal cooldown expires; no fixed version is older than seven days. Same publisher (satazor) as 7.0.6, no install scripts, and the diff against 7.0.6 was reviewed (cmd.exe quoting only). In production only @modelcontextprotocol/sdk installs it, for a stdio client LetAgents does not use. Remove after 2026-12-06 when the cooldown is naturally satisfied."
     }
   ]
 }
