@@ -218,6 +218,15 @@ mounting = false;
 // Approved: the ink lets go, then the app takes over.
 let continueTimer: ReturnType<typeof setTimeout> | undefined;
 let letGo = false;
+let stuckTimer: ReturnType<typeof setTimeout> | undefined;
+function takeBack() {
+  if (!leaving.value || props.closing) return;
+  clearTimeout(continueTimer);
+  clearTimeout(stuckTimer);
+  leaving.value = false;
+  letGo = false;
+  ink.setMode("settle");
+}
 // An account with no code waiting: a retry after a failed first load starts a new code
 // while the old account is still there, so only the approval that ends a code counts.
 const approved = computed(() => (pending.value ? null : account.value));
@@ -226,18 +235,19 @@ watch(approved, (next) => {
   leaving.value = true;
   ink.setMode("success");
   continueTimer = setTimeout(() => { letGo = true; emit("continue"); }, ink.reduced ? 200 : 1400);
+  // The app says nothing and keeps the gate (a load that ended at the code's deadline):
+  // after 30 s the screen offers Continue again rather than "Signed in" forever.
+  clearTimeout(stuckTimer);
+  stuckTimer = setTimeout(takeBack, 30_000);
 });
 // Approved, but the app could not open the rooms (the gate stays, with the reason):
 // take the ink back and offer Continue again, instead of "Signed in" forever.
-watch(() => props.feedback, (feedback) => {
-  if (!feedback || !leaving.value || props.closing) return;
-  clearTimeout(continueTimer);
-  leaving.value = false;
-  letGo = false;
-  ink.setMode("settle");
-});
+// The same when the account goes away again (the load found the sign-in refused).
+watch(() => props.feedback, (feedback) => { if (feedback) takeBack(); });
+watch(account, (next) => { if (!next) takeBack(); });
 // The app signed in without this screen's sign-in (or after its ink let go): nothing to wait for.
 watch(() => props.closing, (closing) => {
+  if (closing) clearTimeout(stuckTimer);
   if (closing && (!leaving.value || letGo)) emit("continue");
 }, { immediate: true });
 
@@ -265,6 +275,7 @@ onMounted(() => { measureMark(); window.addEventListener("resize", placeStaticMa
 onBeforeUnmount(() => {
   clearTimeout(copiedTimer);
   clearTimeout(continueTimer);
+  clearTimeout(stuckTimer);
   window.removeEventListener("resize", placeStaticMark);
 });
 </script>

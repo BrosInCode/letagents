@@ -32,7 +32,10 @@ test("signed-in hand-over waits for the signed-out ink, at most 3 s", () => {
   // Nothing to finish (a sign-in that did not start here): let go at once.
   assert.match(signedOutSource, /if \(closing && \(!leaving\.value \|\| letGo\)\) emit\("continue"\);/);
   // Approved but the rooms did not load (the gate stays with a reason): not "Signed in" forever.
-  assert.match(signedOutSource, /watch\(\(\) => props\.feedback, \(feedback\) => {\s*if \(!feedback \|\| !leaving\.value \|\| props\.closing\) return;[\s\S]*?leaving\.value = false;/);
+  assert.match(signedOutSource, /function takeBack\(\) {\s*if \(!leaving\.value \|\| props\.closing\) return;[\s\S]*?leaving\.value = false;/);
+  assert.match(signedOutSource, /watch\(\(\) => props\.feedback, \(feedback\) => { if \(feedback\) takeBack\(\); }\);/);
+  assert.match(signedOutSource, /watch\(account, \(next\) => { if \(!next\) takeBack\(\); }\);/);
+  assert.match(signedOutSource, /stuckTimer = setTimeout\(takeBack, 30_000\);/);
   // A retry starts a new code while the old account is still there: only the approval that ends a code counts.
   assert.match(signedOutSource, /const approved = computed\(\(\) => \(pending\.value \? null : account\.value\)\);/);
 });
