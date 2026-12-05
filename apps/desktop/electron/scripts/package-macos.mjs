@@ -1,15 +1,19 @@
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { cp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { notarize } from "@electron/notarize";
 import { sign } from "@electron/osx-sign";
 
+import { normalizeBundleTimestamps } from "./archive-timestamps.mjs";
 import { createDifferentialBlockmap } from "./differential-blockmap.mjs";
+import { releaseNotesFeedText } from "./release-notes.mjs";
+import { assertPackagedElectronFuses } from "./electron-fuses.mjs";
+import { notarizeWithStapleRecovery, validateStapledTicket } from "./notarization-staple-recovery.mjs";
+import { assertPackageArtifactManifest, signMacBundleWithManifest } from "./package-artifact-manifest.mjs";
+import { describeArtifact } from "./release-artifacts.mjs";
 import {
   assertDesktopArchitecture,
   assertDesktopVersion,
@@ -40,7 +44,8 @@ const entitlements = join(root, "electron", "entitlements.mac.plist");
 const skipSigning = process.env.MACOS_SKIP_SIGNING === "1";
 const skipNotarization = skipSigning || process.env.MACOS_SKIP_NOTARIZATION === "1";
 const publishedAt = process.env.LETAGENTS_DESKTOP_RELEASE_PUBLISHED_AT?.trim() || new Date().toISOString();
-const releaseNotes = process.env.LETAGENTS_DESKTOP_RELEASE_NOTES?.trim() || `LetAgents desktop ${version}`;
+const releaseNotes = process.env.LETAGENTS_DESKTOP_RELEASE_NOTES?.trim()
+  || releaseNotesFeedText(version, { required: process.env.LETAGENTS_DESKTOP_REQUIRE_RELEASE_NOTES === "1" });
 const releaseBaseUrl = normalizeReleaseBaseUrl(
   process.env.LETAGENTS_DESKTOP_RELEASE_BASE_URL?.trim()
     || `https://downloads.letagents.chat/desktop/v${version}/`,
@@ -78,29 +83,6 @@ function notarizationCredentials() {
   );
 }
 
-async function sha256(path) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
-  return hash.digest("hex");
-}
-
-async function sha512(path) {
-  const hash = createHash("sha512");
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
-  return hash.digest("base64");
-}
-
-async function describeArtifact(kind, path) {
-  const info = await stat(path);
-  return {
-    kind,
-    name: basename(path),
-    bytes: info.size,
-    sha256: await sha256(path),
-    sha512: await sha512(path),
-  };
-}
-
 await stat(packagedApp).catch(() => {
   throw new Error(`The packaged app does not exist at ${packagedApp}. Run npm run package:artifact first.`);
 });
@@ -109,29 +91,54 @@ await mkdir(artifactsDirectory, { recursive: true });
 
 if (!skipSigning) {
   await cp(provisioningProfile, join(packagedApp, "Contents", "embedded.provisionprofile"));
-  await sign({
-    app: packagedApp,
+  // Signing rewrites a Mach-O file. So the manifest's Mach-O entries (OpenCode)
+  // are signed first, with the arguments osx-sign uses for a nested file, and
+  // the manifest records those signed bytes. osx-sign then seals the bundle,
+  // the manifest included, and leaves the signed entries as they are. The
+  // manifest is checked before the notary submission.
+  await signMacBundleWithManifest({
+    bundle: packagedApp,
     identity,
-    platform: "darwin",
-    type: "distribution",
-    hardenedRuntime: true,
-    gatekeeperAssess: false,
-    provisioningProfile,
-    optionsForFile: (filePath) => filePath === packagedApp
-      ? { entitlements }
-      : {},
+    entitlements: fileURLToPath(new URL("../entitlements/default.darwin.plist", import.meta.resolve("@electron/osx-sign"))),
+    execFile: execFileAsync,
+    signBundle: async ({ ignore }) => {
+      await sign({
+        app: packagedApp,
+        identity,
+        platform: "darwin",
+        type: "distribution",
+        hardenedRuntime: true,
+        gatekeeperAssess: false,
+        provisioningProfile,
+        optionsForFile: (filePath) => filePath === packagedApp
+          ? { entitlements }
+          : {},
+        ignore,
+      });
+    },
   });
-  await execFileAsync("codesign", ["--verify", "--deep", "--strict", "--verbose=2", packagedApp]);
 }
+// The fuses package-artifact.mjs flipped are in the binary that ships.
+await assertPackagedElectronFuses({ bundle: packagedApp, platform: "darwin" });
 
 const credentials = skipNotarization ? undefined : notarizationCredentials();
 if (credentials) {
-  await notarize({ appPath: packagedApp, ...credentials });
-  await execFileAsync("xcrun", ["stapler", "validate", packagedApp]);
+  await notarizeWithStapleRecovery({ appPath: packagedApp, ...credentials }, { notarize, execFile: execFileAsync });
+  await validateStapledTicket(packagedApp, { execFile: execFileAsync });
   await execFileAsync("spctl", ["--assess", "--type", "execute", "--verbose=2", packagedApp]);
 }
 
-await execFileAsync("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", packagedApp, zip]);
+// Every manifest entry describes the file in the final app (signed, notarized
+// and stapled). The zip and the DMG copy this app.
+await assertPackageArtifactManifest({ bundle: packagedApp, platform: "darwin" });
+
+// The update ZIP holds the same bytes for every file that did not change since
+// the last release, so the differential update reuses them: one fixed time on
+// every entry, and no extended attributes or resource forks (ditto would add
+// an AppleDouble entry for each, stamped with the time it runs). The app needs
+// neither: its signature and stapled ticket are files in the bundle.
+await normalizeBundleTimestamps(packagedApp);
+await execFileAsync("ditto", ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl", "--keepParent", packagedApp, zip]);
 await createDifferentialBlockmap(zip, blockmap);
 
 const dmgSource = join(release, "dmg-source");
@@ -139,15 +146,25 @@ await rm(dmgSource, { recursive: true, force: true });
 await mkdir(dmgSource, { recursive: true });
 await cp(packagedApp, join(dmgSource, "LetAgents.app"), { recursive: true, verbatimSymlinks: true });
 await symlink("/Applications", join(dmgSource, "Applications"));
+// hdiutil create -format UDZO straight from a folder writes an image about a
+// third larger than the same disk compressed by hdiutil convert (390 MB against
+// 245 MB for 0.1.143's app; the disks inside are identical). So the folder goes
+// into an uncompressed read-only image first, which convert then compresses.
+// This runs before the DMG is signed and notarized.
+const dmgUncompressed = join(release, "LetAgents-uncompressed.dmg");
+await rm(dmgUncompressed, { force: true });
 await execFileAsync("hdiutil", [
   "create",
   "-volname", "LetAgents",
   "-srcfolder", dmgSource,
   "-ov",
-  "-format", "UDZO",
-  dmg,
+  "-format", "UDRO",
+  dmgUncompressed,
 ]);
 await rm(dmgSource, { recursive: true, force: true });
+await execFileAsync("hdiutil", ["convert", dmgUncompressed, "-format", "UDZO", "-ov", "-o", dmg]);
+await rm(dmgUncompressed, { force: true });
+await execFileAsync("hdiutil", ["verify", dmg]);
 
 if (!skipSigning) {
   await execFileAsync("codesign", ["--sign", identity, "--force", "--timestamp", dmg]);
@@ -155,8 +172,8 @@ if (!skipSigning) {
 }
 
 if (credentials) {
-  await notarize({ appPath: dmg, ...credentials });
-  await execFileAsync("xcrun", ["stapler", "validate", dmg]);
+  await notarizeWithStapleRecovery({ appPath: dmg, ...credentials }, { notarize, execFile: execFileAsync });
+  await validateStapledTicket(dmg, { execFile: execFileAsync });
   await execFileAsync("spctl", [
     "--assess",
     "--type", "open",

@@ -12,7 +12,7 @@
           :options="modelOptions"
           label="Model"
           id="desktop-add-agent-model-select"
-          described-by="desktop-add-agent-model-description"
+          :described-by="cliUpdate ? 'desktop-add-agent-model-description desktop-add-agent-model-cli-update' : 'desktop-add-agent-model-description'"
           test-id="desktop-add-agent-model-select"
           @update:model-value="emit('update:modelChoice', $event)"
         />
@@ -22,20 +22,25 @@
             :value="customModelId"
             type="text"
             placeholder="provider/model-or-alias"
+            :aria-invalid="Boolean(customModelError)"
+            :aria-describedby="customModelError ? 'desktop-add-agent-model-custom-error' : undefined"
             data-testid="desktop-add-agent-model-custom-input"
             @input="emit('update:customModelId', ($event.target as HTMLInputElement).value)"
           />
+          <span
+            v-if="customModelError"
+            id="desktop-add-agent-model-custom-error"
+            class="desktop-add-agent-model-custom-error"
+            role="alert"
+          >{{ customModelError }}</span>
         </label>
         <p id="desktop-add-agent-model-description">{{ modelDescription }}</p>
       </div>
       <div v-if="showEffort" class="desktop-add-agent-setting">
-        <DesktopSelectField
+        <AgentEffortControl
           :model-value="effort"
           :options="effortOptions"
-          label="Reasoning effort"
-          id="desktop-add-agent-effort-select"
-          described-by="desktop-add-agent-effort-description"
-          test-id="desktop-add-agent-effort-select"
+          data-testid="desktop-add-agent-effort-select"
           @update:model-value="emit('update:effort', $event)"
         />
         <p id="desktop-add-agent-effort-description">{{ effortDescription }}</p>
@@ -49,13 +54,21 @@
       :aria-live="catalogError ? 'assertive' : 'polite'"
       aria-atomic="true"
     >{{ catalogLabel }}</p>
+    <p
+      v-else-if="cliUpdate"
+      id="desktop-add-agent-model-cli-update"
+      class="desktop-add-agent-model-catalog"
+      data-tone="status"
+      data-testid="desktop-add-agent-model-cli-update"
+    >{{ cliUpdate.message }} Run <code>{{ cliUpdate.command }}</code>, then
+      <button type="button" class="desktop-add-agent-model-refresh-link" :disabled="loading" @click="emit('refresh')">{{ loading ? "refreshing…" : "refresh models" }}</button>.</p>
   </section>
 </template>
 
 <script setup lang="ts">
 import { RefreshCw } from "@lucide/vue";
 import type { DesktopSelectOption } from "../../controls/DesktopSelectField.vue";
-import DesktopSelectField from "../../controls/DesktopSelectField.vue";
+import AgentEffortControl from "../../../../../../../../shared/ui/agent-identity/AgentEffortControl.vue";
 import DesktopModelPicker from "../../controls/DesktopModelPicker.vue";
 
 defineProps<{
@@ -64,6 +77,7 @@ defineProps<{
   modelOptions: DesktopSelectOption[];
   custom: boolean;
   customModelId: string;
+  customModelError?: string | null;
   modelDescription: string;
   showEffort: boolean;
   effort: string;
@@ -71,6 +85,8 @@ defineProps<{
   effortDescription: string;
   catalogLabel: string;
   catalogError: boolean;
+  /** Models the installed CLI is too old to list, and the command that updates it. */
+  cliUpdate?: { message: string; command: string } | null;
 }>();
 const emit = defineEmits<{
   refresh: [];

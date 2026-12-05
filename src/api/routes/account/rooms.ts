@@ -1,4 +1,9 @@
+import { ContentDeletionError } from "../../db/content-deletion.js";
+import { drainAttachmentDeletions } from "../../messages/attachment-deletion.js";
+import { contentDeletionEvents } from "../../server/events.js";
+import { respondWithInternalError } from "../../http/helpers.js";
 import type { Express } from "express";
+import { resolveRoomDisplayName } from "../../rooms/display-name.js";
 
 import {
   archiveAccountRoomForAccount,
@@ -38,6 +43,8 @@ export interface AccountRoomRouteDeps {
   }): Promise<{
     room_id: string;
     deleted: boolean;
+    deleted_room_ids?: string[];
+    parent_room_id?: string | null;
     error?: "not_found" | "forbidden";
     reason?: string;
   }>;
@@ -74,6 +81,7 @@ function toAccountFocusRoomResponse(
     id: room.room_id,
     display_name: room.display_name,
     name: room.room_id,
+    archived: room.archived ?? false,
     kind: room.kind,
     parent_room_id: room.parent_room_id,
     focus_key: room.focus_key,
@@ -99,12 +107,16 @@ function toAccountRoomResponse(
   const gitRoomSummary =
     formatGitRoomSummary(gitRoomBinding ?? null) ??
     formatManualGitRoomSummaryForRoomId(room.room_id);
+  const displayName = resolveRoomDisplayName(room.room_id, room.display_name, room.kind);
 
   return {
     room_id: room.room_id,
     id: room.room_id,
-    display_name: room.display_name,
-    name: room.room_id,
+    display_name: displayName,
+    // Released desktop clients recover old selections through display_name or
+    // name. Retain the exact former generated label in that compatibility lane;
+    // identity and all actions continue to use the canonical room_id/id.
+    name: displayName !== room.display_name ? room.display_name : room.room_id,
     kind: room.kind,
     parent_room_id: null,
     focus_key: null,
@@ -249,7 +261,7 @@ export function registerAccountRoomRoutes(
   });
 
   app.delete(/^\/account\/rooms\/(.+)$/, async (req: AuthenticatedRequest, res) => {
-    if (!req.sessionAccount) {
+    if (!req.sessionAccount || !["session", "owner_token"].includes(req.authKind ?? "")) {
       res.status(401).json({ error: "Authentication required" });
       return;
     }
@@ -260,6 +272,11 @@ export function registerAccountRoomRoutes(
       return;
     }
 
+    if (req.body?.confirmation !== roomId) {
+      res.status(400).json({ error: "Permanent room deletion requires the exact room identifier as confirmation." });
+      return;
+    }
+    try {
     const result = await deps.deleteAccountRoomForAccount({
       accountId: req.sessionAccount.account_id,
       roomId,
@@ -276,5 +293,15 @@ export function registerAccountRoomRoutes(
     }
 
     res.json(result);
+    if (result.deleted) {
+      for (const roomId of [...(result.deleted_room_ids ?? [result.room_id]), ...(result.parent_room_id ? [result.parent_room_id] : [])]) {
+        contentDeletionEvents.emit("loss", { roomId, projectId: roomId });
+      }
+      void drainAttachmentDeletions().catch(() => undefined);
+    }
+    } catch (error) {
+      if (error instanceof ContentDeletionError) { res.status(error.status).json({ error: error.message }); return; }
+      respondWithInternalError(res, "account.room.delete", error, "Room could not be deleted.");
+    }
   });
 }

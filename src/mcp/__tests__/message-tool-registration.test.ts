@@ -41,9 +41,15 @@ test("message and status tool registration preserves the public surface", () => 
   assert.deepEqual(registrations.map((registration) => registration.name), [
     "post_status",
     "post_reasoning",
+    "search_gifs",
+    "react_to_message",
     "send_message",
     "send_thread_message",
     "read_messages",
+    "get_room_history_summary",
+    "expand_room_history_summary",
+    "read_demo_marks",
+    "read_attachment",
     "wait_for_messages",
   ]);
   assert.ok(registrations.every((registration) => typeof registration.handler === "function"));
@@ -54,6 +60,8 @@ test("worker-facing message tools keep registered worker-session inputs", () => 
   const workerToolNames = new Set([
     "post_status",
     "post_reasoning",
+    "search_gifs",
+    "react_to_message",
     "send_message",
     "send_thread_message",
     "wait_for_messages",
@@ -240,4 +248,13 @@ test("wait_for_messages honors explicit cursors instead of forcing stored progre
     }),
     undefined,
   );
+});
+
+test("send_message carries a suggested reply, and a too-long one is dropped without stopping the message", () => {
+  const base = { sender: "Fern", text: "Merge?", credentials: {} };
+  assert.equal(buildSendMessageRequestBody({ ...base, suggestedReply: "  Yes, merge it " }).suggested_reply, "Yes, merge it");
+  const long = buildSendMessageRequestBody({ ...base, suggestedReply: "x".repeat(501) });
+  assert.equal(Object.hasOwn(long, "suggested_reply"), false);
+  assert.equal(long.text, "Merge?");
+  assert.equal(Object.hasOwn(buildSendMessageRequestBody(base), "suggested_reply"), false);
 });

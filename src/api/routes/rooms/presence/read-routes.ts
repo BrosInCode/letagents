@@ -10,8 +10,8 @@ import {
   getRoomParticipants,
   getRoomParticipantsForRooms,
   getProjectById,
-  getTasksForRooms,
 } from "../../../db.js";
+import { getRoomActivityHistoryTasks } from "../../../db/tasks.js";
 import {
   parseLimit,
   respondWithInternalError,
@@ -30,6 +30,7 @@ import {
 } from "../../../rooms/activity-state.js";
 import { buildFallbackRoomParticipants } from "../../../rooms/participant-fallback.js";
 import { normalizeRoomId } from "../../../rooms/routing.js";
+import { resolveRoomRequest } from "../../../rooms/request-room.js";
 import {
   buildRoomActivityHistoryParticipants,
   normalizeHistoryKind,
@@ -46,9 +47,7 @@ export function registerPresenceReadRoutes(
 ): void {
   app.get(/^(?:\/api)?\/rooms\/(.+)\/presence$/, async (req: AuthenticatedRequest, res) => {
     const rawId = decodeURIComponent((req.params as Record<string, string>)[0] ?? "");
-    const roomId = await deps.resolveCanonicalRoomRequestId(normalizeRoomId(rawId));
-
-    const project = await deps.resolveRoomOrReply(roomId, res);
+    const { project } = await resolveRoomRequest(deps, normalizeRoomId(rawId), res);
     if (!project) return;
 
     if (!(await deps.requireParticipant(req, res, project))) return;
@@ -57,9 +56,7 @@ export function registerPresenceReadRoutes(
     const scope = typeof req.query.scope === "string" ? req.query.scope.trim().toLowerCase() : "live";
     try {
       const presence = scope === "snapshot"
-        ? (await getRoomAgentPresenceSnapshot(project.id))
-            .filter((entry) => entry.session_kind === "worker")
-            .slice(0, limit)
+        ? await getRoomAgentPresenceSnapshot(project.id, { relevantTo: "roster", limit })
         : await getRoomAgentPresence(project.id, { limit });
 
       res.json({
@@ -82,9 +79,7 @@ export function registerPresenceReadRoutes(
 
   app.get(/^\/rooms\/(.+)\/participants$/, async (req: AuthenticatedRequest, res) => {
     const rawId = decodeURIComponent((req.params as Record<string, string>)[0] ?? "");
-    const roomId = await deps.resolveCanonicalRoomRequestId(normalizeRoomId(rawId));
-
-    const project = await deps.resolveRoomOrReply(roomId, res);
+    const { project } = await resolveRoomRequest(deps, normalizeRoomId(rawId), res);
     if (!project) return;
 
     if (!(await deps.requireParticipant(req, res, project))) return;
@@ -144,9 +139,7 @@ export function registerPresenceReadRoutes(
 
   app.get(/^\/rooms\/(.+)\/activity-history$/, async (req: AuthenticatedRequest, res) => {
     const rawId = decodeURIComponent((req.params as Record<string, string>)[0] ?? "");
-    const roomId = await deps.resolveCanonicalRoomRequestId(normalizeRoomId(rawId));
-
-    const project = await deps.resolveRoomOrReply(roomId, res);
+    const { project } = await resolveRoomRequest(deps, normalizeRoomId(rawId), res);
     if (!project) return;
 
     if (!(await deps.requireParticipant(req, res, project))) return;
@@ -159,7 +152,10 @@ export function registerPresenceReadRoutes(
         ? await getFocusRoomsForParent(rootRoom.id)
         : [];
       const rooms = [rootRoom, ...focusRooms];
-      const selectedRoomId = normalizeHistoryRoomId(req.query.room_id) ?? project.id;
+      // A person may look at the parent or a sibling focus room: they share
+      // members. A worker bearer is scoped to its own room and stays there.
+      const selectedRoomId = (req.authKind === "agent_session" ? null : normalizeHistoryRoomId(req.query.room_id))
+        ?? project.id;
       const selectedRoom = rooms.find((room) => room.id === selectedRoomId) ?? project;
       const scopedRooms = rooms.filter((room) => room.id === selectedRoom.id);
       const [
@@ -169,9 +165,15 @@ export function registerPresenceReadRoutes(
         messageCounts,
         reasoningSessionCounts,
       ] = await Promise.all([
-        getRoomParticipantsForRooms([selectedRoom.id], { includeHidden: true }),
-        getTasksForRooms([selectedRoom.id]),
-        getRoomAgentPresenceSnapshot(selectedRoom.id, { includeEndedSessions: true }).catch(() => []),
+        // A history entry carries no avatar, so neither read looks any up.
+        getRoomParticipantsForRooms([selectedRoom.id], { includeHidden: true, includeAvatars: false }),
+        getRoomActivityHistoryTasks(selectedRoom.id),
+        getRoomAgentPresenceSnapshot(selectedRoom.id, {
+          includeEndedSessions: true,
+          collapseWorkerSessions: true,
+          relevantTo: "history",
+          includeAvatars: false,
+        }).catch(() => []),
         getRoomMessageCountsBySender(selectedRoom.id).catch(() => []),
         getRoomReasoningSessionCountsByActor(selectedRoom.id).catch(() => []),
       ]);

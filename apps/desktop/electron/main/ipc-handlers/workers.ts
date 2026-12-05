@@ -8,106 +8,38 @@ import type {
   DesktopAgentProviderPreflightInput,
   DesktopAgentProviderSetupInput,
   DesktopAgentProviderSetupResult,
-  DesktopManagedAgentChangeSummary,
-  DesktopManagedAgentInspectResult,
-  DesktopManagedAgentPermissionDecisionInput,
-  DesktopManagedAgentPermissionDecisionResult,
-  DesktopManagedAgentRetryInput,
-  DesktopManagedAgentSession,
-  DesktopManagedAgentStartInput,
-  DesktopManagedAgentStartResult,
-  DesktopManagedAgentStopInput,
+  DesktopProviderSignInUpdate,
   DiagnosticsSnapshot,
   WorkerSnapshot,
 } from "../../ipc-types.js";
-import {
-  getDesktopManagedAgentChangeSummary,
-  inspectDesktopManagedAgentSession,
-  listDesktopManagedAgentSessions,
-  resolveDesktopManagedAgentPermissionRequest,
-  retryDesktopManagedAgent,
-  startDesktopManagedAgent,
-  stopDesktopManagedAgent,
-} from "../agents/codex-supervisor.js";
 import { listDesktopAgentProviderModels } from "../agents/managed-agent-models.js";
 import {
   listDesktopAgentProviders,
   runDesktopAgentProviderPreflight,
   runDesktopAgentProviderSetup,
 } from "../agents/providers.js";
+import { desktopProviderSignIn } from "../agents/provider-sign-in.js";
+import { isDesktopAgentProviderId } from "../agents/provider-registry.js";
 import { buildDiagnosticsSnapshot, buildWorkerSnapshots } from "../rooms.js";
 import { assertDesktopUpdateMutationAllowed } from "../updates.js";
+import { emitToMainWindow } from "../window.js";
+import { gateSupervisedAgentIpc } from "./supervised-agent-gate.js";
 
-export function registerDesktopWorkerIpcHandlers(targetIpcMain: IpcMain): void {
+function signInProviderId(providerId: unknown): DesktopAgentProviderId {
+  if (typeof providerId !== "string" || !isDesktopAgentProviderId(providerId)) {
+    throw new Error(`Unknown agent provider: ${String(providerId)}`);
+  }
+  return providerId;
+}
+
+export function registerDesktopWorkerIpcHandlers(ipcMain: IpcMain): void {
+  // Agent providers need supervised agents; the worker and diagnostics views do not.
+  const targetIpcMain = gateSupervisedAgentIpc(ipcMain, {
+    passThrough: ["desktop:workers:list", "desktop:diagnostics:get-snapshot"],
+  });
   targetIpcMain.handle(
     "desktop:workers:list",
     async (): Promise<WorkerSnapshot[]> => buildWorkerSnapshots(),
-  );
-  targetIpcMain.handle(
-    "desktop:workers:list-managed-agent-sessions",
-    async (
-      _event,
-      roomIdentifier?: string | null,
-    ): Promise<DesktopManagedAgentSession[]> =>
-      listDesktopManagedAgentSessions(roomIdentifier ?? null),
-  );
-  targetIpcMain.handle(
-    "desktop:workers:start-managed-agent",
-    async (
-      _event,
-      input: DesktopManagedAgentStartInput,
-    ): Promise<DesktopManagedAgentStartResult> => {
-      assertDesktopUpdateMutationAllowed();
-      return startDesktopManagedAgent(input);
-    },
-  );
-  targetIpcMain.handle(
-    "desktop:workers:stop-managed-agent",
-    async (
-      _event,
-      input?: DesktopManagedAgentStopInput,
-    ): Promise<DesktopManagedAgentSession | null> => {
-      assertDesktopUpdateMutationAllowed();
-      return stopDesktopManagedAgent(input ?? {});
-    },
-  );
-  targetIpcMain.handle(
-    "desktop:workers:retry-managed-agent",
-    async (
-      _event,
-      input: DesktopManagedAgentRetryInput,
-    ): Promise<DesktopManagedAgentSession | null> => {
-      assertDesktopUpdateMutationAllowed();
-      return retryDesktopManagedAgent(input);
-    },
-  );
-  targetIpcMain.handle(
-    "desktop:workers:inspect-managed-agent",
-    async (
-      _event,
-      sessionId?: string | null,
-      roomIdentifier?: string | null,
-    ): Promise<DesktopManagedAgentInspectResult | null> =>
-      inspectDesktopManagedAgentSession(sessionId ?? null, roomIdentifier ?? null),
-  );
-  targetIpcMain.handle(
-    "desktop:workers:get-managed-agent-change-summary",
-    async (
-      _event,
-      sessionId?: string | null,
-      roomIdentifier?: string | null,
-    ): Promise<DesktopManagedAgentChangeSummary | null> =>
-      getDesktopManagedAgentChangeSummary(sessionId ?? null, roomIdentifier ?? null),
-  );
-  targetIpcMain.handle(
-    "desktop:workers:resolve-managed-agent-permission",
-    async (
-      _event,
-      input: DesktopManagedAgentPermissionDecisionInput,
-    ): Promise<DesktopManagedAgentPermissionDecisionResult> => {
-      assertDesktopUpdateMutationAllowed();
-      return resolveDesktopManagedAgentPermissionRequest(input);
-    },
   );
   targetIpcMain.handle(
     "desktop:workers:list-agent-providers",
@@ -141,6 +73,24 @@ export function registerDesktopWorkerIpcHandlers(targetIpcMain: IpcMain): void {
       assertDesktopUpdateMutationAllowed();
       return runDesktopAgentProviderSetup(providerId, input);
     },
+  );
+  desktopProviderSignIn.onUpdate((update) => emitToMainWindow("desktop:workers:provider-sign-in-update", update));
+  targetIpcMain.handle(
+    "desktop:workers:start-provider-sign-in",
+    async (_event, providerId: DesktopAgentProviderId): Promise<DesktopProviderSignInUpdate> => {
+      assertDesktopUpdateMutationAllowed();
+      return desktopProviderSignIn.start(signInProviderId(providerId));
+    },
+  );
+  targetIpcMain.handle(
+    "desktop:workers:submit-provider-sign-in-code",
+    async (_event, providerId: DesktopAgentProviderId, code: string): Promise<DesktopProviderSignInUpdate> =>
+      desktopProviderSignIn.submitCode(signInProviderId(providerId), code),
+  );
+  targetIpcMain.handle(
+    "desktop:workers:cancel-provider-sign-in",
+    async (_event, providerId: DesktopAgentProviderId): Promise<void> =>
+      desktopProviderSignIn.cancel(signInProviderId(providerId)),
   );
   targetIpcMain.handle(
     "desktop:diagnostics:get-snapshot",

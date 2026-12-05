@@ -1,3 +1,4 @@
+import { normalizeAgentAvatar } from "../../../shared/agent-avatar.mjs";
 import type {
   DaemonAgentConfiguration,
   DaemonAgentIdentity,
@@ -72,6 +73,7 @@ export function projectDaemonManifestEntry(entry: DaemonManifestEntry): DaemonMa
     profile: {
       agent_id: entry.id,
       display_name: entry.display_name,
+      ...(entry.avatar ? { avatar: normalizeAgentAvatar(entry.avatar) } : {}),
     },
     membership: {
       agent_id: entry.id,
@@ -88,7 +90,6 @@ export function projectDaemonManifestEntry(entry: DaemonManifestEntry): DaemonMa
       ...(Object.hasOwn(entry, "config_revision") ? { config_revision: entry.config_revision } : {}),
       ...(Object.hasOwn(entry, "runtime_configuration_revision") ? { runtime_configuration_revision: entry.runtime_configuration_revision } : {}),
       ...(Object.hasOwn(entry, "delivery_mode") ? { delivery_mode: entry.delivery_mode } : {}),
-      ...(Object.hasOwn(entry, "delivery_cutover") ? { delivery_cutover: entry.delivery_cutover } : {}),
       ...(Object.hasOwn(entry, "provider_launch_policy") ? { provider_launch_policy: entry.provider_launch_policy } : {}),
     },
     launch_intent: {
@@ -178,15 +179,18 @@ export function composeDaemonManifestEntry(projection: DaemonManifestDomainProje
     room_id: membership.room_id,
     ...(membership.local_room_id ? { local_room_id: membership.local_room_id } : {}),
     display_name: profile.display_name,
+    ...(profile.avatar ? { avatar: profile.avatar } : {}),
     provider: configuration.provider,
     model: configuration.model,
+    // The effort chosen when the agent is added; without it a new agent was saved with the provider default.
+    // No effort is stored as null, so an entry without one keeps its shape.
+    ...(configuration.reasoning_effort != null ? { reasoning_effort: configuration.reasoning_effort } : {}),
     charter: configuration.charter,
     desired_state: launchIntent.desired_state,
     observed_state: runtime.observed_state,
     condition: lifecycle.condition,
     permission_profile_id: configuration.permission_profile_id,
     ...(Object.hasOwn(configuration, "delivery_mode") ? { delivery_mode: configuration.delivery_mode } : {}),
-    ...(Object.hasOwn(configuration, "delivery_cutover") ? { delivery_cutover: configuration.delivery_cutover } : {}),
     created_by: identity.created_by,
     created_at: identity.created_at,
     ...(Object.hasOwn(lifecycle, "last_error") ? { last_error: lifecycle.last_error } : {}),
@@ -222,12 +226,13 @@ export function projectDaemonCreateRequestReplayParameters(entry: DaemonManifest
     room_id: projection.membership.room_id,
     local_room_id: projection.membership.local_room_id ?? null,
     display_name: projection.profile.display_name,
+    avatar: projection.profile.avatar ?? null,
     provider: projection.configuration.provider,
     model: projection.configuration.model,
     reasoning_effort: projection.configuration.reasoning_effort ?? null,
     charter: projection.configuration.charter,
     permission_profile_id: projection.configuration.permission_profile_id,
-    delivery_mode: projection.configuration.delivery_mode,
+    delivery_mode: projection.configuration.delivery_mode ?? "daemon_inbox",
     provider_launch_policy: projection.configuration.provider_launch_policy ?? null,
     created_by: projection.identity.created_by,
     source_repo_path: projection.launch_intent.source_repo_path ?? null,

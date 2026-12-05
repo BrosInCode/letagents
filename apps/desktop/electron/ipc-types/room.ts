@@ -1,3 +1,6 @@
+import type { RoomCompanyAppearance } from "../../../../shared/room-themes.mjs";
+import type { AgentAvatar } from "../../../../shared/agent-avatar.mjs";
+import type { RoomGif } from "../../../../shared/room-expressions.mjs";
 import type { DesktopActivityEntry, DesktopAgentPresence, DesktopParticipantSummary, DesktopReasoningSession } from "./activity.js";
 import type { RepoStatus } from "./core.js";
 import type { DesktopRentalActivityEvent, DesktopRentalOwnQuotaStatus, DesktopRentalRenterTriggerSignal } from "./rental.js";
@@ -6,6 +9,13 @@ import type {
   ClearedRoomAgentWorkSummary,
   RoomAgentWorkSummary,
 } from "../../../../shared/room-agent-work.mjs";
+import type { MessageReaction } from "../../../../shared/message-reactions.mjs";
+import type {
+  RoomJoinRequest,
+  RoomJoinRequestSummary,
+  RoomMember,
+  RoomMemberRole,
+} from "../../../../shared/room-membership.mjs";
 
 export interface DesktopRoomAgentWork {
   attemptId: string;
@@ -35,16 +45,79 @@ export type DesktopRoomAgentWorkPollResult =
   | { status: "local" | "access_revoked" | "invalid"; response: null };
 
 export interface DesktopRoomAccess {
-  status: "ready" | "missing_room" | "auth_required" | "forbidden" | "unavailable";
+  status:
+    | "ready"
+    | "missing_room"
+    | "auth_required"
+    | "forbidden"
+    | "membership_required"
+    | "repo_collaborator_required"
+    | "unavailable";
   title: string;
   message: string;
   roomIdentifier: string | null;
   deviceFlowUrl: string | null;
   code: string | null;
   httpStatus: number | null;
+  /** The room's name as a membership refusal gives it, for a room the app cannot open. */
+  displayName?: string | null;
+  /** With `membership_required`: the account's latest request to join, or null. */
+  joinRequest?: RoomJoinRequestSummary | null;
 }
 
+/**
+ * Why a member or join request call did not go through. `code` is the API's
+ * code (for example `ROOM_LAST_ADMIN`); `joinRequest` is the request as it is
+ * now when the API sends one (a cooldown, or a request decided elsewhere).
+ */
+export interface DesktopRoomMembershipFailure {
+  ok: false;
+  status: number | null;
+  code: string | null;
+  message: string;
+  joinRequest: RoomJoinRequestSummary | null;
+}
+
+export type DesktopRoomMembershipResult<T extends object> = ({ ok: true } & T) | DesktopRoomMembershipFailure;
+
+/** "Invite a bot": every call answers with a value or one sentence to show. */
+export type DesktopBotInviteResult<T extends object> = ({ ok: true } & T) | { ok: false; code: string | null; message: string };
+
+/** A new invite and its one-use code; the code is not returned again. */
+export interface DesktopBotInviteCreation {
+  invite: import("../../../../shared/room-invites.mjs").RoomInvite;
+  code: string;
+}
+
+/** A members-only room the account may invite a bot into. */
+export interface DesktopBotInviteRoom {
+  id: string;
+  displayName: string;
+  /** An admin's invite lets the bot in; a member's asks the admins. */
+  role: "admin" | "member";
+  memberCount: number | null;
+}
+
+export interface DesktopRoomMemberList {
+  roomId: string;
+  /** The room whose members decide: the parent of a focus room, else the room. */
+  accessRoomId: string;
+  managedBy: "letagents" | "github";
+  canManage: boolean;
+  members: RoomMember[];
+  /** The signed-in account, so the list can mark "you" and offer Leave. */
+  viewerAccountId: string | null;
+}
+
+/** A pending request in a room where the signed-in account is an admin. */
+export type DesktopAccountRoomJoinRequest = RoomJoinRequest & { room_display_name: string | null };
+
+export type DesktopRoomJoinRequestDecision = "approve" | "decline" | "cancel";
+
+export type { RoomJoinRequest, RoomJoinRequestSummary, RoomMember, RoomMemberRole };
+
 export interface DesktopRoomInfo {
+  companyAppearance?: RoomCompanyAppearance | null;
   identifier: string;
   code: string;
   name: string;
@@ -243,6 +316,7 @@ export interface DesktopRoomMessageReply {
   source: string | null;
   timestamp: string;
   agentIdentity?: {
+    avatar?: AgentAvatar | null;
     name: string | null;
     displayName: string | null;
     ownerLabel: string | null;
@@ -273,16 +347,14 @@ export interface DesktopRoomMessageThreadSummary {
   lastReadMessageId: string | null;
 }
 
+/** One shape for every attachment the screen shows, whatever room storage it came from. */
 export interface DesktopRoomMessageAttachment {
   id: string | null;
-  name: string | null;
-  fileName: string | null;
-  mimeType: string | null;
+  fileName: string;
+  mimeType: string;
   sizeBytes: number | null;
-  url: string | null;
-  downloadUrl: string | null;
-  dataUrl: string | null;
-  contentBase64: string | null;
+  /** The one link the screen loads, or null when the file is gone. */
+  href: string | null;
 }
 
 /** Public Message-info projection (cloud rooms). Mirrors GET /rooms/:room/messages/:id/info. */
@@ -309,12 +381,95 @@ export interface DesktopMessageInfo {
   summaryCounts: { seenCount: number; askedCount: number; replyCount: number; observedCount: number };
 }
 
+/** Why a message woke no agent. Mirrors `no_wake` on GET /rooms/:room/messages/receipts. */
+export type DesktopMessageNoWake =
+  | { reason: "no_agents" }
+  | { reason: "ambiguous_mention"; handles: string[] }
+  | { reason: "no_mention_large_room"; agentCount: number }
+  | { reason: "recent_agent_left"; agentCount: number; recentAgent: string }
+  | { reason: "routing_chose_none"; agentCount: number }
+  | { reason: "thread_no_agents" }
+  | { reason: "unknown" };
+
+/** The sender's own receipt for one message: who it woke, who read it, and why nobody woke. */
+export interface DesktopMessageReceipt {
+  messageId: string;
+  sentAt: string;
+  agents: Array<{
+    agentKey: string;
+    displayName: string;
+    provider: string | null;
+    ownerName: string | null;
+    mine: boolean;
+    state: string;
+    activationReason: string;
+    activationReasonLabel: string;
+    replyMessageId: string | null;
+    askedAt: string;
+    finishedAt: string | null;
+  }>;
+  readers: Array<{ name: string; avatarUrl: string | null; readAt: string }>;
+  /** Null when the room has no member list (a GitHub-managed room). */
+  notRead: Array<{ name: string; avatarUrl: string | null }> | null;
+  noWake: DesktopMessageNoWake | null;
+}
+
+export interface DesktopOutgoingMessageAttachment {
+  upload_id: string;
+  fileName?: string | null;
+  mimeType?: string | null;
+  sizeBytes?: number | null;
+}
+
+export interface DesktopSaveOutgoingMessageInput {
+  clientMessageId: string;
+  roomIdentifier: string;
+  messageNamespace: string | null;
+  text: string;
+  replyTo: string | null;
+  threadRootId: string | null;
+  attachments: DesktopOutgoingMessageAttachment[];
+  gif?: RoomGif | null;
+  replyPreview: DesktopRoomMessageReply | null;
+  timestamp: string;
+}
+
+export type DesktopOutgoingMessageStatus = "pending" | "uncertain" | "refused";
+
+export interface DesktopPersistedOutgoingMessage extends DesktopSaveOutgoingMessageInput {
+  accountScope: string;
+  storageMode: "local" | "cloud";
+  status: DesktopOutgoingMessageStatus;
+  error: string | null;
+  sender: string;
+  updatedAt: string;
+}
+
+export interface DesktopUpdateOutgoingMessageInput {
+  status?: DesktopOutgoingMessageStatus;
+  error?: string | null;
+  gif?: RoomGif | null;
+}
+
+export interface DesktopDeleteOutgoingMessageOptions {
+  discardAttachments?: boolean;
+}
+
 export interface DesktopRoomMessage {
+  gif?: RoomGif | null;
+  senderProfile?: { login: string; avatarUrl: string | null } | null;
   id: string;
   /** Exact idempotency identity supplied by the message publisher. */
   clientMessageId?: string | null;
   /** Renderer-only submission state; never a server message identity. */
-  outgoing?: { status: "pending" | "uncertain"; attachmentCount: number; error: string | null };
+  outgoing?: {
+    status: DesktopOutgoingMessageStatus;
+    attachmentCount: number;
+    attachments?: DesktopOutgoingMessageAttachment[];
+    error: string | null;
+  };
+  /** Renderer-only arrival sequence from a live event/send, never history backfill. */
+  liveArrival?: number;
   sender: string;
   text: string;
   displayText?: string | null;
@@ -324,6 +479,7 @@ export interface DesktopRoomMessage {
   timestamp: string;
   actorLabel: string | null;
   agentIdentity: {
+    avatar?: AgentAvatar | null;
     name: string | null;
     displayName: string | null;
     ownerLabel: string | null;
@@ -337,6 +493,8 @@ export interface DesktopRoomMessage {
   threadReplyToId: string | null;
   thread: DesktopRoomMessageThreadSummary | null;
   replyTo: DesktopRoomMessageReply | null;
+  /** Emoji reactions as of this read, in the shape the shared reaction helpers use. */
+  reactions?: MessageReaction[];
   /** Trusted provenance retained only for local/forked dispatch decisions. */
   localControlAuthorized?: boolean;
   /** Account-scoped, non-rendered managed-agent dispatch metadata. */
@@ -393,6 +551,13 @@ export interface DesktopGitHubIntegrationActionResult {
 export type DesktopGitHubRoomEventType =
   | "pull_request"
   | "pull_request_review"
+  | "workflow_run"
+  | "workflow_job"
+  | "pull_request_review_comment"
+  | "pull_request_review_thread"
+  | "push"
+  | "create"
+  | "delete"
   | "issue"
   | "issue_comment"
   | "check_run"
@@ -411,8 +576,27 @@ export interface DesktopGitHubRoomEvent {
   actorLogin: string | null;
   metadata: Record<string, unknown>;
   linkedTaskId: string | null;
+  providerEventAt?: string | null;
+  providerObjectUpdatedAt?: string | null;
+  eventOrderAt?: string | null;
+  headSha?: string | null;
   createdAt: string;
 }
+
+export interface DesktopPullRequestDiff {
+  number: number;
+  head_sha: string;
+  diff: string;
+  github_url: string;
+  file_list: {
+    files: Array<{ path: string; previous_path: string | null; status: string; additions: number; deletions: number }>;
+    total_files: number;
+  } | null;
+}
+
+export type DesktopPullRequestDiffResult =
+  | { ok: true; value: DesktopPullRequestDiff }
+  | { ok: false; code: string };
 
 export interface DesktopGitHubEventsQuery {
   limit?: number;
@@ -481,6 +665,8 @@ export interface DesktopRoomSnapshot {
   participantHiddenCount: number;
   presence: DesktopAgentPresence[];
   reasoningSessions: DesktopReasoningSession[];
+  /** Agents' turns their owners share with the room, one per agent at most. */
+  liveActivitySessions: DesktopReasoningSession[];
   recentActivity: DesktopActivityEntry[];
   roomArtifacts: DesktopRoomSharedArtifact[];
   messages: DesktopRoomMessage[];
@@ -492,13 +678,21 @@ export interface DesktopRoomSnapshot {
    * a degraded state instead of a false-empty view. Defaults to all-ready.
    */
   sourceStates: DesktopSnapshotSourceStates;
+  /**
+   * The sources this snapshot did not read: their sections are empty
+   * placeholders, not room state. Absent on a complete snapshot. A read that
+   * asked only for the stream-fed sources names the others here, and the
+   * renderer takes those sections from the snapshot on screen.
+   */
+  unloadedSources?: readonly DesktopSnapshotSourceKey[];
 }
 
-/** Durable snapshot deltas replayed only to managed agents after a live gap. */
+/**
+ * The renderer's acknowledgement that its authoritative snapshot landed after
+ * a live gap. The stream's event cursor may advance once it arrives.
+ */
 export interface DesktopRoomDeliveryRepair {
   token: number;
-  messages: DesktopRoomMessage[];
-  tasks: DesktopTaskSummary[];
 }
 
 /**
@@ -513,6 +707,34 @@ export type DesktopRoomLiveMetadataSourceKey = Extract<
   DesktopSnapshotSourceKey,
   "focusRooms" | "participants" | "presence" | "activityHistory" | "boardSettings"
 >;
+
+/**
+ * Which poll-only sources a live-metadata read should fetch. Absent means all
+ * five. A source left out is not requested; its section stays empty and ready,
+ * so the result keeps its full shape.
+ */
+export interface DesktopRoomLiveMetadataOptions {
+  include?: readonly DesktopRoomLiveMetadataSourceKey[];
+}
+
+/** How a room snapshot is fetched. */
+export interface DesktopRoomSnapshotOptions {
+  /**
+   * false: open the room only if it already exists. A room link
+   * (`letagents://in/<room>`) uses this, so a crafted link never creates a
+   * room with the person as its admin. Default: a missing room is created,
+   * as the workspace room is on first open.
+   */
+  create?: boolean;
+  /**
+   * "stream_fed": read only the sources the room stream feeds (messages,
+   * tasks, reasoning, live activity, artifacts and GitHub events). A stream
+   * gap can have changed only these; the other sources are read by the
+   * periodic metadata read. The snapshot names what it left out in
+   * `unloadedSources`. Default: every source.
+   */
+  sources?: "stream_fed";
+}
 
 export type DesktopRoomLiveMetadataSourceStates = Record<
   DesktopRoomLiveMetadataSourceKey,
@@ -571,6 +793,7 @@ export interface DesktopRoomThreadReadResult {
 
 export interface DesktopRoomLatestMessage {
   roomIdentifier: string;
+  storageMode?: "cloud" | "local";
   latestMessageId: string | null;
   latestMessageAt: string | null;
 }
@@ -610,6 +833,8 @@ export interface DesktopLocalRoomInfo {
 }
 
 export interface DesktopLocalChatSyncResult {
+  /** A non-fatal planning transfer issue; message and task counts remain valid. */
+  planningNote?: string | null;
   roomIdentifier: string;
   cloudRoomIdentifier: string | null;
   syncedCount: number;
@@ -623,7 +848,47 @@ export interface DesktopLocalRoomMutationResult {
   snapshot: DesktopRoomSnapshot;
 }
 
+/** A room HTML attachment prepared to run inside its message. */
+export interface DesktopInlineHtmlDemoLease {
+  /** `letagents-demo://<host>/`: main lets one webview load it, once. */
+  url: string;
+  /** The webview's partition attribute. Set it before `src`. */
+  partition: string;
+}
+
+/** Main's report on an inline demo, keyed by its lease URL. */
+export type DesktopInlineHtmlDemoEvent =
+  | { type: "height"; url: string; height: number }
+  | { type: "stopped"; url: string; reason: "unresponsive" | "crashed" | "overloaded" }
+  /** The demo took keyboard focus with no click, key or Tab from the person: give focus back. */
+  | { type: "focus-refused"; url: string };
+
+export type DesktopLiveDemoServerFrame = import("../../../../shared/live-demo.mjs").LiveDemoServerFrame;
+export type DesktopLiveDemoClientFrame = import("../../../../shared/live-demo.mjs").LiveDemoClientFrame;
+export type DesktopDemoMark = import("../../../../shared/live-demo.mjs").DemoMark;
+export type DesktopDemoMarkInput = import("../../../../shared/live-demo.mjs").DemoMarkInput;
+export type DesktopLiveDemoAnchor = import("../../../../shared/live-demo.mjs").LiveDemoAnchor;
+
+/** How demos run on this computer. */
+export interface DesktopDemoSettings {
+  /** Demos may load libraries, styles, fonts and images from `cdnHosts`. */
+  cdnLibraries: boolean;
+  cdnHosts: string[];
+}
+
+/** The state of this app's live connection to one room. */
+export type DesktopLiveDemoStatus = "connecting" | "live" | "reconnecting" | "offline" | "refused";
+
+/** Main's report on live demos: a frame from the room, or the connection state. */
+export type DesktopLiveDemoEvent =
+  | { type: "frame"; roomIdentifier: string; frame: DesktopLiveDemoServerFrame }
+  | { type: "status"; roomIdentifier: string; status: DesktopLiveDemoStatus; reason?: string };
+
+/** A rectangle in the app window's CSS px, as getBoundingClientRect gives it. */
+export interface DesktopWindowRect { x: number; y: number; width: number; height: number }
+
 export type DesktopRoomStreamEvent =
+  | { type: "typing"; roomIdentifier: string; signal: import("../../../../shared/room-typing.mjs").TypingSignal }
   | {
       type: "open";
       roomIdentifier: string;
@@ -640,6 +905,8 @@ export type DesktopRoomStreamEvent =
       type: "message";
       roomIdentifier: string;
       message: DesktopRoomMessage;
+      /** Genuine live delivery, not a fetched history/catch-up event. */
+      live?: true;
     }
   | {
       /** Bounded authoritative tail used after a very large durable catch-up. */
@@ -685,9 +952,58 @@ export type DesktopRoomStreamEvent =
       sessionId: string;
     }
   | {
+      type: "live_activity_update";
+      roomIdentifier: string;
+      session: DesktopReasoningSession;
+    }
+  | {
+      type: "live_activity_remove";
+      roomIdentifier: string;
+      sessionId: string;
+    }
+  | {
       type: "resource_invalidation";
       roomIdentifier: string;
-      resource: "agent_work";
+      /** `pages`: a page was pinned, unpinned or got a new live version; the room's page tabs read again. */
+      resource: "agent_work" | "wake_rules" | "message_reactions" | "message_pins" | "message_info" | "pages";
+    }
+  | {
+      /**
+       * Someone asked to join a members-only room this account administers, or
+       * the request was answered. From the room stream of an open room, or from
+       * the account activity stream for any of the account's rooms.
+       */
+      type: "join_request";
+      roomIdentifier: string;
+      event: import("../../../../shared/room-join-requests.mjs").RoomJoinRequestEvent;
+    }
+  | {
+      /**
+       * An admin answered this account's own request to join a members-only
+       * room, from the account activity stream. `roomIdentifier` is the room
+       * whose admins decide (the main room of a focus room).
+       */
+      type: "join_request_decision";
+      roomIdentifier: string;
+      event: import("../../../../shared/room-join-requests.mjs").RoomJoinRequestDecisionEvent;
+    }
+  | {
+      /**
+       * An invite this account made was made, cancelled or used, from the
+       * account activity stream. `roomIdentifier` is the room the bot joins.
+       */
+      type: "room_invite";
+      roomIdentifier: string;
+      event: import("../../../../shared/room-invites.mjs").RoomInviteEvent;
+    }
+  | {
+      /**
+       * Someone @mentioned this account in a room (including unopened or
+       * archived rooms), delivered on `/account/activity/stream`.
+       */
+      type: "room_mention";
+      roomIdentifier: string;
+      event: import("../../../../shared/room-mention-events.mjs").RoomMentionEvent;
     }
   | {
       type: "rental_activity";
@@ -716,10 +1032,30 @@ export type DesktopRoomStreamEvent =
       type: "session_disconnect" | "error";
       roomIdentifier: string;
       message: string | null;
+    }
+  | {
+      /**
+       * The server refused this account (not a member, no repository role, or
+       * a host that is not GitHub). The stream stopped and does not retry; the
+       * app checks the room again, and a new stream starts when access returns.
+       */
+      type: "access_refused";
+      roomIdentifier: string;
+      code: string;
+      httpStatus: number;
     };
 
 export interface DesktopStagedAttachment {
   uploadId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  previewDataUrl: string | null;
+}
+
+/** A file chosen in the picker, shown in the composer while it uploads. */
+export interface DesktopChosenAttachment {
+  token: string;
   fileName: string;
   mimeType: string;
   sizeBytes: number;
@@ -793,6 +1129,11 @@ export interface DesktopProjectConnectionResult {
   error: string | null;
 }
 
+/** Options for a new shared room. A company ID creates the room inside that company. */
+export interface DesktopInviteRoomOptions {
+  organizationId?: string | null;
+}
+
 export interface DesktopInviteRoomCreation {
   roomIdentifier: string;
   code: string;
@@ -800,6 +1141,7 @@ export interface DesktopInviteRoomCreation {
 }
 
 export interface DesktopAccountFocusRoomEntry {
+  archived?: boolean;
   roomIdentifier: string;
   displayName: string;
   name: string;
@@ -839,6 +1181,8 @@ export interface DesktopAccountRoomEntry {
   latestMessageAt: string | null;
   gitRoom: DesktopGitRoomInfo | null;
   focusRooms: DesktopAccountFocusRoomEntry[];
+  /** A server entry whose exact id this device also holds as a local record (archived counts). */
+  localRecord?: boolean;
 }
 
 export interface DesktopAccountRoomActionResult {

@@ -11,6 +11,7 @@
     :aria-describedby="reorderEnabled ? 'sidebar-room-reorder-instructions' : undefined"
     :aria-keyshortcuts="reorderEnabled ? 'Alt+ArrowUp Alt+ArrowDown' : undefined"
     :draggable="reorderEnabled"
+    :title="entry.meta ? `${entry.title} · ${entry.meta}` : entry.title"
     type="button"
   >
     <span
@@ -21,28 +22,22 @@
     >
       <Check v-if="selected" />
     </span>
+    <span class="sidebar-child-icon" aria-hidden="true"><GitBranch v-if="entry.kind === 'branch'" /><MessageSquare v-else /></span>
     <span class="room-title-line">
-      <span class="room-title">{{ entry.title }}</span>
-      <span v-if="entry.currentWorkspace" class="room-workspace-pill">Current</span>
-      <span
-        v-if="entry.hasUnread"
-        class="room-unread-dot"
-        aria-label="Unread messages"
-        title="Unread messages"
-      ></span>
+      <span class="room-title">{{ sidebarRoomTitle(entry) }}</span>
+      <RoomMutedIcon :room-identifier="entry.roomIdentifier" />
+      <SidebarRoomActivity :activity="entry.activity" />
+      <RoomUnreadBadge :count="entry.unreadCount || 0" :mention-count="entry.mentionCount || 0" :marked-unread="entry.hasUnread" />
     </span>
-    <small v-if="entry.meta" class="room-child-meta">{{ entry.meta }}</small>
-    <small
-      v-if="entry.suggestedAction && !entry.currentWorkspace"
-      class="room-suggested-action"
-    >
-      {{ entry.suggestedAction }}
-    </small>
   </button>
 </template>
 
 <script setup lang="ts">
-import { Check } from "@lucide/vue";
+import RoomUnreadBadge from "./RoomUnreadBadge.vue";
+import { Check, GitBranch, MessageSquare } from "@lucide/vue";
+import { sidebarRoomTitle } from "../../../domain/sidebar-room-display";
+import SidebarRoomActivity from "./SidebarRoomActivity.vue";
+import RoomMutedIcon from "./RoomMutedIcon.vue";
 import type { RoomEntry } from "../types";
 
 defineProps<{

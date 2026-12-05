@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { jev_routing_jobs } from "../db/schema.js";
+import { jev_routing_jobs, message_agent_receipts, messages, type MessageNoWake } from "../db/schema.js";
 import { getMessageById } from "../db/messages/history.js";
 import {
   applyDeferredJevReceipts,
@@ -12,6 +12,9 @@ import {
 } from "../db/messages/jev-routing-hint.js";
 import { messageEvents } from "../server/events.js";
 import { queueMessageInfoInvalidation } from "../server/message-info-events.js";
+import { DUE_IN_MS_SQL, readDueInMs, startJobQueueLoop } from "../server/job-queue-wakes.js";
+
+const JEV_ROUTING_CLAIM_LIMIT = 8;
 
 export interface ClaimedJevRoutingJob {
   room_id: string;
@@ -28,7 +31,7 @@ export async function claimJevRoutingJobs(): Promise<ClaimedJevRoutingJob[]> {
     WITH candidates AS (
       SELECT room_id, message_number FROM ${jev_routing_jobs}
        WHERE state <> 'completed' AND available_at <= now()
-       ORDER BY available_at LIMIT 8 FOR UPDATE SKIP LOCKED
+       ORDER BY available_at LIMIT ${JEV_ROUTING_CLAIM_LIMIT} FOR UPDATE SKIP LOCKED
     )
     UPDATE ${jev_routing_jobs} j
        SET state = 'processing', claim_token = ${randomUUID()},
@@ -47,6 +50,7 @@ export async function completeJevRoutingJob(
   const plan = job.plan;
   let didComplete = false;
   const targets = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${job.room_id}, 9510))`);
     // Fence a stale worker and commit completion with receipt insertion. A
     // replay can never run a second election after the first committed.
     const completed = await tx.update(jev_routing_jobs).set({ state: "completed", claim_token: null })
@@ -60,7 +64,26 @@ export async function completeJevRoutingJob(
     didComplete = true;
     const decision = plan.mode !== "active" ? null
       : hint ? { reason: "jev_routed", agentKeys: hint.elected } : plan.heuristic;
-    return decision ? applyDeferredJevReceipts(tx, plan, decision) : [];
+    const applied = decision ? await applyDeferredJevReceipts(tx, plan, decision) : [];
+    if (plan.mode === "active" && applied.length === 0) {
+      // The message waited with no receipts and no reason. Record why it
+      // woke nobody, unless a receipt exists after all.
+      const noWake: MessageNoWake = !hint && plan.no_wake
+        ? plan.no_wake
+        : plan.agent_count === undefined
+          // A plan queued before this field existed cannot say how many agents there were.
+          ? { reason: "unknown" }
+          : { reason: "routing_chose_none", agent_count: plan.agent_count };
+      await tx.update(messages).set({ no_wake: noWake }).where(and(
+        eq(messages.room_id, plan.roomId),
+        eq(messages.number, plan.message.number),
+        sql`${messages.no_wake} IS NULL`,
+        sql`NOT EXISTS (SELECT 1 FROM ${message_agent_receipts}
+          WHERE ${message_agent_receipts.message_room_id} = ${plan.roomId}
+            AND ${message_agent_receipts.message_number} = ${plan.message.number})`,
+      ));
+    }
+    return applied;
   });
   if (!didComplete) return;
   if (hint) logJevConversationRouting(hint, {
@@ -86,15 +109,30 @@ export async function processJevRoutingJob(job: ClaimedJevRoutingJob): Promise<v
   await completeJevRoutingJob(job, hint);
 }
 
-export function startJevRoutingWorker(): () => Promise<void> {
-  let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let running: Promise<void>;
-  async function tick(): Promise<void> {
-    let batchFull = false;
-    try {
+/**
+ * Milliseconds until the next unfinished job falls due (a retry or an expired
+ * lease), or null; zero or less for a job already due that the last claim did
+ * not take (it fell due after that claim's statement started).
+ */
+export async function nextJevRoutingJobDueInMs(): Promise<number | null> {
+  const result = await db.execute(sql.raw(`
+    SELECT ${DUE_IN_MS_SQL("min(available_at)")} AS due_in_ms
+      FROM jev_routing_jobs WHERE state <> 'completed'
+  `));
+  return readDueInMs(result.rows[0] as { due_in_ms?: unknown } | undefined);
+}
+
+/**
+ * Claims run when a message that queued a job commits (`wakeJobQueue`), when
+ * a lease or retry falls due, and at the latest every fallback interval.
+ */
+export function startJevRoutingWorker(options: { fallbackMs?: number } = {}): () => Promise<void> {
+  const loop = startJobQueueLoop({
+    queue: "jev_routing",
+    label: "jev routing",
+    fallbackMs: options.fallbackMs,
+    async run() {
       const jobs = await claimJevRoutingJobs();
-      batchFull = jobs.length === 8;
       await Promise.all(jobs.map(async (job) => {
         try {
           await processJevRoutingJob(job);
@@ -102,12 +140,9 @@ export function startJevRoutingWorker(): () => Promise<void> {
           console.error(`[jev routing] job failed ${job.room_id}/msg_${job.message_number}`, error);
         }
       }));
-    } catch (error) {
-      console.error("[jev routing] queue unavailable", error);
-    } finally {
-      if (!stopped) timer = setTimeout(() => { running = tick(); }, batchFull ? 0 : 250);
-    }
-  }
-  running = tick();
-  return async () => { stopped = true; clearTimeout(timer); await running; };
+      if (jobs.length === JEV_ROUTING_CLAIM_LIMIT) return { again: true };
+      return { nextDueInMs: await nextJevRoutingJobDueInMs() };
+    },
+  });
+  return loop.stop;
 }

@@ -1,23 +1,55 @@
 import { roomRequest, isLocalRoomApi, LOCAL_ROOM_API_ORIGIN } from "./local-room-runtime.js";
 import type { WorkspaceReviewPage } from '../../../shared/workspace-review.mjs';
-import type { SupervisedDeliveryHttp, SupervisedPollResponse } from "./supervised-agent-delivery.js";
+import { stageCloudMessageAttachment } from "../../../shared/message-attachments.mjs";
+import {
+  ATTACHMENT_REDIRECT_STATUSES,
+  attachmentStorageUrl,
+  isLoopbackApiUrl as isLoopbackApi,
+  readBoundedBody as boundedBody,
+  storageResolvesToThisMachine,
+} from "../../../shared/attachment-download.mjs";
+// The storage checks live in shared code, used by the MCP server too; these names stay for callers here.
+export { attachmentStorageUrl, isThisMachineAddress, storageResolvesToThisMachine } from "../../../shared/attachment-download.mjs";
+import { SupervisedRoomAuthorizationError, type SupervisedDeliveryHttp, type SupervisedPollResponse } from "./supervised-agent-delivery.js";
 import type { DaemonToolAgentSession } from "./supervised-tool-runtime.js";
 import type { RemoteExecutionDelegationRevision } from "./execution-delegation-journal.js";
+import { LOCAL_ROOM_ATTACHMENT_ID, RoomAttachmentDownloadError } from "./room-turn-attachments.js";
 import {
   parseExecutionDelegationDecisionIntent,
   type ExecutionDelegationDecisionIntent,
 } from "../../../shared/execution-delegation-decision.mjs";
 import { isClearedRoomAgentWorkSummary, parseRoomAgentWorkSummary, type RoomAgentWorkSummary } from "../../../shared/room-agent-work.mjs";
+import { ROOM_HISTORY_TURN_VIEW_LINES, roomHistoryTurnSummary } from "../../../shared/room-history-summary.mjs";
+import type { PeerReceiptResult } from "./queued-peer-deliveries.js";
+import { ROOM_POLL_FIRST_ANSWER_HOLD_MS, ROOM_POLL_FLOOR_HOLD_MS, RoomPollHold } from "./room-poll-hold.js";
+
+/** Exact self-receipt reporting for messages explicitly delivered in another turn. */
+export async function reportGroupedNoReply(input: {
+  roomId: string; apiUrl: string; bearer: string; sourceMessageId: string; signal: AbortSignal;
+}): Promise<PeerReceiptResult> {
+  if (isLocalRoomApi(input.apiUrl) || !/^msg_[1-9]\d*$/.test(input.sourceMessageId)) {
+    throw new Error("Grouped receipt requires a canonical hosted room source.");
+  }
+  const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages/${input.sourceMessageId}/agent-receipts/self`, {
+    method: "PUT", redirect: "error", headers: { authorization: `Bearer ${input.bearer}`, "content-type": "application/json" },
+    body: JSON.stringify({ receipt_state: "no_reply" }), signal: AbortSignal.any([input.signal, AbortSignal.timeout(CLOUD_REQUEST_TIMEOUT_MS)]),
+  });
+  const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+  if (response.ok && body?.success === true && body.receipt_state === "no_reply"
+    && typeof body.receipt_id === "string" && body.receipt_id.trim()) return "no_reply";
+  // A separate tool reply may already have settled this exact receipt. A bare
+  // compare-and-set conflict, unavailable or any other HTTP error stays pending.
+  if (response.status === 409 && (body?.receipt_state === "replied" || body?.receipt_state === "cancelled")) return body.receipt_state;
+  throw new Error(`Grouped receipt was not acknowledged (HTTP ${response.status}).`);
+}
 
 const DEFAULT_ROOM_POLL_MAX_MS = 180_000;
-// Public deployments commonly terminate idle upstream requests at 60 seconds.
-// Keep the daemon's individual observation requests below that boundary; the
-// delivery loop immediately opens the next poll, so this does not add latency.
-const SUPERVISED_ROOM_POLL_TIMEOUT_MS = 25_000;
 const MAX_ROOM_POLL_MAX_MS = 24 * 60 * 60 * 1_000;
 const LIVENESS_GRACE_MS = 30_000;
 export const NATIVE_LIVENESS_STALE_AFTER_MS = 90_000;
 const CLOUD_REQUEST_TIMEOUT_MS = 20_000;
+/** A 25 MB attachment upload to object storage needs longer than an API call. */
+const ATTACHMENT_UPLOAD_TIMEOUT_MS = 120_000;
 const EXECUTION_DELEGATION_INVENTORY_PAGE_SIZE = 100;
 
 export type CloudWorkLease = {
@@ -46,6 +78,9 @@ export interface SupervisorGrantHttp {
   }>;
   endWorkerSession?(input: {
     apiUrl: string; grantId: string; supervisorGrant: string; grantGeneration: number; sessionId: string;
+    /** The agent starts again in the same room; the server keeps the turn it shared there. */
+    restarting?: boolean;
+    signal?: AbortSignal;
   }): Promise<void>;
   renewHostGrant?(input: {
     apiUrl: string; grantId: string; supervisorGrant: string; grantGeneration: number;
@@ -75,6 +110,14 @@ export class SupervisorGrantRequestError extends Error {
   }
 }
 
+/** The room server answered a native-activity publication and refused it. */
+export class NativeActivityRejectedError extends Error {
+  /** null when the server accepted the request but refused the observation itself. */
+  constructor(message: string, readonly status: number | null) {
+    super(message);
+  }
+}
+
 export function supervisedProviderLabel(provider: string): string {
   switch (provider.trim().toLowerCase()) {
     case "codex": return "Codex";
@@ -100,6 +143,83 @@ export function hostGrantApiOrigin(value: string): string {
     throw new Error("Host grant api_url must be HTTPS or exact loopback HTTP.");
   }
   return url.origin;
+}
+
+/** The work's result, or the abort reason as soon as `signal` aborts; the work itself goes on. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    work.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+/**
+ * Two hops, so the worker bearer never leaves the room API: the room route
+ * answers with a redirect to presigned object storage, and that address is
+ * fetched with no credential and no further redirect. Every failure, a 401 or
+ * 403 included, is only this file being unavailable: an older server that
+ * does not grant workers this route must not mark the room as refused.
+ *
+ * A local room's route is in this process and answers with the bytes: its
+ * file is read from the local files folder, never from a path the message
+ * names, and only when it fits in `maxBytes`.
+ */
+export async function downloadRoomAttachment(input: {
+  roomId: string; apiUrl: string; bearer: string; messageId: string; attachmentId: string;
+  maxBytes: number; signal: AbortSignal;
+}): Promise<Uint8Array> {
+  const localRoom = isLocalRoomApi(input.apiUrl);
+  if (!/^msg_[1-9]\d*$/.test(input.messageId) || !Number.isSafeInteger(input.maxBytes) || input.maxBytes < 1
+    || !(localRoom ? LOCAL_ROOM_ATTACHMENT_ID.test(input.attachmentId) : /^att_[1-9]\d*$/.test(input.attachmentId))) {
+    throw new RoomAttachmentDownloadError("unavailable");
+  }
+  const unavailable = (): never => {
+    input.signal.throwIfAborted();
+    throw new RoomAttachmentDownloadError("unavailable");
+  };
+  if (localRoom) {
+    // A file read in this process cannot be cancelled, so Stop and the deadline end the wait for it.
+    const response = await untilAborted(roomRequest(`${LOCAL_ROOM_API_ORIGIN}/rooms/${supervisedRoomPath(input.roomId)}/messages/${input.messageId}/attachments/${encodeURIComponent(input.attachmentId)}?max_bytes=${input.maxBytes}`, {
+      headers: { authorization: `Bearer ${input.bearer}` }, signal: input.signal,
+    }), input.signal).catch(unavailable);
+    if (response.status === 413) {
+      await response.body?.cancel().catch(() => {});
+      throw new RoomAttachmentDownloadError("too_large");
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      unavailable();
+    }
+    try {
+      return await boundedBody(response, input.maxBytes);
+    } catch (error) {
+      if (error instanceof RoomAttachmentDownloadError) throw error;
+      return unavailable();
+    }
+  }
+  const redirect = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages/${input.messageId}/attachments/${input.attachmentId}`, {
+    headers: { authorization: `Bearer ${input.bearer}` }, redirect: "manual", signal: input.signal,
+  }).catch(unavailable);
+  await redirect.body?.cancel().catch(() => {});
+  if (!ATTACHMENT_REDIRECT_STATUSES.has(redirect.status)) unavailable();
+  const storage = attachmentStorageUrl(redirect.headers.get("location"), input.apiUrl);
+  if (!isLoopbackApi(input.apiUrl) && await storageResolvesToThisMachine(storage.hostname, input.signal)) unavailable();
+  const response = await fetch(storage, { redirect: "error", signal: input.signal }).catch(unavailable);
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    unavailable();
+  }
+  try {
+    return await boundedBody(response, input.maxBytes);
+  } catch (error) {
+    if (error instanceof RoomAttachmentDownloadError) throw error;
+    return unavailable();
+  }
 }
 
 export function lastRoomMessageId(messages: readonly Record<string, unknown>[]): string | null {
@@ -226,9 +346,193 @@ export async function publishRoomWork(input: RoomWorkPublishInput): Promise<Room
   return "acknowledged";
 }
 
+/** How long a turn waits for its thread's images to be found; the thread is optional. */
+const THREAD_READ_TIMEOUT_MS = 4_000;
+
+/**
+ * The root and the latest replies before one message of a thread, for the
+ * images a turn may carry. Optional: any failure, a refused bearer included,
+ * is null, so it never marks the room as refused or holds a turn back long.
+ */
+export async function readRoomThread(input: {
+  roomId: string; apiUrl: string; bearer: string; rootMessageId: string; beforeMessageId: string;
+  limit: number; signal: AbortSignal;
+}): Promise<{ root: Record<string, unknown>; replies: Array<Record<string, unknown>> } | null> {
+  const messageId = /^msg_[1-9]\d*$/;
+  if (!messageId.test(input.rootMessageId) || !messageId.test(input.beforeMessageId)
+    || !Number.isSafeInteger(input.limit) || input.limit < 1) return null;
+  const origin = isLocalRoomApi(input.apiUrl) ? LOCAL_ROOM_API_ORIGIN : input.apiUrl;
+  const signal = AbortSignal.any([input.signal, AbortSignal.timeout(THREAD_READ_TIMEOUT_MS)]);
+  try {
+    const response = await untilAborted(roomRequest(`${origin}/rooms/${supervisedRoomPath(input.roomId)}/messages/${input.rootMessageId}/thread?before=${input.beforeMessageId}&limit=${input.limit}`, {
+      headers: { authorization: `Bearer ${input.bearer}` }, redirect: "error", signal,
+    }), signal);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    const body = await untilAborted(response.json() as Promise<unknown>, signal);
+    const page = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
+    const isMessage = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object"
+      && !Array.isArray(value) && messageId.test(String((value as Record<string, unknown>).id));
+    if (page?.room_id !== input.roomId || !isMessage(page.root) || page.root.id !== input.rootMessageId
+      || !Array.isArray(page.replies) || !page.replies.every(isMessage)) return null;
+    return { root: page.root, replies: page.replies.slice(-input.limit) };
+  } catch {
+    input.signal.throwIfAborted();
+    return null;
+  }
+}
+
+type RoomPollInput = Parameters<SupervisedDeliveryHttp["poll"]>[0];
+
+async function requestRoomPoll(request: typeof roomRequest, input: RoomPollInput, holdMs: number): Promise<SupervisedPollResponse> {
+  const query = new URLSearchParams({ timeout: String(holdMs) });
+  if (input.afterMessageId) query.set("after", input.afterMessageId);
+  const response = await request(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages/poll?${query}`, {
+    headers: { authorization: `Bearer ${input.bearer}` },
+    signal: boundedCloudSignal(input.signal, holdMs + CLOUD_REQUEST_TIMEOUT_MS),
+  });
+  if (response.status === 401 || response.status === 403) {
+    throw new SupervisedRoomAuthorizationError(`Supervised room poll failed with HTTP ${response.status}.`, response.status);
+  }
+  if (!response.ok) throw new Error(`Supervised room poll failed with HTTP ${response.status}.`);
+  return await response.json() as SupervisedPollResponse;
+}
+
+/**
+ * The room poll of the delivery loop. The server answers as soon as a message
+ * arrives, and the loop opens the next poll at once. So on a healthy path the
+ * hold adds no latency: it only decides how often an idle agent asks. What a
+ * longer hold costs on a path that is not healthy is listed at RoomPollHold.
+ *
+ * A lane that is not observing yet (its first poll, or the first after a
+ * failure) asks for a one-second hold: what its owner reads about it ("Starting")
+ * waits for that one answer, and a hold this short works behind every proxy. After that
+ * the hold grows as far as the path to this room server is proven to allow
+ * (see RoomPollHold), and all agents of one server share that proof. A long
+ * hold that is cut is asked again once, with the same cursor and bearer and a
+ * hold that is proven, so the loop gets one normal answer. A failure that a
+ * floor hold would have met too is thrown as before.
+ *
+ * A local room answers from this process within half a second and ignores
+ * the hold, so its request stays as it was.
+ */
+export function supervisedRoomPoll(options: { nowMs?: () => number; request?: typeof roomRequest } = {}): SupervisedDeliveryHttp["poll"] {
+  const nowMs = options.nowMs ?? (() => performance.now());
+  const request = options.request ?? roomRequest;
+  const holds = new Map<string, RoomPollHold>();
+  return async (input) => {
+    if (isLocalRoomApi(input.apiUrl)) return requestRoomPoll(request, input, ROOM_POLL_FLOOR_HOLD_MS);
+    // The lane shows as starting until this poll is answered, and the server
+    // answers an idle room only when the hold ends. A short hold gives the
+    // owner that answer at once; the polls after it are held for long.
+    if (!input.observing) return requestRoomPoll(request, input, ROOM_POLL_FIRST_ANSWER_HOLD_MS);
+    let hold = holds.get(input.apiUrl);
+    if (!hold) holds.set(input.apiUrl, hold = new RoomPollHold(nowMs));
+    let attempt = hold.start(!input.observing);
+    for (let retried = false; ; retried = true) {
+      const startedAtMs = nowMs();
+      try {
+        const page = await requestRoomPoll(request, input, attempt.holdMs);
+        hold.answered(attempt, nowMs() - startedAtMs);
+        return page;
+      } catch (error) {
+        // A refused bearer and the caller's own abort say nothing about the hold.
+        if (input.signal.aborted || error instanceof SupervisedRoomAuthorizationError) throw error;
+        const again = hold.failed(attempt, nowMs() - startedAtMs);
+        // One retry only: a second failure is shown, as any failed poll is.
+        if (!again || retried) throw error;
+        attempt = again;
+      }
+    }
+  };
+}
+
 /** The daemon talks to the room API only through the live worker bearer. */
 export const productionSupervisedDeliveryHttp: SupervisedDeliveryHttp = {
   admissionOwnsInitialCursor: true,
+  async context(input) {
+    if (isLocalRoomApi(input.apiUrl)) return null;
+    // Use the same bounded network allowance as other cloud reads. A separate
+    // five-second deadline exhausted preparation retries on slow connections
+    // before any model work could start. Stop still cancels immediately.
+    const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages?before=latest&limit=30&context_only=true`, {
+      headers: { authorization: `Bearer ${input.bearer}` }, redirect: "error",
+      signal: boundedCloudSignal(input.signal),
+    }).catch((error: unknown) => {
+      if (input.signal.aborted) throw input.signal.reason;
+      throw new Error(`Room context read failed during request (${error instanceof Error ? error.name : "transport error"}).`, { cause: error });
+    });
+    if (response.status === 401 || response.status === 403) {
+      throw new SupervisedRoomAuthorizationError(`Room context read failed with HTTP ${response.status}.`, response.status);
+    }
+    if (!response.ok) throw new Error(`Room context read failed with HTTP ${response.status}.`);
+    const body = await response.json().catch((error: unknown) => {
+      if (input.signal.aborted) throw input.signal.reason;
+      // JSON parser messages can contain response text; keep it out of the
+      // user-visible diagnostic while retaining the cause for debugging.
+      throw new Error(`Room context read failed during response (${error instanceof Error ? error.name : "body error"}).`, { cause: error });
+    }) as Record<string, unknown>;
+    if (body?.room_id !== input.roomId) throw new Error("Room context response belongs to another room.");
+    // Older history routes ignore the optional query. Their held result is
+    // not fresh awareness; retain legacy behavior during server-first rollout.
+    if (body.context_only === undefined && Array.isArray(body.messages)) return null;
+    if (body.context_only !== true || !Array.isArray(body.messages) || body.messages.length > 30
+      || body.messages.some(value => !value || typeof value !== "object" || Array.isArray(value)
+        || typeof value.id !== "string" || !/^msg_[1-9]\d*$/.test(value.id)
+        || typeof value.text !== "string" || value.activation !== undefined)) {
+      throw new Error("Room context response is invalid.");
+    }
+    return body.messages;
+  },
+  async historySummary(input) {
+    // Null: the room has no summary to give (local room, older server, off,
+    // no summarizer, nothing yet). A failed read throws, so a later turn asks again.
+    if (isLocalRoomApi(input.apiUrl)) return null;
+    const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/history-summary?max_lines=${ROOM_HISTORY_TURN_VIEW_LINES}`, {
+      headers: { authorization: `Bearer ${input.bearer}` }, redirect: "error",
+      // Short: a first turn waits for this read, and the summary is optional.
+      signal: AbortSignal.any([input.signal, AbortSignal.timeout(4_000)]),
+    });
+    // A refused bearer is found and handled by the turn's own context read.
+    if (response.status === 404 || response.status === 409) return null;
+    if (!response.ok) throw new Error(`Room history summary read failed with HTTP ${response.status}.`);
+    const body = await response.json() as Record<string, unknown>;
+    return body?.room_id === input.roomId ? roomHistoryTurnSummary(body) : null;
+  },
+  async reportNoReply(input) {
+    // The local adapter has no self-receipt PUT route. Never interpret its
+    // fallback history response as an acknowledgment.
+    if (isLocalRoomApi(input.apiUrl) || !/^msg_[1-9]\d*$/.test(input.sourceMessageId)) return;
+    const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages/${input.sourceMessageId}/agent-receipts/self`, {
+      method: "PUT", redirect: "error",
+      headers: { authorization: `Bearer ${input.bearer}`, "content-type": "application/json" },
+      body: JSON.stringify({ receipt_state: "no_reply" }),
+      signal: AbortSignal.any([input.signal, AbortSignal.timeout(2_000)]),
+    });
+    if (!response.ok) throw new Error(`No-reply receipt failed with HTTP ${response.status}.`);
+    const body = await response.json() as Record<string, unknown>;
+    if (body?.success !== true || body.receipt_state !== "no_reply"
+      || typeof body.receipt_id !== "string" || !body.receipt_id.trim()) {
+      throw new Error("No-reply receipt was not acknowledged.");
+    }
+  },
+  async yieldReplyTurn(input) {
+    if (isLocalRoomApi(input.apiUrl) || !/^msg_[1-9]\d*$/.test(input.sourceMessageId)) return;
+    const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages/${input.sourceMessageId}/agent-receipts/self`, {
+      method: "PUT", redirect: "error",
+      headers: { authorization: `Bearer ${input.bearer}`, "content-type": "application/json" },
+      body: JSON.stringify({ yield_reply_turn: true }),
+      signal: AbortSignal.any([input.signal, AbortSignal.timeout(2_000)]),
+    });
+    if (!response.ok) throw new Error(`Reply-turn yield failed with HTTP ${response.status}.`);
+    const body = await response.json() as Record<string, unknown>;
+    if (body?.success !== true || body.reply_turn_yielded !== true
+      || typeof body.receipt_id !== "string" || !body.receipt_id.trim()) {
+      throw new Error("Reply-turn yield was not acknowledged.");
+    }
+  },
   async ownedTasks(input) {
     const tasks: Array<{ id: string; title: string; leaseId: string; epoch: number }> = [];
     const read = async (suffix: string) => {
@@ -281,16 +585,7 @@ export const productionSupervisedDeliveryHttp: SupervisedDeliveryHttp = {
     }
     throw new Error("Task ownership inventory exceeded its bounded read budget.");
   },
-  async poll(input) {
-    const query = new URLSearchParams({ timeout: String(SUPERVISED_ROOM_POLL_TIMEOUT_MS) });
-    if (input.afterMessageId) query.set("after", input.afterMessageId);
-    const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages/poll?${query}`, {
-      headers: { authorization: `Bearer ${input.bearer}` },
-      signal: boundedCloudSignal(input.signal, SUPERVISED_ROOM_POLL_TIMEOUT_MS + 20_000),
-    });
-    if (!response.ok) throw new Error(`Supervised room poll failed with HTTP ${response.status}.`);
-    return await response.json() as SupervisedPollResponse;
-  },
+  poll: supervisedRoomPoll(),
   async latest(input) {
     const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages?limit=1&before=latest`, {
       headers: { authorization: `Bearer ${input.bearer}` }, signal: boundedCloudSignal(input.signal),
@@ -298,6 +593,8 @@ export const productionSupervisedDeliveryHttp: SupervisedDeliveryHttp = {
     if (!response.ok) throw new Error(`Supervised room tail read failed with HTTP ${response.status}.`);
     return await response.json() as { messages?: Array<Record<string, unknown>> };
   },
+  downloadAttachment: downloadRoomAttachment,
+  thread: readRoomThread,
   async joinRoom(input) {
     const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/join`, {
       method: "POST", headers: { authorization: `Bearer ${input.bearer}`, "content-type": "application/json" }, body: "{}", signal: boundedCloudSignal(input.signal),
@@ -309,12 +606,15 @@ export const productionSupervisedDeliveryHttp: SupervisedDeliveryHttp = {
     return { roomId };
   },
   async publish(input) {
-    const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages`, {
+    const send = (gif: typeof input.gif) => roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/messages`, {
       method: "POST",
       headers: { authorization: `Bearer ${input.bearer}`, "content-type": "application/json" },
       body: JSON.stringify({
         sender: "supervised-daemon",
         text: input.text,
+        ...(gif ? { gif } : {}),
+        ...(input.suggestedReply ? { suggested_reply: input.suggestedReply } : {}),
+        ...(input.attachments?.length ? { attachments: input.attachments } : {}),
         client_message_id: input.clientMessageId,
         ...(input.replyTo && input.threadRootId
           ? { reply_to: input.replyTo, thread_root_id: input.threadRootId }
@@ -322,12 +622,47 @@ export const productionSupervisedDeliveryHttp: SupervisedDeliveryHttp = {
       }),
       signal: boundedCloudSignal(input.signal),
     });
+    let response = await send(input.gif);
+    if (input.gif && response.status === 400) {
+      const failure = await response.clone().json().catch(() => ({})) as { error?: unknown };
+      if (typeof failure.error === "string" && failure.error.startsWith("expressions_disabled:")) {
+        response = await send(null);
+      }
+    }
     if (!response.ok) throw new Error(`Supervised room publication failed with HTTP ${response.status}.`);
     const message = await response.json() as Record<string, unknown>;
     const messageId = typeof message.id === "string" && message.id.trim() ? message.id : null;
     const roomId = typeof message.room_id === "string" && message.room_id.trim() ? message.room_id : null;
     if (!messageId || !roomId || roomId !== input.roomId) throw new Error("Supervised room publication response omitted its canonical message identity.");
     return { messageId, roomId };
+  },
+  async stageAttachment(input) {
+    const staged = await stageCloudMessageAttachment({
+      requestJson: async (path, init) => {
+        const response = await roomRequest(`${input.apiUrl}${path}`, {
+          ...init,
+          headers: { ...init.headers, authorization: `Bearer ${input.bearer}` },
+          signal: boundedCloudSignal(input.signal),
+        });
+        // The caller turns any staging failure into a note on the reply, so a
+        // server without worker upload routes still gets the reply text.
+        if (!response.ok) throw new Error(`Supervised attachment staging failed with HTTP ${response.status}.`);
+        return response.status === 204 ? undefined : await response.json();
+      },
+      fetch: (url, init) => fetch(url, { ...init, signal: boundedCloudSignal(input.signal, ATTACHMENT_UPLOAD_TIMEOUT_MS) }),
+    }, {
+      roomPath: `/rooms/${supervisedRoomPath(input.roomId)}`,
+      fileName: input.fileName,
+      mimeType: input.mimeType,
+      bytes: input.bytes,
+    });
+    return { uploadId: staged.uploadId };
+  },
+  async discardAttachment(input) {
+    const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/attachments/uploads/${encodeURIComponent(input.uploadId)}`, {
+      method: "DELETE", headers: { authorization: `Bearer ${input.bearer}` }, signal: boundedCloudSignal(input.signal),
+    });
+    if (!response.ok) throw new Error(`Supervised attachment discard failed with HTTP ${response.status}.`);
   },
 };
 
@@ -489,8 +824,8 @@ export const productionSupervisorGrantHttp: SupervisorGrantHttp & Required<Pick<
     const response = await roomRequest(`${input.apiUrl}/supervisor-host-grants/${encodeURIComponent(input.grantId)}/worker-sessions/${encodeURIComponent(input.sessionId)}/end`, {
       method: "POST",
       headers: { authorization: `Bearer ${input.supervisorGrant}`, "content-type": "application/json", "x-letagents-supervisor-generation": String(input.grantGeneration) },
-      body: JSON.stringify({ generation: input.grantGeneration }),
-      signal: boundedCloudSignal(),
+      body: JSON.stringify({ generation: input.grantGeneration, ...(input.restarting ? { restarting: true } : {}) }),
+      signal: boundedCloudSignal(input.signal),
     });
     if (!response.ok) throw new SupervisorGrantRequestError(response.status, "Supervisor worker session end");
   },
@@ -605,6 +940,8 @@ export async function publishWorkerNativeActivity(input: {
   method: string;
   status: "working" | "idle";
   operation: string;
+  /** What the working agent does, in one public line; null clears it. Older servers ignore the field. */
+  activitySummary?: string | null;
 }): Promise<boolean> {
   const roomPath = supervisedRoomPath(input.roomId);
   const endpoint = `${input.apiUrl}/rooms/${roomPath}/agent-sessions/${encodeURIComponent(input.agentSessionId)}/native-activity`;
@@ -616,10 +953,16 @@ export async function publishWorkerNativeActivity(input: {
       sequence: input.sequence,
       method: input.method,
       status: input.status,
+      activity_summary: input.status === "working" ? input.activitySummary ?? null : null,
     }),
     signal: AbortSignal.timeout(10_000),
   });
-  if (!response.ok) throw new Error(`Native activity endpoint rejected ${input.operation} with HTTP ${response.status}.`);
+  if (!response.ok) {
+    throw new NativeActivityRejectedError(
+      `Native activity endpoint rejected ${input.operation} with HTTP ${response.status}.`,
+      response.status,
+    );
+  }
   const payload = await response.json() as { accepted?: boolean };
   return payload.accepted !== false;
 }
@@ -633,4 +976,82 @@ export function workplaceLivenessStaleAfterMs(rawPollMaxMs = process.env.LETAGEN
     ? DEFAULT_ROOM_POLL_MAX_MS
     : Math.min(parsed, MAX_ROOM_POLL_MAX_MS);
   return Math.max(NATIVE_LIVENESS_STALE_AFTER_MS, pollMaxMs + LIVENESS_GRACE_MS);
+}
+
+/** A request about an agent's shared live activity that the room server refused. */
+export class LiveActivityRejectedError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+/** The room server predates live sessions: it would keep the snapshot as an ordinary reasoning session. */
+export class LiveActivityUnsupportedError extends Error {
+  readonly unsupported = true;
+  constructor() {
+    super("The room server does not support shared live activity.");
+  }
+}
+
+type LiveActivityRequest = { apiUrl: string; roomId: string; bearer: string };
+
+/**
+ * Start the live session of the agent's current turn. The server replaces
+ * the agent's earlier live sessions in the room. Returns the new session id.
+ */
+export async function createLiveActivitySession(input: LiveActivityRequest & { body: { summary: string; live: unknown } }): Promise<string> {
+  const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/reasoning-sessions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${input.bearer}`, "content-type": "application/json" },
+    body: JSON.stringify({ kind: "live", summary: input.body.summary, live: input.body.live }),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new LiveActivityRejectedError(`Live activity was refused with HTTP ${response.status}.`, response.status);
+  const payload = await response.json() as { session?: { id?: unknown; kind?: unknown } };
+  if (typeof payload.session?.id !== "string" || !payload.session.id) throw new Error("The room server returned no live session.");
+  if (payload.session.kind !== "live") {
+    // An older server ignored the kind and opened a reasoning session: close it, so no reasoning list shows it.
+    await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/reasoning-sessions/${encodeURIComponent(payload.session.id)}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${input.bearer}`, "content-type": "application/json" },
+      body: JSON.stringify({ closed_at: new Date().toISOString() }),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => undefined);
+    throw new LiveActivityUnsupportedError();
+  }
+  return payload.session.id;
+}
+
+/** Replace the snapshot of the agent's live session. False when the session is gone. */
+export async function updateLiveActivitySession(input: LiveActivityRequest & { sessionId: string; body: { summary: string; live: unknown } }): Promise<boolean> {
+  const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/reasoning-sessions/${encodeURIComponent(input.sessionId)}/updates`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${input.bearer}`, "content-type": "application/json" },
+    body: JSON.stringify({ summary: input.body.summary, live: input.body.live }),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (response.status === 404) return false;
+  if (!response.ok) throw new LiveActivityRejectedError(`Live activity was refused with HTTP ${response.status}.`, response.status);
+  return true;
+}
+
+/** Remove every live session of the agent in the room, so no member sees its activity any more. */
+export async function withdrawLiveActivity(input: LiveActivityRequest): Promise<void> {
+  const response = await roomRequest(`${input.apiUrl}/rooms/${supervisedRoomPath(input.roomId)}/live-activity`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${input.bearer}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  // A server without the route never stored a live session, so nothing is left to remove. It answers 404 or
+  // 405, or refuses a worker bearer on a route it does not know with this exact 403; any other refusal stands.
+  if (response.status === 404 || response.status === 405) return;
+  if (response.status === 403) {
+    const payload = await response.json().catch(() => null) as { error?: unknown } | null;
+    if (payload?.error === "This worker bearer is not authorized for the requested route.") return;
+  }
+  if (!response.ok) throw new LiveActivityRejectedError(`Withdrawing live activity was refused with HTTP ${response.status}.`, response.status);
 }

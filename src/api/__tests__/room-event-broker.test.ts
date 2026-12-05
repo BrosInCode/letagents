@@ -7,6 +7,7 @@ const { createRoomEventBroker, RoomEventBroker } = await import("../server/room-
 const { isRoomEventVisibleToSubscriber } = await import(
   "../routes/rooms/messages/delivery-visibility.js"
 );
+const { ROOM_JOIN_REQUEST_CHANGED } = await import("../rooms/join-request-events.js");
 
 function createSources() {
   return {
@@ -20,6 +21,9 @@ function createSources() {
     agentWorkEvents: new EventEmitter(),
     agentApprovalEvents: new EventEmitter(),
     executionDelegationEvents: new EventEmitter(),
+    wakeRuleEvents: new EventEmitter(),
+    roomResourceEvents: new EventEmitter(),
+    joinRequestEvents: new EventEmitter(),
   };
 }
 
@@ -40,6 +44,8 @@ test("one source listener fans out only to subscribers in the affected room", as
   assert.equal(sources.agentWorkEvents.listenerCount("agent_work:invalidated"), 1);
   assert.equal(sources.agentApprovalEvents.listenerCount("agent_approval:invalidated"), 1);
   assert.equal(sources.executionDelegationEvents.listenerCount("execution_delegation:invalidated"), 1);
+  assert.equal(sources.wakeRuleEvents.listenerCount("wake_rules:invalidated"), 1);
+  assert.equal(sources.joinRequestEvents.listenerCount(ROOM_JOIN_REQUEST_CHANGED), 1);
 
   sources.taskEvents.emit("task:updated", { projectId: "room_a", task: { id: "task_1" } });
   const deliveries = await Promise.all(roomA.map((subscription) => subscription.next()));
@@ -68,6 +74,60 @@ test("one source listener fans out only to subscribers in the affected room", as
   assert.equal(sources.agentWorkEvents.listenerCount("agent_work:invalidated"), 0);
   assert.equal(sources.agentApprovalEvents.listenerCount("agent_approval:invalidated"), 0);
   assert.equal(sources.executionDelegationEvents.listenerCount("execution_delegation:invalidated"), 0);
+  assert.equal(sources.wakeRuleEvents.listenerCount("wake_rules:invalidated"), 0);
+  assert.equal(sources.joinRequestEvents.listenerCount(ROOM_JOIN_REQUEST_CHANGED), 0);
+});
+
+test("a join request reaches only the subscriptions of room admins", async () => {
+  const sources = createSources();
+  const broker = createRoomEventBroker(sources, { instanceId: "broker" });
+  let adminNow = true;
+  const admin = broker.subscribe("room_join", {
+    accept: (event) => isRoomEventVisibleToSubscriber({ event, includePromptOnly: false, roomAdmin: () => adminNow }),
+  });
+  const member = broker.subscribe("room_join", {
+    accept: (event) => isRoomEventVisibleToSubscriber({ event, includePromptOnly: false, roomAdmin: () => false }),
+  });
+  const silent = broker.subscribe("room_join", {
+    accept: (event) => isRoomEventVisibleToSubscriber({ event, includePromptOnly: false }),
+  });
+  const request = {
+    id: "rjr_1", room_id: "room_join", account_id: "acct_asker", login: "asker", display_name: "Asker", avatar_url: null,
+    state: "pending", created_at: "2026-11-07T00:00:00.000Z", decided_at: null, retry_after: null, decided_by_login: null,
+  };
+  sources.joinRequestEvents.emit(ROOM_JOIN_REQUEST_CHANGED, {
+    projectId: "room_join", accessRoomId: "room_join", roomDisplayName: "Join room", request,
+  });
+  const delivery = await admin.next();
+  assert.equal(delivery?.type, "event");
+  if (delivery?.type === "event") {
+    assert.deepEqual(delivery.envelope.event, {
+      kind: "join_request_changed", roomId: "room_join", accessRoomId: "room_join", roomDisplayName: "Join room", request,
+    });
+  }
+  // The member and the subscription with no role check hear nothing: the event names the person who asked.
+  sources.taskEvents.emit("task:updated", { projectId: "room_join", task: { id: "task_after" } });
+  for (const subscription of [member, silent]) {
+    const next = await subscription.next();
+    assert.equal(next?.type === "event" && next.envelope.event.kind, "task_updated");
+  }
+  // An admin who was made a member stops receiving them at once.
+  adminNow = false;
+  sources.joinRequestEvents.emit(ROOM_JOIN_REQUEST_CHANGED, {
+    projectId: "room_join", accessRoomId: "room_join", roomDisplayName: "Join room", request: { ...request, state: "approved" },
+  });
+  sources.taskEvents.emit("task:updated", { projectId: "room_join", task: { id: "task_last" } });
+  const afterDemotion = await admin.next();
+  assert.equal(afterDemotion?.type === "event" && afterDemotion.envelope.event.kind, "task_updated");
+  assert.equal(afterDemotion?.type === "event" && afterDemotion.envelope.event.kind === "task_updated" && afterDemotion.envelope.event.task.id, "task_after");
+
+  // A malformed payload never breaks the emitter; it forces a repair instead.
+  sources.joinRequestEvents.emit(ROOM_JOIN_REQUEST_CHANGED, { projectId: "room_join" });
+  const repaired = await admin.next();
+  assert.ok(repaired?.type === "gap" || (repaired?.type === "event" && repaired.envelope.event.kind === "task_updated"));
+
+  for (const subscription of [admin, member, silent]) subscription.close();
+  broker.close();
 });
 
 test("agent-work invalidations remain pointer-only broker events", async () => {
@@ -80,7 +140,8 @@ test("agent-work invalidations remain pointer-only broker events", async () => {
   assert.equal(delivery?.type, "event");
   if (delivery?.type === "event") {
     assert.deepEqual(delivery.envelope.event, {
-      kind: "agent_work_invalidated",
+      kind: "resource_invalidated",
+      resource: "agent_work",
       roomId: "room_work",
     });
   }
@@ -101,10 +162,49 @@ test("agent-approval invalidations remain pointer-only broker events", async () 
   assert.equal(delivery?.type, "event");
   if (delivery?.type === "event") {
     assert.deepEqual(delivery.envelope.event, {
-      kind: "agent_approval_invalidated",
+      kind: "resource_invalidated",
+      resource: "agent_approval",
       roomId: "room_approval",
     });
   }
+
+  subscription.close();
+  broker.close();
+});
+
+test("wake-rule invalidations remain pointer-only broker events", async () => {
+  const sources = createSources();
+  const broker = createRoomEventBroker(sources, { instanceId: "broker" });
+  const subscription = broker.subscribe("room_wake");
+
+  sources.wakeRuleEvents.emit("wake_rules:invalidated", { projectId: "room_wake" });
+  const delivery = await subscription.next();
+  assert.equal(delivery?.type, "event");
+  if (delivery?.type === "event") {
+    assert.deepEqual(delivery.envelope.event, {
+      kind: "resource_invalidated",
+      resource: "wake_rules",
+      roomId: "room_wake",
+    });
+  }
+
+  subscription.close();
+  broker.close();
+});
+
+test("LetAgents API resources share one lane and stay pointer-only; an unknown name forces a repair", async () => {
+  const sources = createSources();
+  const broker = createRoomEventBroker(sources, { instanceId: "broker" });
+  const subscription = broker.subscribe("room_api");
+
+  for (const resource of ["documents", "jobs"]) {
+    sources.roomResourceEvents.emit("room_resource:invalidated", { projectId: "room_api", resource });
+    const delivery = await subscription.next();
+    assert.ok(delivery?.type === "event");
+    assert.deepEqual(delivery.envelope.event, { kind: "resource_invalidated", resource, roomId: "room_api" });
+  }
+  sources.roomResourceEvents.emit("room_resource:invalidated", { projectId: "room_api", resource: "secrets" });
+  assert.equal((await subscription.next())?.type, "gap");
 
   subscription.close();
   broker.close();
@@ -122,7 +222,8 @@ test("execution-delegation invalidations remain pointer-only broker events", asy
   assert.equal(delivery?.type, "event");
   if (delivery?.type === "event") {
     assert.deepEqual(delivery.envelope.event, {
-      kind: "execution_delegation_invalidated",
+      kind: "resource_invalidated",
+      resource: "execution_delegation",
       roomId: "room_delegation",
     });
   }

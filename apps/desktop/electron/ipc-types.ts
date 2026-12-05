@@ -1,3 +1,4 @@
+export type * from "./ipc-types/account-activity.js";
 export type * from "./ipc-types/activity.js";
 export * from "./ipc-types/agents.js";
 export type * from "./ipc-types/app-agent.js";
@@ -13,3 +14,4 @@ export type * from "./ipc-types/supervisor-grant.js";
 export type * from "./ipc-types/tasks.js";
 export type * from "./ipc-types/updates.js";
 export type * from "./ipc-types/board-governance.js";
+export type * from "./ipc-types/pages.js";

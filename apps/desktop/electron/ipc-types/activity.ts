@@ -1,4 +1,6 @@
+import type { AgentAvatar } from "../../../../shared/agent-avatar.mjs";
 export interface DesktopParticipantSummary {
+  avatar?: AgentAvatar | null;
   participantKey: string;
   kind: "human" | "agent";
   displayName: string;
@@ -16,6 +18,7 @@ export interface DesktopParticipantSummary {
 }
 
 export interface DesktopAgentPresence {
+  avatar?: AgentAvatar | null;
   roomId: string;
   actorLabel: string;
   agentKey: string | null;
@@ -60,10 +63,14 @@ export interface DesktopReasoningSnapshot {
   milestone?: string | null;
   status?: string | null;
   confidence?: number | null;
+  /** Only on a live session: the room's view of the agent's turn, as the server stored it. */
+  live?: unknown;
 }
 
 export interface DesktopReasoningSession {
   id: string;
+  /** A live session is an agent's turn its owner shares; absent from an older server. */
+  kind?: "reasoning" | "live";
   roomId: string | null;
   actorLabel: string | null;
   agentKey: string | null;
@@ -115,7 +122,10 @@ export interface DesktopActivityEntry {
   participantDisplayName: string;
   participantKind: "human" | "agent";
   participantActorLabel: string | null;
+  participantAgentKey?: string | null;
   participantOwnerLabel: string | null;
+  /** GitHub login of a human participant. Null for agents and system senders. */
+  participantGithubLogin: string | null;
   participantIdeLabel: string | null;
   repoBranch: string | null;
   activityState: "active" | "away" | "offline" | null;

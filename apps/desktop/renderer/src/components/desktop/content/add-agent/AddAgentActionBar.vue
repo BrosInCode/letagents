@@ -51,10 +51,13 @@
       v-else-if="preflight?.nextAction === 'authenticate'"
       type="button"
       class="desktop-add-agent-primary"
-      :disabled="copyingAuthCommand"
-      @click="emit('copy-auth-command')"
+      data-testid="desktop-add-agent-sign-in-button"
+      :disabled="signInState === 'starting' || signInState === 'waiting' || signInState === 'verifying'"
+      @click="emit('sign-in')"
     >
-      {{ copyingAuthCommand ? "Copying..." : "Copy sign-in command" }}
+      {{ signInState === "starting" || signInState === "waiting" || signInState === "verifying"
+        ? "Signing in..."
+        : signInState === "failed" ? "Try again" : "Sign in" }}
     </button>
     <button
       v-else-if="preflight?.nextAction === 'choose_repo'"
@@ -83,7 +86,7 @@
       {{ matchingWorktreeCount ? "Choose a worktree above" : "No matching worktree found" }}
     </button>
     <button
-      v-else-if="hasDesktopManagedRuntime(provider) || hasSupervisedRuntime(provider)"
+      v-else-if="supervisedProvider"
       type="button"
       class="desktop-add-agent-primary"
       :disabled="!canStart || startingAgent"
@@ -121,23 +124,20 @@
     <span v-else-if="externalInstruction" class="desktop-add-agent-confirmation">
       {{ externalInstruction }}
     </span>
-    <span v-else-if="launchMode === 'supervised' && charterMissing" class="desktop-add-agent-confirmation">
-      Add a first task to start the agent.
+    <span v-else-if="supervisedProvider && charterMissing" class="desktop-add-agent-confirmation">
+      Add a first message to start the agent.
     </span>
-    <span v-else-if="launchMode === 'supervised' && recoveryScanStatus !== 'ready'" class="desktop-add-agent-confirmation">
+    <span v-else-if="supervisedProvider && !preflight?.blockedBySupervisor && recoveryScanStatus !== 'ready'" class="desktop-add-agent-confirmation">
       {{ recoveryScanStatus === "error"
-        ? "Previous launches could not be checked. Starting now creates a new agent."
+        ? "A new launch will check the local supervisor again."
         : "Checking for a previous agent before enabling Start..." }}
     </span>
     <span v-else-if="permissionWarning" class="desktop-add-agent-confirmation">
       {{ permissionWarning }}
     </span>
-    <span v-else-if="activeSessions.length" class="desktop-add-agent-confirmation">
-      Each start creates a separate local agent session.
-    </span>
     <span
-      v-else-if="preflight?.status === 'ready' && (hasDesktopManagedRuntime(provider) || hasSupervisedRuntime(provider))"
-      class="desktop-add-agent-confirmation"
+      v-else-if="preflight?.status === 'ready' && supervisedProvider"
+      class="desktop-add-agent-confirmation desktop-add-agent-ready-hint"
     >
       Starts a {{ provider?.name || "local" }} agent for this room.
     </span>
@@ -152,23 +152,20 @@ import type {
   DesktopAgentProviderId,
   DesktopAgentProviderPreflight,
   DesktopAgentProviderSetupAction,
-  DesktopManagedAgentPermissionProfile,
+  DesktopProviderSignInState,
 } from "../../../../../../electron/ipc-types";
-import { hasDesktopManagedRuntime, hasSupervisedRuntime } from "../../../../domain/managed-agents";
-import { useStableManagedAgentSessionViews } from "./managed-agent-sessions-context";
+import { hasSupervisedRuntime } from "../../../../domain/managed-agents";
 import type { AddAgentSupervisedUi } from "./useAddAgentController";
 import { canStartNewSupervisedLaunch } from "./useSupervisedLaunchRecovery";
 
 const props = defineProps<{
-  roomIdentifier: string;
   providerId: DesktopAgentProviderId | null;
   provider: DesktopAgentProvider | null;
   preflight: DesktopAgentProviderPreflight | null;
-  permissionProfile: DesktopManagedAgentPermissionProfile | null;
-  launchMode: "legacy" | "supervised";
   setupBusy: boolean;
   setupActionLabel: string;
   copyingAuthCommand: boolean;
+  signInState?: DesktopProviderSignInState | null;
   installCommand?: string | null;
   installUrl?: string | null;
   canCreateWorktree: boolean;
@@ -186,7 +183,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   "setup-action": [action: DesktopAgentProviderSetupAction];
-  "copy-auth-command": [];
+  "sign-in": [];
   "copy-install-command": [];
   "open-install-guide": [];
   refresh: [];
@@ -195,40 +192,23 @@ const emit = defineEmits<{
   "recover-launch": [];
 }>();
 
-const activeSessions = useStableManagedAgentSessionViews(
-  () => props.roomIdentifier,
-  () => props.providerId,
-);
+const supervisedProvider = computed(() => hasSupervisedRuntime(props.provider));
 const recoverableProviderName = computed(() => props.supervised.recoverableProviderName.value);
 const recoveringLaunch = computed(() => props.supervised.launch.recoveringCandidate.value);
 const recoveryScanStatus = computed(() => props.supervised.launch.recoveryScanStatus.value);
-// A launch card owns this footer until it is explicitly dismissed. Tying
-// ownership to the editable lifecycle toggle lets stale setup actions reappear
-// underneath a live, failed, or stopped supervised launch.
+// A launch card owns this footer until it is explicitly dismissed, so stale
+// setup actions never reappear underneath a live, failed, or stopped launch.
 const activeSupervisedLaunch = computed(() => props.supervised.launch.view.value);
 const canStart = computed(() => props.canStartBase
-  && (props.launchMode !== "supervised" || canStartNewSupervisedLaunch({
+  && canStartNewSupervisedLaunch({
     providerId: props.providerId,
     scanStatus: recoveryScanStatus.value,
     hasActiveLaunch: Boolean(props.supervised.launch.view.value),
-    hasRecoveryCandidate: Boolean(props.supervised.launch.recoveryCandidate.value),
     recoveringCandidate: props.supervised.launch.recoveringCandidate.value,
-    supportsConcurrentAgents: props.provider?.capabilities.includes("concurrent_supervised_agents") === true,
-  })));
+  }));
 const startButtonLabel = computed(() => {
   if (props.startingAgent) return "Starting...";
-  if (props.launchMode === "supervised") {
-    return recoveryScanStatus.value === "error"
-      ? "Start new agent"
-      : "Start agent";
-  }
-  if (!hasDesktopManagedRuntime(props.provider)) return "Start agent";
-  const providerName = props.provider?.name?.trim() || "agent";
-  const profileLabel = props.permissionProfile?.label?.trim();
-  const prefix = activeSessions.value.length ? "Start another" : "Start";
-  return profileLabel
-    ? `${prefix} ${providerName} - ${profileLabel}`
-    : `${prefix} ${providerName}`;
+  return recoveryScanStatus.value === "error" && !props.preflight?.blockedBySupervisor ? "Start new agent" : "Start agent";
 });
 </script>
 <style scoped src="./AddAgentActionBar.css"></style>

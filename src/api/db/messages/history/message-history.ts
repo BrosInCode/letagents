@@ -1,8 +1,9 @@
-import { settledRoutingCondition } from "../routing-frontier.js";
+import { getAgentAvatars } from "../../auth/agent-identities.js";
+import { replyTurnHoldCondition, settledRoutingCondition } from "../routing-frontier.js";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 
 import { db } from "../../client.js";
-import { message_attachments, messages } from "../../schema.js";
+import { accounts, message_attachments, messages } from "../../schema.js";
 import {
   toMessageAttachment,
   toMessageReplyReference,
@@ -24,7 +25,8 @@ import {
   messageReplySelection,
   messageRowSelection,
 } from "../selections.js";
-import { visibleMessageCondition } from "../visibility.js";
+import { loadMessageReactions } from "../reactions.js";
+import { sharedMessageCondition, visibleMessageCondition } from "../visibility.js";
 import {
   buildEmptyThreadSummariesForRoots,
   buildThreadSummariesForRoots,
@@ -44,6 +46,10 @@ type MessageHistoryOptions = {
   account_id?: string | null;
   account_agent_routing?: boolean;
   wait_for_routing?: boolean;
+  /** A worker's durable agent key: hide its held reply turns and everything after. */
+  hold_agent_key?: string | null;
+  /** Only messages every reader may see (see sharedMessageCondition). */
+  shared_only?: boolean;
 };
 
 export async function getMessages(
@@ -52,7 +58,12 @@ export async function getMessages(
 ): Promise<{ messages: Message[]; has_more: boolean }> {
   const limit = clampLimit(options?.limit);
   const afterNumber = options?.after ? parseScopedId(options.after, "msg") : null;
-  const visibilityCondition = and(visibleMessageCondition(options?.include_prompt_only), settledRoutingCondition(options?.wait_for_routing));
+  const visibilityCondition = and(
+    visibleMessageCondition(options?.include_prompt_only),
+    sharedMessageCondition(options?.shared_only),
+    settledRoutingCondition(options?.wait_for_routing),
+    replyTurnHoldCondition(roomId, options?.hold_agent_key),
+  );
 
   const rows = await db
     .select(messageRowSelection)
@@ -83,7 +94,12 @@ export async function getLatestMessages(
   options?: Omit<MessageHistoryOptions, "after">,
 ): Promise<{ messages: Message[]; has_more: boolean }> {
   const limit = clampLimit(options?.limit);
-  const visibilityCondition = and(visibleMessageCondition(options?.include_prompt_only), settledRoutingCondition(options?.wait_for_routing));
+  const visibilityCondition = and(
+    visibleMessageCondition(options?.include_prompt_only),
+    sharedMessageCondition(options?.shared_only),
+    settledRoutingCondition(options?.wait_for_routing),
+    replyTurnHoldCondition(roomId, options?.hold_agent_key),
+  );
 
   const rows = await db
     .select(messageRowSelection)
@@ -116,7 +132,12 @@ export async function getMessagesBefore(
   }
 
   const limit = clampLimit(options?.limit);
-  const visibilityCondition = and(visibleMessageCondition(options?.include_prompt_only), settledRoutingCondition(options?.wait_for_routing));
+  const visibilityCondition = and(
+    visibleMessageCondition(options?.include_prompt_only),
+    sharedMessageCondition(options?.shared_only),
+    settledRoutingCondition(options?.wait_for_routing),
+    replyTurnHoldCondition(roomId, options?.hold_agent_key),
+  );
 
   const rows = await db
     .select(messageRowSelection)
@@ -217,6 +238,8 @@ export async function hydrateMessageReplies(
     }
   }
 
+  const { reactions: reactionMap } = await loadMessageReactions(executor, roomId, { numbers: messageNumbers });
+
   const materializedSummaries = options?.threadSummaries ?? await buildThreadSummariesForRoots(
     roomId,
     Array.from(new Set(bounded.map((row) => row.thread_root_number ?? row.number))),
@@ -242,6 +265,12 @@ export async function hydrateMessageReplies(
     }
   }
 
+  const publisherIds = [...new Set(bounded.filter((row) => row.source === "browser" && !row.publisher_agent_key)
+    .map((row) => row.publisher_account_id).filter((id): id is string => Boolean(id)))];
+  const profiles = publisherIds.length ? await executor.select({ id: accounts.id, login: accounts.login, avatar_url: accounts.avatar_url })
+    .from(accounts).where(inArray(accounts.id, publisherIds)) : [];
+  const profileById = new Map(profiles.map(({ id, login, avatar_url }) => [id, { login, avatar_url }]));
+  const avatars = await getAgentAvatars([...bounded.map(row => row.publisher_agent_key), ...[...replyMap.values()].map(row => row.agent_identity?.agent_key)], executor);
   const accountRouting = await accountRoutingPromise;
   return bounded.map((row) => {
     const threadRootNumber = row.thread_root_number ?? row.number;
@@ -251,7 +280,14 @@ export async function hydrateMessageReplies(
       row.reply_to_number ? replyMap.get(row.reply_to_number) ?? null : null,
       attachmentMap.get(row.number) ?? [],
       threadSummary && (threadSummary.reply_count > 0 || row.thread_root_number) ? threadSummary : null,
+      reactionMap.get(row.number) ?? [],
     );
+    for (const identity of [message.agent_identity, message.reply_to?.agent_identity]) {
+      if (identity && avatars.has(identity.agent_key)) identity.avatar = avatars.get(identity.agent_key);
+    }
+    if (row.source === "browser" && !row.publisher_agent_key) {
+      message.sender_profile = profileById.get(row.publisher_account_id ?? "") ?? null;
+    }
     return options?.accountId && options.accountAgentRouting
       ? { ...message, account_agent_routing: accountRouting.get(row.number) ?? null }
       : message;

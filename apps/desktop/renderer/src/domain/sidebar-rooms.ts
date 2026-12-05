@@ -1,9 +1,19 @@
+import { compareText } from "./formatters";
 import type {
   DesktopAccountRoomEntry,
   DesktopGitRoomInfo,
   DesktopRoomSnapshot,
 } from "../../../electron/ipc-types";
 import type { ProjectGroup, RoomEntry } from "../components/desktop/types";
+import { projectRoomName } from "./project-room-name";
+import { localPathBasename } from "./local-path";
+import { repositoryRoomName } from "../../../../../shared/project-room-name.mjs";
+import { isDeviceLocalRoomId } from "../../../../../shared/local-room-identity.mjs";
+
+/** Whether a sidebar row is a device-only room. `localOnly` is the app's answer (server-aware); without it the id prefix decides. */
+export function sidebarRoomIsLocalOnly(entry: Pick<RoomEntry, "roomIdentifier" | "localOnly" | "gitRoom">): boolean {
+  return (entry.localOnly ?? isDeviceLocalRoomId(entry.roomIdentifier)) || entry.gitRoom?.accessMode === "local";
+}
 
 export type RecentRootRoom = {
   identifier: string;
@@ -22,7 +32,7 @@ export function normalizeRoomIdentifier(value: string | null | undefined): strin
 }
 
 export function rootPathLabel(rootPath: string | null | undefined): string | null {
-  return rootPath?.split("/").filter(Boolean).pop() || null;
+  return localPathBasename(rootPath) || null;
 }
 
 export function rootRoomEntryId(roomIdentifier: string | null | undefined): string {
@@ -95,7 +105,10 @@ export function upsertRecentRootRoomSnapshot(input: {
     identifier,
     kind,
     rootPath,
-    displayName: input.displayName
+    displayName: kind === "project" || input.snapshot.room?.gitRoom || repositoryRoomName(identifier)
+      ? projectRoomName({ roomIdentifier: identifier, gitRoom: input.snapshot.room?.gitRoom, rootPath,
+        fallback: input.snapshot.room?.displayName || input.displayName })
+      : input.displayName
       || input.snapshot.room?.displayName
       || input.snapshot.room?.name
       || input.snapshot.roomIdentifier
@@ -136,7 +149,7 @@ export function resolveAccountRoomAliasIdentifier(
   return identifiers.size === 1 ? [...identifiers][0] || null : null;
 }
 
-function roomSnapshotAliases(snapshot: DesktopRoomSnapshot): Set<string> {
+export function roomSnapshotAliases(snapshot: DesktopRoomSnapshot): Set<string> {
   return new Set([
     snapshot.roomIdentifier,
     snapshot.access.roomIdentifier,
@@ -144,6 +157,8 @@ function roomSnapshotAliases(snapshot: DesktopRoomSnapshot): Set<string> {
     snapshot.room?.identifier,
     snapshot.room?.name,
     snapshot.room?.code,
+    snapshot.storage?.localRoom?.roomIdentifier,
+    snapshot.storage?.localRoom?.cloudRoomIdentifier,
   ]
     .map(normalizeRoomIdentifier)
     .filter((value): value is string => Boolean(value)));
@@ -156,11 +171,16 @@ export function buildSidebarProjectGroups(input: {
 }): ProjectGroup[] {
   const groups: ProjectGroup[] = [];
   const groupsByRoom = new Map<string, ProjectGroup>();
+  /** When the account first opened a room of each group; the list is ordered by it. */
+  const firstOpenedAt = new Map<ProjectGroup, number>();
   const currentRoomIdentifier = normalizeRoomIdentifier(input.currentParentRoom.roomIdentifier);
 
-  function upsertGroup(group: ProjectGroup): void {
+  function upsertGroup(group: ProjectGroup, accountRooms: readonly DesktopAccountRoomEntry[] = []): void {
     const identifiers = projectGroupLookupKeys(group);
     const existing = identifiers.map((identifier) => groupsByRoom.get(identifier)).find(Boolean);
+    const target = existing || group;
+    const opened = earliestFirstOpenedAt(accountRooms, firstOpenedAt.get(target));
+    if (opened !== undefined) firstOpenedAt.set(target, opened);
     if (!existing) {
       for (const identifier of identifiers) {
         groupsByRoom.set(identifier, group);
@@ -177,7 +197,10 @@ export function buildSidebarProjectGroups(input: {
     }
   }
 
+  const archivedFocusIds = new Set(input.accountRooms.flatMap(room => room.focusRooms)
+    .filter(room => room.archived).map(room => normalizeRoomIdentifier(room.roomIdentifier)));
   const currentFocusEntries = input.focusRooms
+    .filter(room => !archivedFocusIds.has(normalizeRoomIdentifier(room.identifier)))
     .filter(isOpenFocusRoom)
     .map((focusRoom) => desktopFocusRoomToEntry(focusRoom, input.currentParentRoom.roomIdentifier));
   const currentFocusLanes = partitionGitFocusEntries(currentFocusEntries);
@@ -199,7 +222,7 @@ export function buildSidebarProjectGroups(input: {
       repositoryKey,
       rooms,
       currentRoomIdentifier,
-    }));
+    }), rooms);
     for (const room of rooms) {
       groupedRoomIdentifiers.add(room.roomIdentifier);
     }
@@ -207,10 +230,10 @@ export function buildSidebarProjectGroups(input: {
 
   for (const accountRoom of input.accountRooms) {
     if (groupedRoomIdentifiers.has(accountRoom.roomIdentifier)) continue;
-    upsertGroup(accountRoomToGroup(accountRoom));
+    upsertGroup(accountRoomToGroup(accountRoom), [accountRoom]);
   }
 
-  return sortSidebarProjectGroups(groups);
+  return sortSidebarProjectGroups(groups, firstOpenedAt);
 }
 
 export function findSidebarRoomEntryByIdentifier(
@@ -498,8 +521,8 @@ function focusRoomLineage(
   };
 }
 
-export function isOpenFocusRoom(room: { focusStatus: "active" | "concluded" | null }): boolean {
-  return room.focusStatus !== "concluded";
+export function isOpenFocusRoom(room: { focusStatus: "active" | "concluded" | null; archived?: boolean }): boolean {
+  return !room.archived && room.focusStatus !== "concluded";
 }
 
 function accountRoomToEntry(room: DesktopAccountRoomEntry): RoomEntry {
@@ -509,7 +532,9 @@ function accountRoomToEntry(room: DesktopAccountRoomEntry): RoomEntry {
     type: "room",
     kind: "parent",
     roomIdentifier: room.roomIdentifier,
-    title: room.displayName,
+    title: room.gitRoom || repositoryRoomName(room.roomIdentifier)
+      ? projectRoomName({ roomIdentifier: room.roomIdentifier, gitRoom: room.gitRoom, fallback: room.displayName })
+      : room.displayName,
     meta: gitMeta?.meta || accountRoomMeta(room),
     sectionLabel: gitMeta ? "Git Room" : "Account room",
     headline: gitMeta?.headline || "Open this room from your account history.",
@@ -578,19 +603,47 @@ function compareGitAccountRooms(left: DesktopAccountRoomEntry, right: DesktopAcc
   const leftDefault = isDefaultGitRoom(left.gitRoom);
   const rightDefault = isDefaultGitRoom(right.gitRoom);
   if (leftDefault !== rightDefault) return leftDefault ? -1 : 1;
-  return gitRoomRefLabel(left.gitRoom).localeCompare(gitRoomRefLabel(right.gitRoom));
+  return compareText(gitRoomRefLabel(left.gitRoom), gitRoomRefLabel(right.gitRoom));
 }
 
-function sortSidebarProjectGroups(groups: ProjectGroup[]): ProjectGroup[] {
+/**
+ * Pinned groups first. Inside each section a group keeps one place: the group
+ * whose first room the account opened last is at the top. The order does not
+ * follow the open room or the room opened most recently, so a row does not
+ * move when a room is opened. A group with no such time (the open room before
+ * the account list has it) stays in front, in list order.
+ */
+function sortSidebarProjectGroups(
+  groups: ProjectGroup[],
+  firstOpenedAt: ReadonlyMap<ProjectGroup, number>,
+): ProjectGroup[] {
   return groups
-    .map((group, index) => ({ group, index }))
+    .map((group, index) => ({ group, index, opened: firstOpenedAt.get(group) }))
     .sort((left, right) => {
       if (left.group.parent.pinned !== right.group.parent.pinned) {
         return left.group.parent.pinned ? -1 : 1;
       }
+      if (left.opened !== right.opened) {
+        if (left.opened === undefined) return -1;
+        if (right.opened === undefined) return 1;
+        return right.opened - left.opened;
+      }
       return left.index - right.index;
     })
     .map(({ group }) => group);
+}
+
+/** The earliest first-opened time among a group's account rooms and the time it already has. */
+function earliestFirstOpenedAt(
+  rooms: readonly DesktopAccountRoomEntry[],
+  known: number | undefined,
+): number | undefined {
+  let earliest = known;
+  for (const room of rooms) {
+    const opened = room.firstOpenedAt ? Date.parse(room.firstOpenedAt) : Number.NaN;
+    if (Number.isFinite(opened) && (earliest === undefined || opened < earliest)) earliest = opened;
+  }
+  return earliest;
 }
 
 function accountRoomMeta(room: DesktopAccountRoomEntry): string {

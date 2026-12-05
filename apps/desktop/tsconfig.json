@@ -10,11 +10,19 @@
     "esModuleInterop": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["vite/client"],
-    "paths": { "vue": ["./node_modules/vue"] }
+    "paths": {
+      "vue": ["./node_modules/vue"],
+      "dompurify": ["./node_modules/dompurify"],
+      "marked": ["./node_modules/marked"],
+      "highlight.js": ["./node_modules/highlight.js"],
+      "highlight.js/*": ["./node_modules/highlight.js/*"]
+    }
   },
   "include": [
     "demos/board/**/*.ts",
     "demos/board/**/*.vue",
+    "demos/message-viewport/**/*.ts",
+    "demos/message-viewport/**/*.vue",
     "renderer/src/**/*.ts",
     "renderer/src/**/*.d.ts",
     "renderer/src/**/*.tsx",

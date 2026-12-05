@@ -1,9 +1,12 @@
 <template>
   <section
     class="private-messages"
-    :class="{ 'chat-open': selectedId || composing }"
+    :class="{ 'chat-open': selectedId || composing, 'has-navigation': $slots.navigation }"
     aria-label="Private messages"
   >
+    <div v-if="$slots.navigation" class="conversation-navigation">
+      <slot name="navigation" />
+    </div>
     <aside class="conversation-list" aria-label="Conversations">
       <header class="conversation-list-heading">
         <h1>Messages</h1>
@@ -500,6 +503,10 @@ import type {
   ConversationMessage,
   ConversationPerson,
 } from "../conversation-contracts.mjs";
+import {
+  newIncomingConversationMessages,
+  type IncomingConversationMessage,
+} from "../conversation-alerts.mjs";
 import ChatIcon from "./ConversationIcon.vue";
 
 const props = withDefaults(
@@ -512,7 +519,11 @@ const props = withDefaults(
   }>(),
   { active: true, openConversationId: null, openConversationNonce: 0 },
 );
-const emit = defineEmits<{ unread: [count: number] }>();
+const emit = defineEmits<{
+  unread: [count: number];
+  /** A new private message from someone else that the person is not looking at; the app decides how to alert. */
+  incoming: [incoming: IncomingConversationMessage];
+}>();
 const chats = ref<Conversation[]>([]),
   selectedId = ref<string | null>(null),
   messages = ref<ConversationMessage[]>([]);
@@ -545,6 +556,8 @@ const outbox = ref<
     { text: string; id: string; failed: boolean; acknowledgedNumber?: number }
   >
 >({});
+// The last list the alerts compared against; null until the first list loads.
+let alertedList: Conversation[] | null = null;
 let alive = true,
   version = "0",
   refreshGeneration = 0,
@@ -608,7 +621,7 @@ const timeLabel = (at: string) =>
 const errorText = (error: unknown) =>
   error instanceof Error
     ? error.message.replace(
-        /^Error invoking remote method '[^']+': (?:Error: )?/,
+        /^Error invoking remote method '[^']+': (?:Error: |DesktopIpcError\[[^\]]*\]: )?/,
         "",
       )
     : "Something went wrong. Try again.";
@@ -618,8 +631,13 @@ async function refresh() {
   try {
     const result = await props.api.list();
     if (!alive || generation !== refreshGeneration) return;
+    const incoming = newIncomingConversationMessages(alertedList, result.conversations, props.accountId);
+    alertedList = result.conversations;
     chats.value = result.conversations;
     version = result.version;
+    for (const item of incoming) {
+      if (!isOpenInFront(item.conversation.id)) emit("incoming", item);
+    }
     connectionError.value = "";
     emit(
       "unread",
@@ -634,6 +652,14 @@ async function refresh() {
   } finally {
     if (alive) loading.value = false;
   }
+}
+function isOpenInFront(id: string) {
+  return (
+    props.active &&
+    selectedId.value === id &&
+    document.visibilityState === "visible" &&
+    document.hasFocus()
+  );
 }
 async function watchChanges() {
   let failures = 0;

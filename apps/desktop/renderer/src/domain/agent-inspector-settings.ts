@@ -1,13 +1,13 @@
 import type {
-  DesktopAgentProvider,
   DesktopManagedAgentEffort,
   DesktopSupervisorAgentConfiguration,
   DesktopSupervisorRoomMove,
 } from "../../../electron/ipc-types";
+import { errorTextForMatching } from "./user-visible-error";
 
 export type AgentInspectorConfigurationDraft = Pick<
   DesktopSupervisorAgentConfiguration,
-  "model" | "reasoningEffort" | "charter" | "permissionProfileId"
+  "model" | "reasoningEffort" | "charter" | "permissionProfileId" | "imageInput"
 >;
 
 export type AgentInspectorConfigurationResource = {
@@ -121,7 +121,7 @@ export function supervisorGenerationIsCurrent(previousGeneration: number | null,
 }
 
 export function isStaleDaemonGenerationError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error ?? "");
+  const message = errorTextForMatching(error);
   return /stale daemon generation|stale or invalid|changed generation/i.test(message);
 }
 
@@ -131,11 +131,83 @@ export function configurationDraft(configuration: DesktopSupervisorAgentConfigur
     reasoningEffort: configuration.reasoningEffort,
     charter: configuration.charter,
     permissionProfileId: configuration.permissionProfileId,
+    ...(configuration.imageInput === undefined ? {} : { imageInput: configuration.imageInput }),
   };
 }
 
+/**
+ * A short label for lists and headers: the owner saved another access level
+ * that the running agent does not have yet. The title says when it will: an
+ * agent that gets its messages from LetAgents switches when its turn ends.
+ */
+export function permissionPendingBadge(deliveryMode?: string): { label: string; title: string } {
+  return {
+    label: "Settings pending",
+    title: deliveryMode === "daemon_inbox"
+      ? "You changed this agent's access level. It applies when the current turn ends, or when the agent restarts."
+      : "You changed this agent's access level. It applies the next time the agent starts.",
+  };
+}
+
+/**
+ * What the Permissions section says about when a choice reaches the agent. An
+ * agent that gets its messages from LetAgents switches as soon as it is idle,
+ * and a turn that is running is not stopped. Any other agent switches when it
+ * starts again.
+ */
+export function permissionTimingNote(deliveryMode: string | undefined, pending = false): string {
+  const live = deliveryMode === "daemon_inbox";
+  if (pending) {
+    return live
+      ? "Your new access level is saved. The agent switches to it when its current turn ends, or when it restarts."
+      : "Your new access level is saved. The agent gets it the next time it starts.";
+  }
+  return live
+    ? "Choose what the agent can access. A new level applies as soon as the agent is idle. A turn that is running is not stopped."
+    : "Choose what the agent can access the next time it starts.";
+}
+
+/**
+ * Only an Open Model agent asks: its model is whatever the owner set, and a
+ * model that cannot read images gets an error text in each image's place.
+ */
+export const IMAGE_INPUT_TITLE = "This model can read images";
+export const IMAGE_INPUT_DESCRIPTION = "When this is on, the agent gets the images that people attach to the message that wakes it. Turn it on only if your model accepts image input. It applies the next time the agent starts.";
+
 export function configurationHasRuntimeLag(configuration: DesktopSupervisorAgentConfiguration | null): boolean {
   return Boolean(configuration && configuration.runtimeConfigurationRevision < configuration.configRevision);
+}
+
+/**
+ * What changes when the daemon replaces or restarts an agent's runtime. The
+ * entry does not carry configuration revisions, so an open Settings panel
+ * re-reads its saved configuration when this value changes while it still
+ * shows a runtime lag.
+ */
+export function agentInspectorRuntimeSignature(entry: {
+  observedState: string;
+  runtimeGenerationId?: string | null;
+  executionGenerationId: string | null;
+  providerPid: number | null;
+  permissionPending?: true;
+}): string {
+  return JSON.stringify([entry.observedState, entry.runtimeGenerationId ?? null,
+    entry.executionGenerationId, entry.providerPid, entry.permissionPending ?? false]);
+}
+
+/**
+ * Take the runtime revision from a fresh read without touching the draft. A
+ * read that shows another saved revision belongs to the conflict flow, not here.
+ */
+export function settleConfigurationRuntimeRefresh(
+  resource: AgentInspectorConfigurationResource,
+  fresh: DesktopSupervisorAgentConfiguration,
+): AgentInspectorConfigurationResource {
+  const current = resource.configuration;
+  if (resource.status !== "ready" || !current || current.entryId !== fresh.entryId
+    || current.daemonGeneration !== fresh.daemonGeneration || current.configRevision !== fresh.configRevision
+    || current.runtimeConfigurationRevision === fresh.runtimeConfigurationRevision) return resource;
+  return { ...resource, configuration: { ...current, runtimeConfigurationRevision: fresh.runtimeConfigurationRevision } };
 }
 
 export function snapshotConfigurationApply(
@@ -169,15 +241,23 @@ export function settleConfigurationAlreadyApplied(
   };
 }
 
-export function agentInspectorProvider(
-  providers: readonly DesktopAgentProvider[],
-  configuration: DesktopSupervisorAgentConfiguration | null,
-): DesktopAgentProvider | null {
-  return providers.find((provider) => provider.id === configuration?.provider) ?? null;
+export function agentInspectorProviderSupportsEffort(providerId: string | null | undefined): boolean {
+  return providerId === "codex" || providerId === "claude-code" || providerId === "antigravity";
 }
 
-export function agentInspectorProviderSupportsEffort(providerId: string | null | undefined): boolean {
-  return providerId === "codex";
+/**
+ * The effort choices the inspector offers. An Antigravity model lists its own
+ * thinking levels (`supportedEfforts`); one that lists none takes no effort.
+ * The saved effort stays listed so it can be seen and changed.
+ */
+export function inspectorEffortChoices(
+  providerId: string | null | undefined,
+  model: { supportedEfforts?: readonly string[] } | null | undefined,
+  savedEffort: string | null | undefined,
+): Array<{ value: "" | DesktopManagedAgentEffort; label: string }> {
+  if (providerId !== "antigravity") return inspectorEffortOptions;
+  const supported = new Set(model?.supportedEfforts ?? []);
+  return inspectorEffortOptions.filter((option) => option.value === "" || supported.has(option.value) || option.value === savedEffort);
 }
 
 export function roomMovePresentation(move: DesktopSupervisorRoomMove): { label: string; detail: string; terminal: boolean } {

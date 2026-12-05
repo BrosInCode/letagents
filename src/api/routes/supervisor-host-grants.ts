@@ -9,7 +9,9 @@ import {
   getGitHubAppInstallationById,
   getGitHubAppRepositoryByRoomId,
   isWorkerDisplayNameExhaustedError,
+  getGitRoomBindingForRoom,
   getProjectById,
+  getRoomPeopleNamesHeldFromAgent,
   getSupervisorGrantOwnerAccount,
   getSupervisorHostGrantById,
   getSupervisorRoomAgentSession,
@@ -34,11 +36,17 @@ import { resolveSupervisedWorkerDisplayName } from "../rooms/agent-display-name-
 import { isActiveWorkerActorLabelConflict } from "./rooms/presence/helpers.js";
 import { getAgentSessionBearerTtlMs, isAgentSessionBearerFeatureEnabled, isSupervisorHostGrantFeatureEnabled } from "../../shared/agent-session-bearer.js";
 import { isRentalSupervisorGrantActive } from "../rental/session-launch.js";
+import { askIdFromGrantScope, isAskGrantActive } from "../agent-asks/store.js";
+import { accountKnowledgeActor, closeRequestsOfRetiredAgent } from "../rooms/attention-answers.js";
 import {
-  resolveProjectRepoAccessTarget,
+  classifyRoomAccess,
+  decideRoomRead,
+  getProjectAccessRoomId,
   resolveRepoRoomAccessDecision,
-  type RepoRoomAccessDecision,
-} from "../rooms/access.js";
+  type RoomAccessTarget,
+  type RoomReadDecision,
+} from "../rooms/access-decision.js";
+import type { RepoRoomAccessDecision } from "../github/repo-access.js";
 import type { SupervisorGrantOwnerAccount } from "../db/supervisor-grant-revocation.js";
 
 const MAX_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -62,6 +70,7 @@ export type RoomResolverDeps = {
     options?: { freshCollaboratorCheck?: boolean; throwOnIndeterminate?: boolean },
   ): Promise<boolean>;
   getProjectById?(roomId: string): Promise<Project | null | undefined>;
+  /** The repository a room is decided by (null: a membership room). Defaults to the access decision's classification. */
   resolveProjectRepoAccessTarget?(project: Project): Promise<{
     roomName: string;
     repoRoomName: string;
@@ -160,37 +169,69 @@ export async function requireSupervisorGrantRoomAccess(
   deps: RoomResolverDeps,
   policy: SupervisorGrantAccessPolicy,
 ): Promise<boolean> {
-  if (grant.rental_session_id || policy.kind === "none") return true;
+  // Rental and ask grants are authorized by their own session, not by the
+  // owner's own room access: a giver need not be a member of the room.
+  if (grant.rental_session_id || askIdFromGrantScope(grant.scope_key) || policy.kind === "none") return true;
   const loadOwner = deps.getSupervisorGrantOwnerAccount ?? getSupervisorGrantOwnerAccount;
   const revokeAuthority = deps.revokeSupervisorGrantAuthority ?? revokeSupervisorGrantAuthority;
   const findProject = deps.getProjectById ?? getProjectById;
-  const resolveTarget = deps.resolveProjectRepoAccessTarget ?? resolveProjectRepoAccessTarget;
   const resolveAccess = deps.resolveRepoRoomAccessDecision ?? resolveRepoRoomAccessDecision;
+  const decisionDeps = {
+    getGitRoomBindingForRoom,
+    resolveRepoRoomAccessDecision: resolveAccess as typeof resolveRepoRoomAccessDecision,
+  };
+  const classify = async (project: Project): Promise<RoomAccessTarget> => {
+    if (!deps.resolveProjectRepoAccessTarget) return classifyRoomAccess(project);
+    const repo = await deps.resolveProjectRepoAccessTarget(project);
+    const accessRoomId = getProjectAccessRoomId(project);
+    return repo ? { kind: "repo", accessRoomId, binding: null, ...repo } : { kind: "membership", accessRoomId };
+  };
   const findAppRepository = deps.getGitHubAppRepositoryByRoomId ?? getGitHubAppRepositoryByRoomId;
   const findAppInstallation = deps.getGitHubAppInstallationById ?? getGitHubAppInstallationById;
   const requestedRoomIds = await policyRoomIds(grant, res, policy);
   if (!requestedRoomIds) return false;
 
-  const accessTargets = new Map<string, { repoRoomName: string; roomName: string }>();
+  type RepoTarget = Extract<RoomAccessTarget, { kind: "repo" }>;
+  const accessTargets = new Map<string, { project: Project; target: RepoTarget }>();
   for (const allowedRoomId of requestedRoomIds) {
     const canonicalRoomId = await deps.resolveCanonicalRoomRequestId(allowedRoomId);
     const project = await findProject(canonicalRoomId);
     if (!project) return respondSupervisorScopeStale(res, allowedRoomId);
-    const target = await resolveTarget(project);
-    if (!target) continue;
-    accessTargets.set(target.repoRoomName.toLowerCase(), target);
+    const target = await classify(project);
+    if (target.kind === "membership") {
+      // A room without a repository: the grant owner must still be a member.
+      // The call is refused and the grant is kept (it is not revoked); a call
+      // that names every room of the grant, such as renew, is refused until
+      // the host asks for a grant without this room. The owner's agents here
+      // already ended when the owner was removed.
+      const membership = await decideRoomRead({
+        project,
+        target,
+        principal: { kind: "account", accountId: grant.owner_account_id },
+      }, decisionDeps);
+      if (membership.kind !== "allow") {
+        res.status(403).json({
+          error: "The supervisor grant owner is not a member of this room.",
+          code: "SUPERVISOR_ROOM_MEMBERSHIP_REQUIRED",
+          room_id: project.id,
+        });
+        return false;
+      }
+      continue;
+    }
+    accessTargets.set(target.repoRoomName.toLowerCase(), { project, target });
   }
   if (accessTargets.size === 0) return true;
 
   const now = Date.now();
-  const pendingTargets = [...accessTargets.values()].filter((target) =>
+  const pendingTargets = [...accessTargets.values()].filter(({ target }) =>
     (supervisorAccessRevalidationCache.get(accessRevalidationCacheKey(grant, target.repoRoomName)) ?? 0) <= now
   );
   if (pendingTargets.length === 0) return true;
 
   // App removal/suspension is a definitive, independent authority loss and
   // remains enforceable even when the owner's personal OAuth credential is down.
-  for (const target of pendingTargets) {
+  for (const { target } of pendingTargets) {
     const appRepository = await findAppRepository(target.roomName);
     if (!appRepository) continue;
     const installation = await findAppInstallation(appRepository.installation_id);
@@ -210,21 +251,24 @@ export async function requireSupervisorGrantRoomAccess(
     return respondSupervisorAccessRetry(res, "A live GitHub owner credential is required to revalidate this supervisor grant.");
   }
 
-  let decisions: Array<{ target: { repoRoomName: string; roomName: string }; decision: RepoRoomAccessDecision }>;
+  let decisions: Array<{ target: RepoTarget; decision: RoomReadDecision }>;
   try {
-    decisions = await Promise.all(pendingTargets.map(async (target) => ({
+    decisions = await Promise.all(pendingTargets.map(async ({ project, target }) => ({
       target,
-      decision: await resolveAccess({
-        roomName: target.repoRoomName,
-        sessionAccount: owner,
-        freshCollaboratorCheck: true,
-        throwOnIndeterminate: true,
-      }),
+      // Revalidation: any unanswered GitHub check throws, so doubt never revokes.
+      decision: await decideRoomRead({
+        project,
+        target,
+        principal: { kind: "person", account: owner },
+        freshness: "fresh",
+        outage: "revalidation",
+      }, decisionDeps),
     })));
   } catch {
     return respondSupervisorAccessRetry(res, "GitHub access could not be revalidated; retry after the provider recovers.");
   }
 
+  let unsupportedProviderTarget: { repoRoomName: string } | null = null;
   for (const { target, decision } of decisions) {
     if (decision.kind === "allow") {
       supervisorAccessRevalidationCache.set(
@@ -232,6 +276,17 @@ export async function requireSupervisorGrantRoomAccess(
         Date.now() + SUPERVISOR_ACCESS_REVALIDATION_TTL_MS,
       );
       continue;
+    }
+    if (decision.repo?.kind === "unsupported_repo_provider") {
+      // The owner did not lose access: no account can open a repo room on this
+      // host. Refuse this call for that room below, but keep the grant and its
+      // worker sessions. A real loss of access on another room still revokes.
+      unsupportedProviderTarget ??= target;
+      continue;
+    }
+    if (decision.kind === "indeterminate") {
+      // Unreachable under the revalidation policy (it throws); never revoke on doubt.
+      return respondSupervisorAccessRetry(res, "GitHub access could not be revalidated; retry after the provider recovers.");
     }
     await revokeAuthority({
       grant_id: grant.grant_id,
@@ -242,6 +297,14 @@ export async function requireSupervisorGrantRoomAccess(
       error: "The supervisor grant owner no longer has access to an authorized Git Room.",
       code: "SUPERVISOR_GIT_ROOM_ACCESS_REVOKED",
       room_id: target.repoRoomName,
+    });
+    return false;
+  }
+  if (unsupportedProviderTarget) {
+    res.status(403).json({
+      error: "Repo rooms are supported for github.com repositories only",
+      code: "UNSUPPORTED_REPO_PROVIDER",
+      room_id: unsupportedProviderTarget.repoRoomName,
     });
     return false;
   }
@@ -288,6 +351,11 @@ export async function requireCurrentSupervisorGrant(
     hostId: current.host_id,
   }))) {
     res.status(409).json({ error: "Rental supervisor authority is no longer active." });
+    return null;
+  }
+  const askId = askIdFromGrantScope(current.scope_key);
+  if (askId && !(await isAskGrantActive({ askId, ownerAccountId: current.owner_account_id, grantId: current.grant_id }))) {
+    res.status(409).json({ error: "This agent's ask has ended." });
     return null;
   }
   if (!(await requireSupervisorGrantRoomAccess(current, res, deps, accessPolicy))) return null;
@@ -457,6 +525,10 @@ export function registerSupervisorHostGrantRoutes(app: Express, deps: RoomResolv
       // name is reassigned rather than refused: a worker must never fail to
       // start because of what it is called.
       const lostNames: string[] = [];
+      // People's names are held unless the agent asks for the name it
+      // already has here. Read before the mint's transaction, which must
+      // stay short.
+      const peopleNames = await getRoomPeopleNamesHeldFromAgent(roomId, agent.canonical_key, requestedDisplayName);
       for (let attempt = 0; ; attempt += 1) {
         let resolved: { display_name: string; reassigned: boolean } | null = null;
         try {
@@ -481,7 +553,7 @@ export function registerSupervisorHostGrantRoutes(app: Express, deps: RoomResolv
                 agent_key: agent.canonical_key,
                 agent_instance_id: agentInstanceId,
                 holders,
-                additionally_held: lostNames,
+                additionally_held: [...lostNames, ...peopleNames],
               });
               return resolved && {
                 display_name: resolved.display_name,
@@ -499,6 +571,12 @@ export function registerSupervisorHostGrantRoutes(app: Express, deps: RoomResolv
             worker_bearer_expires_at: created.bearer.expires_at,
             worker_bearer_generation: created.bearer.generation,
             worker_bearer_capabilities: created.bearer.capabilities,
+            // Said only when there is something to say, as registration does.
+            ...(created.adopted_task_leases.length > 0 ? {
+              adopted_task_leases: created.adopted_task_leases.map((lease) => ({
+                lease_id: lease.lease_id, task_id: lease.task_id, kind: lease.kind,
+              })),
+            } : {}),
           });
           return;
         } catch (error) {
@@ -580,15 +658,25 @@ export function registerSupervisorHostGrantRoutes(app: Express, deps: RoomResolv
       res.status(403).json({ error: "Grant does not authorize that worker session." });
       return;
     }
+    const body = (req.body ?? {}) as { retired?: unknown; restarting?: unknown };
     let ended;
     try {
       ended = await endRoomAgentSession({
         session_id: sessionId, owner_account_id: grant.owner_account_id,
         supervisor_grant_id: grant.grant_id, supervisor_grant_fence: fence(grant),
+        // The daemon restarts the agent in this room: the turn it shared there stays.
+        restarting: body.restarting === true && body.retired !== true,
       });
     } catch (error) {
       if (respondToStaleSupervisorGrantFence(res, error)) return;
       throw error;
+    }
+    // The owner retired this agent from the desktop: it will not read answers
+    // to its open requests, so they are closed for the owner. A move or a
+    // credential rotation ends a session without `retired` and keeps them.
+    if (ended && body.retired === true && !grant.rental_session_id) {
+      const owner = await accountKnowledgeActor(grant.owner_account_id).catch(() => null);
+      if (owner) await closeRequestsOfRetiredAgent({ room_id: session.room_id, agent_key: session.agent_key, session_id: session.session_id, person: owner });
     }
     res.json(ended);
   });

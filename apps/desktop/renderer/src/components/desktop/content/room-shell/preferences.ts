@@ -1,3 +1,5 @@
+import { ref } from "vue";
+
 export function readSoundEnabled(): boolean {
   try {
     return window.localStorage.getItem("letagents-desktop:sound") !== "off";
@@ -6,16 +8,34 @@ export function readSoundEnabled(): boolean {
   }
 }
 
+export const notificationsPreferenceRevision = ref(0);
+
+/**
+ * The app's last known "Desktop notifications" switch, used until the main
+ * process answers. Notifications are on until the person turns them off.
+ */
 export function readNotificationsEnabled(): boolean {
+  void notificationsPreferenceRevision.value;
   try {
-    return window.localStorage.getItem("letagents-desktop:notifications") === "on";
+    return window.localStorage.getItem("letagents-desktop:notifications") !== "off";
   } catch {
-    return false;
+    return true;
   }
 }
 
+export function writeNotificationsEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem("letagents-desktop:notifications", enabled ? "on" : "off");
+  } catch {
+    // Local preference persistence is best-effort.
+  }
+  notificationsPreferenceRevision.value += 1;
+}
+
+// Unread counts must be recomputed when chat visibility changes.
+export const githubEventsVisibilityRevision = ref(0);
+
 const githubEventsVisibilityStorageKey = "letagents-desktop:github-events-inline-visible";
-const environmentPanelOpenStorageKey = "letagents-desktop:environment-panel-open";
 
 export function readGitHubEventsVisible(roomIdentifier: string | null | undefined): boolean {
   const key = roomPreferenceKey(roomIdentifier);
@@ -36,30 +56,7 @@ export function rememberGitHubEventsVisible(roomIdentifier: string | null | unde
     const preferences = readBooleanPreferenceMap(githubEventsVisibilityStorageKey);
     preferences[key] = visible;
     window.localStorage.setItem(githubEventsVisibilityStorageKey, JSON.stringify(preferences));
-  } catch {
-    // Local preference persistence is best-effort.
-  }
-}
-
-export function readEnvironmentPanelOpen(roomIdentifier: string | null | undefined): boolean {
-  const key = roomPreferenceKey(roomIdentifier);
-  if (!key) return false;
-  try {
-    const preferences = readBooleanPreferenceMap(environmentPanelOpenStorageKey);
-    const storedValue = preferences[key];
-    return typeof storedValue === "boolean" ? storedValue : false;
-  } catch {
-    return false;
-  }
-}
-
-export function rememberEnvironmentPanelOpen(roomIdentifier: string | null | undefined, open: boolean): void {
-  const key = roomPreferenceKey(roomIdentifier);
-  if (!key) return;
-  try {
-    const preferences = readBooleanPreferenceMap(environmentPanelOpenStorageKey);
-    preferences[key] = open;
-    window.localStorage.setItem(environmentPanelOpenStorageKey, JSON.stringify(preferences));
+    githubEventsVisibilityRevision.value += 1;
   } catch {
     // Local preference persistence is best-effort.
   }

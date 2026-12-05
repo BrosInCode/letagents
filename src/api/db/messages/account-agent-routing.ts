@@ -7,13 +7,14 @@ import {
 } from "../../../shared/activation-routing.js";
 import { db } from "../client.js";
 import {
+  jev_routing_jobs,
   message_agent_receipts,
   messages,
   room_agent_sessions,
   task_leases,
 } from "../schema.js";
 import type { MessageAccountAgentRouting, MessageRow } from "../types.js";
-import { RequestValidationError } from "../../validation-error.js";
+import { MessageRoutingPendingError, RequestValidationError } from "../../validation-error.js";
 import { parseScopedId } from "../utils.js";
 import { getGlobalMessageThreadRoutingMembers } from "./thread-routing-membership.js";
 
@@ -56,7 +57,7 @@ export type BoundedActiveWorkLeaseOwner = {
 };
 
 // The account×message pair budget is the real public batch bound. PostgreSQL
-// receives the account set as one JSON recordset so global legacy authority is
+// receives the account set as one array parameter so global legacy authority is
 // resolved once rather than once per arbitrary 1,000-account transport chunk.
 export const MAX_ACCOUNT_ROUTING_ACCOUNTS = 100_000;
 export const MAX_ACCOUNT_ROUTING_PAIRS = 100_000;
@@ -159,6 +160,65 @@ export async function getBoundedActiveWorkLeaseOwners(
      LIMIT 2
   `);
   return result.rows;
+}
+
+/**
+ * A human can move an answered top-level question into its first thread.
+ * Only its captured recipients may follow; names and today's room population
+ * cannot expand that audience. Check the persisted follow-up too, including
+ * visibility set by a transactional creation hook. This does not change
+ * thread membership.
+ */
+export async function getHumanThreadRootRecipientOwners(
+  executor: Pick<AccountAgentRoutingExecutor, "execute">,
+  roomId: string,
+  rootNumber: number,
+  followUpNumber: number,
+  currentAgentKeys: readonly string[],
+): Promise<ReadonlyMap<string, string>> {
+  if (!currentAgentKeys.length) return new Map();
+  if (currentAgentKeys.length > MAX_ACCOUNT_ROUTING_TARGETS) {
+    throw new RequestValidationError("Thread recipient lookup exceeds the routing bound.");
+  }
+  const result = await executor.execute<{
+    agent_key: string | null; owner_account_id: string | null; routing_pending: boolean | null;
+  }>(sql`
+    SELECT receipt.agent_key, captured.owner_account_id,
+           (job.state <> 'completed' AND job.plan->>'mode' = 'active') AS routing_pending
+      FROM ${messages} AS root
+      JOIN ${messages} AS follow_up
+        ON follow_up.room_id = root.room_id AND follow_up.number = ${followUpNumber}
+          AND follow_up.visibility IS NULL AND follow_up.rental_session_id IS NULL
+      LEFT JOIN ${jev_routing_jobs} AS job
+        ON job.room_id = root.room_id AND job.message_number = root.number
+      LEFT JOIN ${message_agent_receipts} AS receipt
+        ON receipt.message_room_id = root.room_id AND receipt.message_number = root.number
+          AND receipt.room_id = root.room_id
+          AND receipt.agent_key IN (
+            SELECT value FROM jsonb_array_elements_text(${JSON.stringify(currentAgentKeys)}::jsonb)
+          )
+      LEFT JOIN ${room_agent_sessions} AS captured
+        ON captured.session_id = receipt.agent_session_id
+          AND captured.room_id = receipt.room_id AND captured.agent_key = receipt.agent_key
+          AND captured.session_kind = 'worker'
+     WHERE root.room_id = ${roomId} AND root.number = ${rootNumber}
+       AND root.source = 'browser' AND root.publisher_account_id IS NOT NULL
+       AND root.publisher_agent_key IS NULL AND root.thread_root_number IS NULL
+       AND (root.agent_prompt_kind IS DISTINCT FROM 'auto' OR BTRIM(root.text) <> '')
+       AND root.visibility IS NULL AND root.rental_session_id IS NULL
+     LIMIT ${currentAgentKeys.length + 1}
+  `);
+  if (result.rows.some(row => row.routing_pending)) throw new MessageRoutingPendingError();
+  const owners = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const row of result.rows) {
+    if (!row.agent_key || !row.owner_account_id || ambiguous.has(row.agent_key)) continue;
+    if (owners.has(row.agent_key) && owners.get(row.agent_key) !== row.owner_account_id) {
+      owners.delete(row.agent_key);
+      ambiguous.add(row.agent_key);
+    } else owners.set(row.agent_key, row.owner_account_id);
+  }
+  return owners;
 }
 
 /** Bounded send-time conversation focus, derived solely from captured receipts. */
@@ -318,6 +378,20 @@ export async function getMessageAccountAgentRoutings(
     .filter((row) => row.routing_snapshot_version !== null)
     .map((row) => row.number);
   if (snapshotNumbers.length > 0) {
+    // No step of this read depends on the planner's row estimates. When they
+    // were too low (a new room, a large broadcast, tables without statistics),
+    // joins in the earlier forms ran as nested loops that read a room's
+    // sessions once per receipt.
+    //  - The page's receipts come from one pass over the message index.
+    //  - Each receipt finds its session by primary key. OFFSET 0 keeps the
+    //    other session conditions out of that lookup, so no wider index can
+    //    take the key's place.
+    //  - The message and account lists are array parameters, which PostgreSQL
+    //    searches by index or by hash. The hash needs the list as a constant
+    //    at planning time, which an unnamed statement gives (db.execute). A
+    //    named prepared statement can lose it and search value by value.
+    //  - Live successors and prior speakers are lookup tables. Each is built
+    //    in one pass, and only when a row asks for it.
     const receipts = await executor.execute<{
       account_id: string;
       message_number: number;
@@ -325,62 +399,98 @@ export async function getMessageAccountAgentRoutings(
       agent_session_id: string;
       activation_reason: string;
       successor_agent_session_id: string | null;
+      turn_position: number | null;
+      turn_count: number | null;
+      prior_speakers: string[] | null;
+      hold_release_reason: string | null;
     }>(sql`
-      WITH requested_account AS (
-        SELECT value.account_id
-          FROM jsonb_to_recordset(${JSON.stringify(accountIds.map((account_id) => ({ account_id })))}::jsonb)
-            AS value(account_id text)
-      ), input_message AS (
-        SELECT value.message_number
-          FROM jsonb_to_recordset(${JSON.stringify(snapshotNumbers.map((message_number) => ({ message_number })))}::jsonb)
-            AS value(message_number integer)
-      ), owned_receipt AS (
-        SELECT captured.owner_account_id AS account_id,
-               receipt.message_number,
-               receipt.agent_key,
-               receipt.agent_session_id,
-               receipt.activation_reason,
-               captured.ended_at
-          FROM ${message_agent_receipts} AS receipt
-          JOIN input_message ON input_message.message_number = receipt.message_number
-          JOIN ${room_agent_sessions} AS captured
-            ON captured.session_id = receipt.agent_session_id
-           AND captured.room_id = receipt.room_id
-           AND captured.agent_key = receipt.agent_key
-          JOIN requested_account ON requested_account.account_id = captured.owner_account_id
-         WHERE receipt.message_room_id = ${roomId}
-           AND captured.session_kind = 'worker'
-      ), receipt_key AS (
-        SELECT DISTINCT owned_receipt.account_id, owned_receipt.agent_key
-          FROM owned_receipt
-         WHERE owned_receipt.ended_at IS NOT NULL
-      ), unique_live_successor AS (
-        SELECT receipt_key.account_id,
-               active.agent_key,
-               CASE WHEN COUNT(*) = 1
-                      AND MIN(active.owner_account_id) = receipt_key.account_id
-                      AND MAX(active.owner_account_id) = receipt_key.account_id
-                      THEN MIN(active.session_id)
-                    ELSE NULL END AS agent_session_id
-          FROM receipt_key
-          JOIN ${room_agent_sessions} AS active ON active.agent_key = receipt_key.agent_key
-         WHERE active.room_id = ${roomId}
-           AND active.session_kind = 'worker'
-           AND active.ended_at IS NULL
-         GROUP BY receipt_key.account_id, active.agent_key
+      WITH live_successor AS (
+        -- agent key -> owner account -> session, for each agent key with
+        -- exactly one live worker session in the room. A receipt whose
+        -- session ended may pass to that session, if the same account owns it.
+        SELECT jsonb_object_agg(
+                 one.agent_key,
+                 jsonb_build_object(one.owner_account_id, one.session_id)
+               ) AS by_agent_key
+          FROM (
+            -- Byte order, so a sorted grouping does not pay for the locale.
+            SELECT active.agent_key COLLATE "C" AS agent_key,
+                   MIN(active.owner_account_id) AS owner_account_id,
+                   MIN(active.session_id) AS session_id
+              FROM ${room_agent_sessions} AS active
+             WHERE active.room_id = ${roomId}
+               AND active.session_kind = 'worker'
+               AND active.ended_at IS NULL
+             GROUP BY active.agent_key COLLATE "C"
+            HAVING COUNT(*) = 1
+          ) AS one
+      ), prior_speaker AS (
+        -- 'message:position' -> the agents that already answered before that
+        -- position, in turn order. This reads the page's receipts once more
+        -- and keeps the sequenced ones (at most MAX_SEQUENTIAL_REPLY_AGENTS
+        -- for each plan of a message).
+        SELECT jsonb_object_agg(
+                 turn.message_number || ':' || turn.turn_position,
+                 turn.speakers
+               ) AS by_turn
+          FROM (
+            SELECT sequenced.message_number,
+                   sequenced.turn_position,
+                   COALESCE(
+                     jsonb_agg(sequenced.actor_label)
+                       FILTER (WHERE sequenced.receipt_state = 'replied')
+                       OVER (
+                         PARTITION BY sequenced.message_number
+                         ORDER BY sequenced.turn_position
+                         RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                       ),
+                     '[]'::jsonb
+                   ) AS speakers
+              FROM ${message_agent_receipts} AS sequenced
+             WHERE sequenced.message_room_id = ${roomId}
+               AND sequenced.message_number = ANY(${sql.param(snapshotNumbers)}::int[])
+               AND sequenced.turn_position IS NOT NULL
+          ) AS turn
       )
-      SELECT owned_receipt.account_id,
-             owned_receipt.message_number,
-             owned_receipt.agent_key,
-             owned_receipt.agent_session_id,
-             owned_receipt.activation_reason,
-             CASE WHEN owned_receipt.ended_at IS NOT NULL
-                    THEN unique_live_successor.agent_session_id
-                  ELSE NULL END AS successor_agent_session_id
-        FROM owned_receipt
-        LEFT JOIN unique_live_successor
-          ON unique_live_successor.account_id = owned_receipt.account_id
-         AND unique_live_successor.agent_key = owned_receipt.agent_key
+      SELECT captured.owner_account_id AS account_id,
+             receipt.message_number,
+             receipt.agent_key,
+             receipt.agent_session_id,
+             receipt.activation_reason,
+             CASE WHEN captured.ended_at IS NOT NULL
+                    THEN (SELECT by_agent_key FROM live_successor)
+                           -> receipt.agent_key ->> captured.owner_account_id
+                  END AS successor_agent_session_id,
+             receipt.turn_position,
+             receipt.turn_count,
+             -- A hold past its deadline is released by the frontier even
+             -- before a sweep records it.
+             CASE WHEN receipt.hold_released_at IS NULL AND receipt.hold_release_after <= now()
+                    THEN 'deadline' ELSE receipt.hold_release_reason END AS hold_release_reason,
+             CASE WHEN receipt.turn_position >= 2
+                    THEN (SELECT by_turn FROM prior_speaker)
+                           -> (receipt.message_number || ':' || receipt.turn_position)
+                  END AS prior_speakers
+        FROM ${message_agent_receipts} AS receipt
+       CROSS JOIN LATERAL (
+         -- The account test is a column here, not a condition outside: as a
+         -- condition PostgreSQL would estimate it once per listed account.
+         SELECT session.room_id,
+                session.agent_key,
+                session.session_kind,
+                session.owner_account_id,
+                session.ended_at,
+                session.owner_account_id = ANY(${sql.param(accountIds)}::text[]) AS requested
+           FROM ${room_agent_sessions} AS session
+          WHERE session.session_id = receipt.agent_session_id
+         OFFSET 0
+       ) AS captured
+       WHERE receipt.message_room_id = ${roomId}
+         AND receipt.message_number = ANY(${sql.param(snapshotNumbers)}::int[])
+         AND captured.room_id = receipt.room_id
+         AND captured.agent_key = receipt.agent_key
+         AND captured.session_kind = 'worker'
+         AND captured.requested
        LIMIT ${MAX_ACCOUNT_ROUTING_TARGETS + 1}
     `);
     if (receipts.rows.length > MAX_ACCOUNT_ROUTING_TARGETS) {
@@ -397,6 +507,14 @@ export async function getMessageAccountAgentRoutings(
         activation_reason: receipt.activation_reason,
         ...(receipt.successor_agent_session_id
           ? { successor_agent_session_id: receipt.successor_agent_session_id }
+          : {}),
+        ...(receipt.turn_position !== null && receipt.turn_count !== null
+          ? {
+              turn_position: Number(receipt.turn_position),
+              turn_count: Number(receipt.turn_count),
+              ...(receipt.prior_speakers ? { prior_speakers: receipt.prior_speakers } : {}),
+              ...(receipt.hold_release_reason ? { hold_release_reason: receipt.hold_release_reason } : {}),
+            }
           : {}),
       };
       consumeTargetBudget(target);
@@ -523,17 +641,12 @@ export async function resolveGlobalLegacyTargets(
       publisher_agent_session_id: string | null;
       publisher_account_id: string | null;
     }>(sql`
-      WITH input_reply AS (
-        SELECT value.number
-          FROM jsonb_to_recordset(${JSON.stringify(replyNumbers.map((number) => ({ number })))}::jsonb)
-            AS value(number integer)
-      )
       SELECT reply.number, reply.sender, reply.source,
              reply.publisher_agent_key, reply.publisher_agent_session_id,
              reply.publisher_account_id
         FROM ${messages} AS reply
-        JOIN input_reply ON input_reply.number = reply.number
        WHERE reply.room_id = ${roomId}
+         AND reply.number = ANY(${sql.param(replyNumbers)}::int[])
     `);
     for (const reply of replies.rows) replyByNumber.set(Number(reply.number), reply);
   }

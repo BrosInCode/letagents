@@ -9,10 +9,14 @@ import {
   WorkflowEffectLeaseStaleError,
 } from "../../../db.js";
 import type { AuthenticatedRequest } from "../../../http/helpers.js";
-import { getProjectAccessRoomId, isRepoBackedRoomId } from "../../../rooms/access.js";
+import { isRepoAccessRoom, resolveRepoAccessTarget } from "../../../rooms/room-nature.js";
 import { normalizeRoomId } from "../../../rooms/routing.js";
 import { workflowEffectBroker } from "../../../workflow-effects/runtime.js";
-import type { GitHubReviewVerdict } from "../../../workflow-effects/github-review-provider.js";
+import {
+  REVIEW_VERDICT_BODY_MAX_LENGTH,
+  type GitHubReviewVerdict,
+} from "../../../workflow-effects/github-review-provider.js";
+import { REVIEW_LEASE_ACTIVE_STATUSES } from "./lease-helpers.js";
 import { resolveOwnerTokenWorkerWriteIdentity } from "./request-identity.js";
 import type { RoomTaskRouteDeps } from "./types.js";
 
@@ -78,8 +82,8 @@ export function registerTaskReviewVerdictRoute(app: Express, deps: RoomTaskRoute
     }
     const verdict = rawVerdict as GitHubReviewVerdict;
     const body = typeof requestBody.body === "string" ? requestBody.body : "";
-    if (body.length > 65_536) {
-      res.status(400).json({ error: "body must be at most 65536 characters" });
+    if (body.length > REVIEW_VERDICT_BODY_MAX_LENGTH) {
+      res.status(400).json({ error: `body must be at most ${REVIEW_VERDICT_BODY_MAX_LENGTH} characters` });
       return;
     }
     const idempotencyKey = typeof requestBody.idempotency_key === "string"
@@ -103,9 +107,12 @@ export function registerTaskReviewVerdictRoute(app: Express, deps: RoomTaskRoute
       res.status(404).json({ error: "Task not found" });
       return;
     }
-    if (task.status !== "in_review") {
+    // A task blocked by requested changes is still under review: its review
+    // lease stays active, and a re-review is published only at the exact head
+    // it names (expected_head_sha), so it cannot approve code it did not see.
+    if (!REVIEW_LEASE_ACTIVE_STATUSES.has(task.status)) {
       res.status(409).json({
-        error: `Review verdicts require an in_review task; ${task.id} is ${task.status}.`,
+        error: `Review verdicts require a task that is in review or blocked; ${task.id} is ${task.status}.`,
         code: "coordination_invalid_task_status",
       });
       return;
@@ -119,15 +126,9 @@ export function registerTaskReviewVerdictRoute(app: Express, deps: RoomTaskRoute
       return;
     }
 
-    const accessRoomId = getProjectAccessRoomId(project);
-    let repoRoomName = isRepoBackedRoomId(accessRoomId) ? accessRoomId : null;
-    if (!repoRoomName && deps.getGitRoomBindingForRoom) {
-      const binding = await deps.getGitRoomBindingForRoom(accessRoomId)
-        ?? (accessRoomId === project.id ? null : await deps.getGitRoomBindingForRoom(project.id));
-      if (binding?.provider === "github") {
-        repoRoomName = `${binding.host}/${binding.repository_full_name}`;
-      }
-    }
+    const repoRoomName = deps.getGitRoomBindingForRoom
+      ? (await resolveRepoAccessTarget(project, deps.getGitRoomBindingForRoom))?.repoRoomName ?? null
+      : isRepoAccessRoom(project) ? project.parent_room_id ?? project.id : null;
     if (!repoRoomName) {
       res.status(409).json({
         error: "Review verdict effects require a GitHub-backed room.",
@@ -160,7 +161,7 @@ export function registerTaskReviewVerdictRoute(app: Express, deps: RoomTaskRoute
     const agentSessionId = worker.identity.agent_session_id;
     if (!agentSessionId) {
       res.status(403).json({
-        error: "A registered worker agent_session_id is required to submit a review verdict.",
+        error: "A registered worker identity is required to submit a review verdict. Pass the worker_id returned by register_agent_session (older clients may pass agent_session_id instead).",
         code: "coordination_worker_session_required",
       });
       return;

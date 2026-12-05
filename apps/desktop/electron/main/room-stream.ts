@@ -1,5 +1,7 @@
+import { ROOM_TYPING, parseTypingSignal } from "../../../../shared/room-typing.mjs";
+import { ROOM_JOIN_REQUEST_EVENT, parseRoomJoinRequestEvent } from "../../../../shared/room-join-requests.mjs";
+import { roomAccessRefusal } from "../../../../shared/room-membership.mjs";
 import type {
-  DesktopManagedAgentSession,
   DesktopRentalActivityEvent,
   DesktopRoomDeliveryRepair,
   DesktopRoomMessage,
@@ -7,17 +9,16 @@ import type {
   DesktopTaskSummary,
 } from "../ipc-types.js";
 import { mapApiActivityEvent } from "../rental/api-mapper.js";
-import { apiUrl, roomMessageHistoryPageSize } from "./paths.js";
-import { readStoredAuth } from "./auth.js";
+import { apiUrl, roomMessageHistoryPageSize } from "#provider-runtime/paths.js";
+import { DesktopApiError, readStoredAuth } from "./auth.js";
+import { DESKTOP_USER_AGENT } from "./client-identity.js";
 import { isDesktopSmokeCheck } from "./smoke.js";
+import { publishRoomStreamPointer } from "./room-stream-pointers.js";
 import {
   localRoomIdentifierForStorage,
   resolveLocalAwareRoomStorageMode,
 } from "./rooms/local-store.js";
-import {
-  getLocalChatMessages,
-  getLocalChatThreadRoutingAgentKeysForRoots,
-} from "./rooms/messages/local-store.js";
+import { getLocalChatChangeStamp, getLocalChatMessages } from "./rooms/messages/local-store.js";
 import { resolveLocalThreadReaderKey } from "./rooms/messages/thread-reader.js";
 import { subscribeLocalTasks } from "./rooms/local-task-subscription.js";
 import {
@@ -29,16 +30,15 @@ import {
   mapRoomMessagePayload,
 } from "./rooms.js";
 import { mapRoomArtifactPayload } from "./rooms/snapshot/mappers.js";
+import {
+  forgetJoinedRoomInfo,
+  getJoinedRoomInfo,
+  joinedRoomInfoRemainingMs,
+  onJoinedRoomInfoChange,
+  roomInfoCacheKey,
+} from "./rooms/room-info.js";
+import { invalidateInFlightRoomReads } from "./rooms/in-flight-reads.js";
 import { emitToMainWindow } from "./window.js";
-import {
-  dispatchRoomStreamEventToManagedAgents,
-  listDesktopManagedAgentSessionPopulationForRoom,
-} from "./agents/codex-supervisor.js";
-import {
-  readAgentLocalStateSnapshot,
-  type StoredAgentSessionState,
-} from "./agents/state.js";
-import type { LocalRoutingAuthorityWorker } from "./agents/codex-event-routing.js";
 import {
   createManagedMessageDeliveryTracker,
   type ManagedMessageDeliveryTracker,
@@ -51,11 +51,11 @@ let activeRoomStream: {
   reconnectTimer: NodeJS.Timeout | null;
   pollAbortController: AbortController | null;
   retryMs: number;
+  /** The wait the server asked for (Retry-After) before the next connect, or 0. */
+  retryLaterMs: number;
   lastMessageId: string | null;
   lastEventCursor: string | null;
   localRoomIdentifier: string | null;
-  managedMessageDeliveryTracker: ManagedMessageDeliveryTracker;
-  managedTaskDeliveryTracker: ManagedMessageDeliveryTracker;
   localUiMessageTracker: ManagedMessageDeliveryTracker;
   messageRepairRequestedGeneration: number;
   messageRepairCompletedGeneration: number;
@@ -63,7 +63,7 @@ let activeRoomStream: {
   // Large catch-up suppresses intermediate renderer pages and finishes with
   // one authoritative latest window. Keep this durable for the stream
   // generation so a failed final window cannot be forgotten after the
-  // managed-delivery cursor has already advanced.
+  // stream cursor has already advanced.
   rendererWindowRefreshNeeded: boolean;
   gapRepairGeneration: number;
   pendingGapRepair: {
@@ -97,6 +97,17 @@ let activeRoomStream: {
   }>;
   bufferedSseFrameBytes: number;
   bufferedSseFrameOverflow: boolean;
+  /** The next check of the open room's join (see `checkOpenRoomJoin`). */
+  roomJoinTimer: NodeJS.Timeout | null;
+  /** Whether a connection of this stream delivered its handshake before. */
+  syncedOnce: boolean;
+  /**
+   * A connection opened that could not continue from this stream's own event
+   * cursor, and no handshake has come since. See `repairUnprovenConnectionStart`.
+   */
+  connectGapPending: boolean;
+  /** The durable message catch-up of the current connection ended without an error. */
+  connectCatchUpDone: boolean;
 } | null = null;
 
 const roomEventCursors = new Map<string, string>();
@@ -171,356 +182,122 @@ function isCurrentRoomStream(
   return activeRoomStream === stream && !stream.stopped;
 }
 
-export function emitRoomStreamEvent(
-  event: DesktopRoomStreamEvent,
-  options: { deliverToManagedAgents?: boolean } = {},
-): void {
-  emitToMainWindow("desktop:room:stream-event", event);
-  if (options.deliverToManagedAgents === false) {
-    return;
-  }
-  try {
-    managedAgentRoomStreamDispatcher(event);
-  } catch {
-    // Agent delivery must not break the human room stream.
+/**
+ * A 403 that a retry cannot fix: the account is not a member, has no role on
+ * the repository, or the room is on a host that is not GitHub. Only these
+ * codes stop the stream; any other failure keeps the usual reconnect.
+ */
+class RoomStreamAccessRefusedError extends Error {
+  constructor(readonly httpStatus: number, readonly code: string) {
+    super(`Room stream refused with HTTP ${httpStatus} (${code}).`);
+    this.name = "RoomStreamAccessRefusedError";
   }
 }
 
-export async function deliverDesktopRoomMessageToManagedAgents(
-  roomIdentifier: string,
-  message: DesktopRoomMessage,
-): Promise<void> {
-  await deliverDesktopRoomMessageToManagedAgentsInternal(roomIdentifier, message, true);
+/**
+ * A 503 because GitHub gave no answer to the repository role check. It is not
+ * a refusal: the stream keeps trying, but waits as long as the server asks.
+ */
+class RoomStreamRetryLaterError extends Error {
+  constructor(readonly retryMs: number) {
+    super("GitHub did not answer the repository access check.");
+    this.name = "RoomStreamRetryLaterError";
+  }
 }
 
-async function deliverDesktopRoomMessageToManagedAgentsInternal(
-  roomIdentifier: string,
-  message: DesktopRoomMessage,
-  scheduleRetry: boolean,
-): Promise<"ready" | "transient" | "invalid"> {
-  let deliveryMessage = message;
-  let transientHydrationFailure = false;
-  if (!message.accountAgentRouting) {
-    try {
-      const storage = await resolveLocalAwareRoomStorageMode(roomIdentifier);
-      if (storage.effectiveMode === "local") {
-        const [routed] = await localAccountAgentRoutingHydrator(
-          roomIdentifier,
-          localRoomIdentifierForStorage(storage, roomIdentifier),
-          [message],
-        );
-        deliveryMessage = routed ?? message;
-      }
-    } catch {
-      transientHydrationFailure = true;
-      deliveryMessage = {
-        ...message,
-        accountAgentRouting: { version: 1, authority: "invalid" },
-      };
-    }
-  }
-  if (deliveryMessage.accountAgentRouting?.authority === "invalid") {
-    // A missing envelope that could not be projected is retryable. An
-    // explicitly invalid imported/server envelope is durable authority and
-    // must remain fail-closed instead of being reinterpreted as legacy data.
-    if (transientHydrationFailure) {
-      if (scheduleRetry) scheduleLocalManagedMessageDeliveryRetry(roomIdentifier, message);
-      return "transient";
-    }
-    return "invalid";
-  }
-  removePendingLocalManagedMessageDelivery(roomIdentifier, message.id);
-  const shouldDeliverToManagedAgents = shouldDeliverManagedMessageEvent(roomIdentifier, message.id);
-  if (!shouldDeliverToManagedAgents) return "ready";
-  managedAgentRoomStreamDispatcher({
-    type: "message",
-    roomIdentifier,
-    message: deliveryMessage ?? message,
+const REPO_ACCESS_RETRY_DEFAULT_MS = 30_000;
+
+/** The wait before an SSE reconnect: the usual backoff (at most 30 s), or the server's Retry-After when longer. */
+export function roomStreamReconnectDelayMs(backoffMs: number, retryLaterMs: number): number {
+  return Math.max(Math.min(backoffMs, 30_000), retryLaterMs);
+}
+
+function waitUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
   });
-  return "ready";
 }
 
-type LocalManagedMessageDeliveryRetry = {
-  messages: Map<string, DesktopRoomMessage>;
-  attempt: number;
-  startedAt: number;
-  timer: ReturnType<typeof setTimeout> | null;
-};
-
-const MAX_LOCAL_MANAGED_DELIVERY_RETRY_MESSAGES = 500;
-const MAX_LOCAL_MANAGED_DELIVERY_RETRY_ATTEMPTS = 8;
-const MAX_LOCAL_MANAGED_DELIVERY_RETRY_AGE_MS = 30_000;
-const localManagedMessageDeliveryRetries = new Map<string, LocalManagedMessageDeliveryRetry>();
-
-function removePendingLocalManagedMessageDelivery(
-  roomIdentifier: string,
-  messageId: string,
-): void {
-  const roomKey = roomIdentifier.trim();
-  const pending = localManagedMessageDeliveryRetries.get(roomKey);
-  if (!pending) return;
-  pending.messages.delete(messageId);
-  if (pending.messages.size > 0) return;
-  if (pending.timer) clearTimeout(pending.timer);
-  localManagedMessageDeliveryRetries.delete(roomKey);
+function retryAfterMs(response: Response): number {
+  const seconds = Number(response.headers.get("retry-after"));
+  if (!Number.isFinite(seconds) || seconds <= 0) return REPO_ACCESS_RETRY_DEFAULT_MS;
+  return Math.min(Math.max(seconds * 1000, 5_000), 5 * 60_000);
 }
 
-function clearLocalManagedMessageDeliveryRetries(roomIdentifier?: string): void {
-  const roomKey = roomIdentifier?.trim();
-  for (const [key, pending] of localManagedMessageDeliveryRetries) {
-    if (roomKey && key !== roomKey) continue;
-    if (pending.timer) clearTimeout(pending.timer);
-    localManagedMessageDeliveryRetries.delete(key);
-  }
-}
-
-export function inspectLocalManagedMessageDeliveryRetriesForTest(): {
-  rooms: number;
-  messages: number;
-} {
-  return {
-    rooms: localManagedMessageDeliveryRetries.size,
-    messages: [...localManagedMessageDeliveryRetries.values()]
-      .reduce((total, pending) => total + pending.messages.size, 0),
-  };
-}
-
-export function clearLocalManagedMessageDeliveryRetriesForTest(): void {
-  clearLocalManagedMessageDeliveryRetries();
-}
-
-function scheduleLocalManagedMessageDeliveryRetry(
-  roomIdentifier: string,
-  message: DesktopRoomMessage,
-): void {
-  const roomKey = roomIdentifier.trim();
-  let pending = localManagedMessageDeliveryRetries.get(roomKey);
-  if (!pending) {
-    pending = { messages: new Map(), attempt: 0, startedAt: Date.now(), timer: null };
-    localManagedMessageDeliveryRetries.set(roomKey, pending);
-  }
-  // The ordered local poll remains the durable recovery owner. This small
-  // coalesced queue only closes the immediate-send latency gap; overflow is
-  // intentionally left for the poll rather than spawning per-message timers.
-  if (
-    pending.messages.size < MAX_LOCAL_MANAGED_DELIVERY_RETRY_MESSAGES
-    || pending.messages.has(message.id)
-  ) {
-    pending.messages.set(message.id, message);
-  }
-  scheduleLocalManagedMessageDeliveryRetryTimer(roomKey, pending);
-}
-
-function scheduleLocalManagedMessageDeliveryRetryTimer(
-  roomIdentifier: string,
-  pending: LocalManagedMessageDeliveryRetry,
-): void {
-  if (pending.timer || pending.messages.size === 0) return;
-  if (
-    pending.attempt >= MAX_LOCAL_MANAGED_DELIVERY_RETRY_ATTEMPTS
-    || Date.now() - pending.startedAt >= MAX_LOCAL_MANAGED_DELIVERY_RETRY_AGE_MS
-  ) {
-    localManagedMessageDeliveryRetries.delete(roomIdentifier);
-    return;
-  }
-  const delayMs = Math.min(2_000, 50 * (2 ** Math.min(pending.attempt + 1, 5)));
-  pending.timer = setTimeout(() => {
-    pending.timer = null;
-    void retryLocalManagedMessageDeliveries(roomIdentifier, pending);
-  }, delayMs);
-  pending.timer.unref?.();
-}
-
-async function retryLocalManagedMessageDeliveries(
-  roomIdentifier: string,
-  pending: LocalManagedMessageDeliveryRetry,
-): Promise<void> {
-  if (localManagedMessageDeliveryRetries.get(roomIdentifier) !== pending) return;
-  if (
-    activeRoomStream
-    && (activeRoomStream.stopped || activeRoomStream.roomIdentifier !== roomIdentifier)
-  ) {
-    clearLocalManagedMessageDeliveryRetries(roomIdentifier);
-    return;
-  }
-  pending.attempt += 1;
-  for (const [messageId, message] of pending.messages) {
-    let result: "ready" | "transient" | "invalid";
-    try {
-      result = await deliverDesktopRoomMessageToManagedAgentsInternal(
-        roomIdentifier,
-        message,
-        false,
-      );
-    } catch {
-      result = "transient";
-    }
-    if (result === "transient") break;
-    pending.messages.delete(messageId);
-  }
-  if (pending.messages.size === 0) {
-    localManagedMessageDeliveryRetries.delete(roomIdentifier);
-    return;
-  }
-  scheduleLocalManagedMessageDeliveryRetryTimer(roomIdentifier, pending);
-}
-
-function isPersistedWorkerActiveInRoom(
-  session: StoredAgentSessionState,
-  roomIdentifiers: ReadonlySet<string>,
-): boolean {
-  return session.session_kind === "worker"
-    && !session.ended_at
-    && roomIdentifiers.has(String(session.room_id ?? "").trim())
-    && Boolean(String(session.session_id ?? "").trim())
-    && Boolean(String(session.agent_key ?? "").trim());
-}
-
-function localRoutingAuthorityPopulation(
-  roomIdentifier: string,
-  localRoomIdentifier: string,
-  desktopSessions: readonly DesktopManagedAgentSession[],
-): { complete: boolean; sessions: LocalRoutingAuthorityWorker[] } {
-  const snapshot = readAgentLocalStateSnapshot();
-  const roomIdentifiers = new Set(
-    [roomIdentifier, localRoomIdentifier].map((value) => value.trim()).filter(Boolean),
-  );
-  const sessions = new Map<string, LocalRoutingAuthorityWorker>();
-  for (const session of desktopSessions) {
-    const sessionId = String(session.agentSessionId ?? "").trim();
-    if (sessionId) sessions.set(sessionId, session);
-  }
-  for (const stored of Object.values(snapshot.state.agent_sessions ?? {})) {
-    if (!isPersistedWorkerActiveInRoom(stored, roomIdentifiers)) continue;
-    const sessionId = stored.session_id.trim();
-    if (sessions.has(sessionId)) continue;
-    sessions.set(sessionId, {
-      id: `persisted:${sessionId}`,
-      agentSessionId: sessionId,
-      agentKey: stored.agent_key?.trim() || null,
-      actorLabel: stored.actor_label?.trim() || null,
-      displayName: stored.display_name?.trim() || null,
-      startedAt: stored.created_at?.trim() || stored.updated_at?.trim() || "1970-01-01T00:00:00.000Z",
-    });
-  }
-  return { complete: snapshot.complete, sessions: [...sessions.values()] };
-}
-
-async function attachLocalAccountAgentRouting(
-  roomIdentifier: string,
-  localRoomIdentifier: string,
-  messages: readonly DesktopRoomMessage[],
-): Promise<DesktopRoomMessage[]> {
-  const roots = new Set<string>();
-  for (const message of messages) {
-    const rootId = message.threadRootId || message.thread?.rootMessageId || message.id;
-    if (!message.accountAgentRouting && rootId !== message.id) roots.add(rootId);
-  }
-
+async function readRoomStreamRefusal(
+  response: Response,
+): Promise<RoomStreamAccessRefusedError | RoomStreamRetryLaterError | null> {
+  if (![403, 404, 410, 503].includes(response.status)) return null;
+  let body: unknown = null;
   try {
-    const unresolvedMessages = messages.filter((message) => !message.accountAgentRouting);
-    if (unresolvedMessages.length === 0) return [...messages];
-    const population = listDesktopManagedAgentSessionPopulationForRoom(roomIdentifier);
-    const authorityPopulation = localRoutingAuthorityPopulation(
-      roomIdentifier,
-      localRoomIdentifier,
-      population.sessions,
-    );
-    if (!population.complete || !authorityPopulation.complete) {
-      return messages.map((message) => message.accountAgentRouting
-        ? message
-        : { ...message, accountAgentRouting: { version: 1, authority: "invalid" } });
-    }
-    const sessions = population.sessions;
-    const { buildLocalLegacyAccountAgentRouting } = await import("./agents/codex-event-routing.js");
-    const membership = roots.size > 0
-      ? await getLocalChatThreadRoutingAgentKeysForRoots(
-          localRoomIdentifier,
-          [...roots],
-          authorityPopulation.sessions,
-        )
-      : new Map<string, Set<string>>();
-    return messages.map((message) => {
-      const rootId = message.threadRootId || message.thread?.rootMessageId || message.id;
-      if (message.accountAgentRouting) return message;
-      const participantKeys = [...(membership.get(rootId) ?? [])].sort();
-      return {
-        ...message,
-        accountAgentRouting: buildLocalLegacyAccountAgentRouting(
-          sessions,
-          message,
-          participantKeys,
-          authorityPopulation.sessions,
-        ),
-      };
-    });
+    body = await response.json();
   } catch {
-    // A local projection failure must not turn a persisted human message into
-    // a failed send or fall back to a capped display approximation.
-    return messages.map((message) => {
-      return message.accountAgentRouting
-        ? message
-        : { ...message, accountAgentRouting: { version: 1, authority: "invalid" } };
-    });
+    return null;
   }
+  const code = body && typeof body === "object" ? (body as { code?: unknown }).code : null;
+  if (code === "ROOM_DELETED" || code === "ROOM_NOT_FOUND") return new RoomStreamAccessRefusedError(response.status, code);
+  if (response.status === 503) {
+    return code === "REPO_ACCESS_UNAVAILABLE" ? new RoomStreamRetryLaterError(retryAfterMs(response)) : null;
+  }
+  const refusal = roomAccessRefusal(body);
+  if (refusal === "membership_required") return new RoomStreamAccessRefusedError(403, "ROOM_MEMBERSHIP_REQUIRED");
+  if (refusal === "repo_collaborator_required") return new RoomStreamAccessRefusedError(403, "REPO_COLLABORATOR_REQUIRED");
+  if (code === "UNSUPPORTED_REPO_PROVIDER") return new RoomStreamAccessRefusedError(403, code);
+  return null;
 }
 
-type LocalAccountAgentRoutingHydrator = typeof attachLocalAccountAgentRouting;
-let localAccountAgentRoutingHydrator: LocalAccountAgentRoutingHydrator =
-  attachLocalAccountAgentRouting;
+/** Stop for good and tell the app, which checks the room again; it starts a new stream when access returns. */
+function refuseRoomStream(
+  stream: NonNullable<typeof activeRoomStream>,
+  refusal: RoomStreamAccessRefusedError,
+): void {
+  if (!isCurrentRoomStream(stream)) return;
+  stopActiveRoomStream(stream.roomIdentifier);
+  // The app checks the room next; a remembered join must not answer for the server.
+  forgetJoinedRoomInfo(stream.roomIdentifier);
+  forgetJoinedRoomInfo(stream.canonicalRoomIdentifier);
+  emitRoomStreamEvent({
+    type: "access_refused",
+    roomIdentifier: stream.roomIdentifier,
+    code: refusal.code,
+    httpStatus: refusal.httpStatus,
+  });
+}
 
-type ManagedAgentRoomStreamDispatcher = typeof dispatchRoomStreamEventToManagedAgents;
-let managedAgentRoomStreamDispatcher: ManagedAgentRoomStreamDispatcher =
-  dispatchRoomStreamEventToManagedAgents;
+/** The ids a pointer from this stream may name its room by: the stream's own and the server's canonical one. */
+function pointerRoomIds(...roomIds: string[]): string[] {
+  const ids = new Set(roomIds);
+  const stream = activeRoomStream;
+  if (stream && (ids.has(stream.roomIdentifier) || (stream.canonicalRoomIdentifier && ids.has(stream.canonicalRoomIdentifier)))) {
+    ids.add(stream.roomIdentifier);
+    if (stream.canonicalRoomIdentifier) ids.add(stream.canonicalRoomIdentifier);
+  }
+  return [...ids];
+}
+
+export function emitRoomStreamEvent(event: DesktopRoomStreamEvent): void {
+  invalidateInFlightRoomReads(event);
+  emitToMainWindow("desktop:room:stream-event", event);
+  // Every way the stream may have missed events (a room_sync gap, a malformed
+  // or overflowing frame, a failed transport) ends here: room pages read again.
+  if (event.type === "open" && event.gap) publishRoomStreamPointer({ roomIds: pointerRoomIds(event.roomIdentifier), gap: true });
+}
+
 type ExecutionDelegationInvalidationHandler = (roomId: string) => void | Promise<void>;
 let executionDelegationInvalidationHandler: ExecutionDelegationInvalidationHandler = () => undefined;
-
-export function setLocalAccountAgentRoutingHydratorForTest(
-  hydrator: LocalAccountAgentRoutingHydrator | null,
-): void {
-  localAccountAgentRoutingHydrator = hydrator ?? attachLocalAccountAgentRouting;
-}
-
-export function setManagedAgentRoomStreamDispatcherForTest(
-  dispatcher: ManagedAgentRoomStreamDispatcher | null,
-): void {
-  managedAgentRoomStreamDispatcher = dispatcher ?? dispatchRoomStreamEventToManagedAgents;
-}
 
 /** Main-process-only wake; pointer payloads never become renderer authority. */
 export function setExecutionDelegationInvalidationHandler(
   handler: ExecutionDelegationInvalidationHandler | null,
 ): void {
   executionDelegationInvalidationHandler = handler ?? (() => undefined);
-}
-
-export function emitPersistedLocalRoomMessage(
-  roomIdentifier: string,
-  message: DesktopRoomMessage,
-): void {
-  const trimmedRoomIdentifier = roomIdentifier.trim();
-  const stream = activeRoomStream;
-  if (
-    !stream ||
-    stream.roomIdentifier !== trimmedRoomIdentifier ||
-    stream.stopped ||
-    !stream.localRoomIdentifier
-  ) {
-    return;
-  }
-
-  // The renderer gets the locally persisted message immediately, but the
-  // durable poll remains responsible for advancing the room cursor. Managed
-  // delivery starts now for low latency and is deduped against the later poll;
-  // if projection is temporarily unavailable, leaving the cursor untouched
-  // guarantees that the persisted row is retried in order.
-  stream.localUiMessageTracker.remember(trimmedRoomIdentifier, message.id);
-  emitRoomStreamEvent({
-    type: "message",
-    roomIdentifier: trimmedRoomIdentifier,
-    message,
-  }, { deliverToManagedAgents: false });
-  void deliverDesktopRoomMessageToManagedAgents(trimmedRoomIdentifier, message);
 }
 
 export function emitPersistedLocalRoomArtifactUpdate(
@@ -545,53 +322,20 @@ export function emitPersistedLocalRoomArtifactUpdate(
     roomIdentifier: stream.roomIdentifier,
     artifactIdentityKey: artifact.identityKey,
     artifact,
-  }, { deliverToManagedAgents: false });
-}
-
-function shouldDeliverManagedMessageEvent(
-  roomIdentifier: string,
-  messageId: string | null | undefined,
-): boolean {
-  return activeRoomStream?.managedMessageDeliveryTracker.remember(roomIdentifier, messageId) ?? true;
-}
-
-function shouldDeliverManagedTaskEvent(
-  roomIdentifier: string,
-  task: DesktopTaskSummary,
-): boolean {
-  return activeRoomStream?.managedTaskDeliveryTracker.remember(
-    roomIdentifier,
-    `${task.id}@${task.updatedAt}`,
-  ) ?? true;
+  });
 }
 
 /**
- * Replays only deltas found by the renderer's authoritative gap snapshot. The
- * renderer already owns UI reconciliation; this path restores the managed
- * agent delivery that a broker gap could otherwise silently skip.
+ * Acknowledges the renderer's authoritative gap snapshot. The renderer owns UI
+ * reconciliation and the daemon owns agent delivery, so the only work left
+ * here is to let the stream's event cursor advance once the snapshot landed.
  */
-export function repairDesktopRoomStreamManagedDelivery(
+export function acknowledgeDesktopRoomStreamGapRepair(
   roomIdentifier: string,
   repair: DesktopRoomDeliveryRepair,
 ): void {
   const stream = activeRoomStream;
   if (!stream || !isCurrentRoomStream(stream) || stream.roomIdentifier !== roomIdentifier.trim()) return;
-  for (const message of repair.messages) {
-    if (!shouldDeliverManagedMessageEvent(roomIdentifier, message.id)) continue;
-    try {
-      dispatchRoomStreamEventToManagedAgents({ type: "message", roomIdentifier, message });
-    } catch {
-      // A managed runtime must not break later repaired deliveries.
-    }
-  }
-  for (const task of repair.tasks) {
-    if (!shouldDeliverManagedTaskEvent(roomIdentifier, task)) continue;
-    try {
-      dispatchRoomStreamEventToManagedAgents({ type: "task_update", roomIdentifier, task });
-    } catch {
-      // A managed runtime must not break later repaired deliveries.
-    }
-  }
   if (stream.pendingGapRepair?.token === repair.token) {
     stream.pendingGapRepair.snapshotRepaired = true;
     commitCompletedGapRepair(stream);
@@ -662,20 +406,45 @@ function repairMalformedRoomStreamFrame(
   roomIdentifier: string,
   eventCursor: string | null,
 ): void {
+  // The frame identified by eventCursor was not applied. Repair from the
+  // last known-good cursor; never bless the malformed frame as a boundary.
+  void eventCursor;
+  startRoomStreamGapRepair(roomIdentifier);
+}
+
+/**
+ * Ask the renderer for one authoritative room read and repair the durable
+ * messages, without a new cursor boundary of its own. A repair that is
+ * already pending is kept: its token still waits for that read.
+ *
+ * `messagesRepaired`: the caller knows that the durable messages are current
+ * (the catch-up of this connection just ended well, or the read is about the
+ * room itself and no event was missed), so only the room read is owed and no
+ * message request is sent.
+ *
+ * `supersede`: the cause is newer than a read that may already be on its way
+ * for the pending repair (a new connection, a changed room answer). That
+ * read cannot close it. The pending repair is replaced by one with a new
+ * token, which the renderer can close only with a read that begins now. The
+ * new repair keeps the cursor boundary the old one had reached.
+ */
+function startRoomStreamGapRepair(
+  roomIdentifier: string,
+  { messagesRepaired = false, supersede = false }: { messagesRepaired?: boolean; supersede?: boolean } = {},
+): void {
   const stream = activeRoomStream;
   if (!stream || !isCurrentRoomStream(stream) || stream.roomIdentifier !== roomIdentifier) return;
-  if (stream.pendingGapRepair) {
-    repairDurableMessagesAfterBrokerGap(stream, stream.pendingGapRepair.token);
+  const owed = stream.pendingGapRepair;
+  if (owed && !supersede) {
+    if (!messagesRepaired) repairDurableMessagesAfterBrokerGap(stream, owed.token);
     return;
   }
   const gapRepairToken = ++stream.gapRepairGeneration;
   stream.pendingGapRepair = {
     token: gapRepairToken,
-    // The frame identified by eventCursor was not applied. Repair from the
-    // last known-good cursor; never bless the malformed frame as a boundary.
-    cursorPresent: false,
-    cursor: null,
-    messagesRepaired: false,
+    cursorPresent: owed?.cursorPresent ?? false,
+    cursor: owed?.cursor ?? null,
+    messagesRepaired,
     snapshotRepaired: false,
   };
   emitRoomStreamEvent({
@@ -685,8 +454,45 @@ function repairMalformedRoomStreamFrame(
     gap: true,
     verified: true,
     deliveryRepairToken: gapRepairToken,
-  }, { deliverToManagedAgents: false });
-  repairDurableMessagesAfterBrokerGap(stream, gapRepairToken);
+  });
+  if (!messagesRepaired) repairDurableMessagesAfterBrokerGap(stream, gapRepairToken);
+}
+
+/**
+ * The first handshake of a connection that could not continue from this
+ * stream's own event cursor.
+ *
+ * Such a connection delivers events from now on. What the room shows was read
+ * earlier (a copy kept while another room was open, a read that raced the
+ * connect, or nothing after a failed read), and the server holds no proof of
+ * what this client saw: it answers `gap: false` to a request without a cursor.
+ * So the start of the connection is a gap of its own: one room read after it,
+ * with a repair token, so a failed read is tried again until it lands.
+ *
+ * A reconnect of the same stream that sent its cursor is different: the
+ * server replays what came after the cursor, or reports the gap itself.
+ *
+ * Until 2026-11 the server's ": connected" comment had this effect by
+ * accident (it was read as a damaged frame), and the room's first read, its
+ * retry and the return to a room all came to depend on it. The 15-second
+ * ": heartbeat" had the same effect and must not: see `parseRoomStreamChunk`.
+ *
+ * The connection's own catch-up has just brought the durable messages up to
+ * date (frames wait for it), so only the room read is owed. A catch-up that
+ * failed leaves the messages to the usual repair.
+ */
+function repairUnprovenConnectionStart(
+  stream: NonNullable<typeof activeRoomStream>,
+  serverReportsGap: boolean,
+): void {
+  stream.syncedOnce = true;
+  if (!stream.connectGapPending) return;
+  stream.connectGapPending = false;
+  // A gap in this same handshake starts the same repair, with its cursor.
+  if (serverReportsGap) return;
+  // A room read that is on its way for an earlier repair began before this
+  // connection: it cannot say what happened while no connection was up.
+  startRoomStreamGapRepair(stream.roomIdentifier, { messagesRepaired: stream.connectCatchUpDone, supersede: true });
 }
 
 function handleRoomStreamFrame(
@@ -695,6 +501,15 @@ function handleRoomStreamFrame(
   data: string,
   eventCursor: string | null,
 ): void {
+  if (eventName === ROOM_TYPING) {
+    try {
+      const signal = parseTypingSignal(JSON.parse(data));
+      if (signal && signal.room_id === (activeRoomStream?.canonicalRoomIdentifier ?? roomIdentifier)) {
+        emitRoomStreamEvent({ type: "typing", roomIdentifier, signal });
+      }
+    } catch { /* Malformed ephemeral hints are ignored, without cursor or gap changes. */ }
+    return;
+  }
   if (!data.trim()) {
     repairMalformedRoomStreamFrame(roomIdentifier, eventCursor);
     return;
@@ -722,12 +537,31 @@ function handleRoomStreamFrame(
         type: "task_update",
         roomIdentifier: eventRoomIdentifier,
         task,
-      }, { deliverToManagedAgents: shouldDeliverManagedTaskEvent(eventRoomIdentifier, task) });
+      });
+      publishRoomStreamPointer({ roomIds: pointerRoomIds(roomIdentifier, eventRoomIdentifier), resource: "tasks" });
+    } else repairMalformedRoomStreamFrame(roomIdentifier, eventCursor);
+    return;
+  }
+
+  // A card left the board: a tracker duplicate merged into a person's card.
+  if (eventName === "task_remove") {
+    if (typeof payload.task_id === "string" && payload.task_id) {
+      stageOrApplyRoomEventCursor(roomIdentifier, eventCursor !== null, eventCursor);
+      emitRoomStreamEvent({ type: "task_remove", roomIdentifier: eventRoomIdentifier, taskId: payload.task_id });
+      publishRoomStreamPointer({ roomIds: pointerRoomIds(roomIdentifier, eventRoomIdentifier), resource: "tasks" });
     } else repairMalformedRoomStreamFrame(roomIdentifier, eventCursor);
     return;
   }
 
   if (eventName === "room_sync") {
+    if (activeRoomStream?.roomIdentifier === roomIdentifier) {
+      // The room's canonical id first, so the repair below names both ids.
+      if (isValidStreamRoomIdentifier(payload.room_id)) {
+        activeRoomStream.canonicalRoomIdentifier = payload.room_id;
+      }
+      // Before the cursor of this handshake: it then waits for the room read.
+      repairUnprovenConnectionStart(activeRoomStream, payload.gap === true);
+    }
     const cursorPresent = Object.prototype.hasOwnProperty.call(payload, "event_cursor")
       || eventCursor !== null;
     const syncCursor = typeof payload.event_cursor === "string"
@@ -742,9 +576,6 @@ function handleRoomStreamFrame(
       stageOrApplyRoomEventCursor(roomIdentifier, true, syncCursor);
     }
     if (activeRoomStream?.roomIdentifier === roomIdentifier) {
-      if (isValidStreamRoomIdentifier(payload.room_id)) {
-        activeRoomStream.canonicalRoomIdentifier = payload.room_id;
-      }
       activeRoomStream.handshakeReceived = true;
       if (activeRoomStream.handshakeTimer) clearTimeout(activeRoomStream.handshakeTimer);
       activeRoomStream.handshakeTimer = null;
@@ -774,7 +605,7 @@ function handleRoomStreamFrame(
       gap: payload.gap === true,
       verified: true,
       deliveryRepairToken: gapRepairToken ?? undefined,
-    }, { deliverToManagedAgents: false });
+    });
     if (gapRepairStream) {
       repairDurableMessagesAfterBrokerGap(gapRepairStream, gapRepairToken as number);
     }
@@ -854,6 +685,21 @@ function handleRoomStreamFrame(
     return;
   }
 
+  if (eventName === "live_activity_update" || eventName === "live_activity_remove") {
+    const session = eventName === "live_activity_update" && payload.session && typeof payload.session === "object"
+      ? mapDesktopReasoningSessionPayload(payload.session as Parameters<typeof mapDesktopReasoningSessionPayload>[0])
+      : null;
+    const sessionId = typeof payload.session_id === "string" ? payload.session_id : null;
+    if (session?.id && session.kind === "live") {
+      stageOrApplyRoomEventCursor(roomIdentifier, eventCursor !== null, eventCursor);
+      emitRoomStreamEvent({ type: "live_activity_update", roomIdentifier: eventRoomIdentifier, session });
+    } else if (eventName === "live_activity_remove" && sessionId) {
+      stageOrApplyRoomEventCursor(roomIdentifier, eventCursor !== null, eventCursor);
+      emitRoomStreamEvent({ type: "live_activity_remove", roomIdentifier: eventRoomIdentifier, sessionId });
+    } else repairMalformedRoomStreamFrame(roomIdentifier, eventCursor);
+    return;
+  }
+
   if (eventName === "rental_activity") {
     const activity = readStreamActivity(payload);
     if (activity) {
@@ -919,12 +765,12 @@ function handleRoomStreamFrame(
       repairMalformedRoomStreamFrame(roomIdentifier, eventCursor);
       return;
     }
-    // Desktop Message Info is fetched on demand and has no live invalidation
-    // surface yet. Null is the server's concealment-safe room invalidation;
-    // arrays retain their existing compatibility. Treat both as a valid no-op so
-    // it advances the broker cursor without turning every read receipt into a
-    // full room gap/snapshot repair. Malformed typed frames still fail closed.
+    // Null is the server's concealment-safe room invalidation; arrays keep
+    // their existing compatibility. Both advance the broker cursor and tell the
+    // renderer to re-read the receipts it shows, never a full room repair.
+    // Malformed typed frames still fail closed.
     stageOrApplyRoomEventCursor(roomIdentifier, eventCursor !== null, eventCursor);
+    emitRoomStreamEvent({ type: "resource_invalidation", roomIdentifier: eventRoomIdentifier, resource: "message_info" });
     return;
   }
 
@@ -949,17 +795,33 @@ function handleRoomStreamFrame(
       return;
     }
     stageOrApplyRoomEventCursor(roomIdentifier, eventCursor !== null, eventCursor);
-    if (resource === "agent_work") {
+    publishRoomStreamPointer({ roomIds: pointerRoomIds(roomIdentifier, payloadRoomIdentifier), resource });
+    if (resource === "agent_work" || resource === "wake_rules" || resource === "message_reactions" || resource === "message_pins" || resource === "pages") {
       emitRoomStreamEvent({
         type: "resource_invalidation",
         roomIdentifier: payloadRoomIdentifier,
         resource,
-      }, { deliverToManagedAgents: false });
+      });
     } else if (resource === "execution_delegation") {
       void Promise.resolve(executionDelegationInvalidationHandler(payloadRoomIdentifier)).catch((error) => {
         console.warn(`Execution delegation invalidation failed: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
+    return;
+  }
+
+  if (eventName === ROOM_JOIN_REQUEST_EVENT) {
+    // The server sends this to room admins only; it carries the request itself.
+    const parsed = parseRoomJoinRequestEvent(payload);
+    const canonical = activeRoomStream?.roomIdentifier === roomIdentifier
+      ? activeRoomStream.canonicalRoomIdentifier ?? roomIdentifier
+      : roomIdentifier;
+    if (!parsed || parsed.room_id !== canonical) {
+      repairMalformedRoomStreamFrame(roomIdentifier, eventCursor);
+      return;
+    }
+    stageOrApplyRoomEventCursor(roomIdentifier, eventCursor !== null, eventCursor);
+    emitRoomStreamEvent({ type: "join_request", roomIdentifier: eventRoomIdentifier, event: parsed });
     return;
   }
 
@@ -976,23 +838,14 @@ function handleRoomStreamFrame(
     ) {
       activeRoomStream.lastMessageId = messageId;
     }
-    // A routed frame re-publishes an already-seen message once the server has
-    // appended routing receipts after commit. It carries new managed-agent
-    // authority, so it must pass the by-id dedupe that drops ordinary replays.
-    const routingPass = typeof payload.routing_pass === "number" && payload.routing_pass > 1
-      ? payload.routing_pass
-      : null;
-    const shouldDeliverToManagedAgents = shouldDeliverManagedMessageEvent(
-      eventRoomIdentifier,
-      routingPass ? `${messageId}#routing-pass-${routingPass}` : messageId,
-    );
     emitRoomStreamEvent({
       type: "message",
+      live: true,
       roomIdentifier: eventRoomIdentifier,
       message: mapCloudRoomMessagePayload(
         payload as Parameters<typeof mapRoomMessagePayload>[0],
       ),
-    }, { deliverToManagedAgents: shouldDeliverToManagedAgents });
+    });
     return;
   }
   // Newer servers may publish event types this client does not render. A
@@ -1020,7 +873,7 @@ function queueOrHandleRoomStreamFrame(
   data: string,
   eventCursor: string | null,
 ): void {
-  if (!stream.deferSseFrames) {
+  if (eventName === ROOM_TYPING || !stream.deferSseFrames) {
     handleRoomStreamFrame(stream.roomIdentifier, eventName, data, eventCursor);
     return;
   }
@@ -1076,8 +929,8 @@ function finishDeferredSseFrames(
 // returns, advancing the cursor. Shared by the fallback long-poll loop
 // (`timeoutMs = 25_000`, one request per iteration) and the SSE-open catch-up
 // (`timeoutMs = 0`, a single non-blocking gap-fill). Cursor advancement and the
-// dedupe/delivery decision are identical in both callers so the two transports
-// stay interchangeable and never diverge on what "delivered" means.
+// dedupe decision are identical in both callers so the two transports stay
+// interchangeable.
 async function fetchRoomMessagePollPage(
   stream: NonNullable<typeof activeRoomStream>,
   after: string | null,
@@ -1093,7 +946,7 @@ async function fetchRoomMessagePollPage(
   const storedAuth = await readStoredAuth();
   const requestHeaders = new Headers({
     Accept: "application/json",
-
+    "User-Agent": DESKTOP_USER_AGENT,
   });
   if (storedAuth.token) {
     requestHeaders.set("Authorization", `Bearer ${storedAuth.token}`);
@@ -1108,7 +961,8 @@ async function fetchRoomMessagePollPage(
     { headers: requestHeaders, signal },
   );
   if (!response.ok) {
-    throw new Error(`Room poll failed with HTTP ${response.status}.`);
+    throw await readRoomStreamRefusal(response)
+      ?? new Error(`Room poll failed with HTTP ${response.status}.`);
   }
   const page = (await response.json()) as {
     room_id?: string;
@@ -1141,40 +995,23 @@ async function fetchRoomMessagePollPage(
     } catch {
       serializedBytes = MAX_CATCH_UP_BYTES_PER_PASS + 1;
     }
-    const shouldDeliver = shouldDeliverManagedMessageEvent(roomIdentifier, rawMessage.id);
-    if (options.emitToRenderer === false) {
-      if (shouldDeliver) {
-        try {
-          dispatchRoomStreamEventToManagedAgents({ type: "message", roomIdentifier, message });
-        } catch {
-          // One managed runtime must not break exact progress for later ids.
-        }
-      }
-      continue;
-    }
+    if (options.emitToRenderer === false) continue;
     if (options.batchRenderer) {
       rendererMessages.push(message);
-      if (shouldDeliver) {
-        try {
-          dispatchRoomStreamEventToManagedAgents({ type: "message", roomIdentifier, message });
-        } catch {
-          // One managed runtime must not break exact progress for later ids.
-        }
-      }
       continue;
     }
     emitRoomStreamEvent({
       type: "message",
       roomIdentifier,
       message,
-    }, { deliverToManagedAgents: shouldDeliver });
+    });
   }
   if (rendererMessages.length > 0) {
     emitRoomStreamEvent({
       type: "message_batch",
       roomIdentifier: page.room_id || stream.roomIdentifier,
       messages: rendererMessages,
-    }, { deliverToManagedAgents: false });
+    });
   }
   return {
     hasMore: page.has_more === true,
@@ -1208,13 +1045,20 @@ async function pollDesktopRoomMessages(
         pollAbortController.signal.aborted
       )
         return;
+      if (error instanceof RoomStreamAccessRefusedError) {
+        refuseRoomStream(stream, error);
+        return;
+      }
       emitRoomStreamEvent({
         type: "error",
         roomIdentifier: stream.roomIdentifier,
         message:
           error instanceof Error ? error.message : "Room polling disconnected.",
       });
-      await new Promise((resolve) => setTimeout(resolve, 2500));
+      // A poll that was stopped during its wait ends here, so a restarted poll
+      // never runs beside it.
+      await waitUnlessAborted(error instanceof RoomStreamRetryLaterError ? error.retryMs : 2500, pollAbortController.signal);
+      if (pollAbortController.signal.aborted) return;
     } finally {
       if (stream.pollAbortController === pollAbortController) {
         stream.pollAbortController = null;
@@ -1228,21 +1072,22 @@ async function fetchLatestRoomMessagePage(
   signal: AbortSignal,
 ): Promise<void> {
   const storedAuth = await readStoredAuth();
-  const headers = new Headers({ Accept: "application/json" });
+  const headers = new Headers({ Accept: "application/json", "User-Agent": DESKTOP_USER_AGENT });
   if (storedAuth.token) headers.set("Authorization", `Bearer ${storedAuth.token}`);
   const response = await fetch(
     `${apiUrl}/rooms/${encodeURIComponent(stream.roomIdentifier)}/messages?limit=${roomMessageHistoryPageSize}&before=latest`,
     { headers, signal },
   );
-  if (!response.ok) throw new Error(`Room latest-page fetch failed with HTTP ${response.status}.`);
+  if (!response.ok) {
+    throw await readRoomStreamRefusal(response)
+      ?? new Error(`Room latest-page fetch failed with HTTP ${response.status}.`);
+  }
   const page = await response.json() as { room_id?: string; messages?: Parameters<typeof mapRoomMessagePayload>[0][] };
   for (const rawMessage of page.messages || []) {
     if (!isCurrentRoomStream(stream)) return;
     if (typeof rawMessage.id === "string") stream.lastMessageId = rawMessage.id;
     const roomIdentifier = page.room_id || stream.roomIdentifier;
-    emitRoomStreamEvent({ type: "message", roomIdentifier, message: mapCloudRoomMessagePayload(rawMessage) }, {
-      deliverToManagedAgents: shouldDeliverManagedMessageEvent(roomIdentifier, rawMessage.id),
-    });
+    emitRoomStreamEvent({ type: "message", roomIdentifier, message: mapCloudRoomMessagePayload(rawMessage) });
   }
 }
 
@@ -1324,13 +1169,16 @@ async function emitLatestRoomMessageWindow(
   stream: NonNullable<typeof activeRoomStream>,
 ): Promise<void> {
   const storedAuth = await readStoredAuth();
-  const headers = new Headers({ Accept: "application/json" });
+  const headers = new Headers({ Accept: "application/json", "User-Agent": DESKTOP_USER_AGENT });
   if (storedAuth.token) headers.set("Authorization", `Bearer ${storedAuth.token}`);
   const response = await fetch(
     `${apiUrl}/rooms/${encodeURIComponent(stream.roomIdentifier)}/messages?limit=${roomMessageHistoryPageSize}&before=latest`,
     { headers, signal: stream.abortController.signal },
   );
-  if (!response.ok) throw new Error(`Room latest-window fetch failed with HTTP ${response.status}.`);
+  if (!response.ok) {
+    throw await readRoomStreamRefusal(response)
+      ?? new Error(`Room latest-window fetch failed with HTTP ${response.status}.`);
+  }
   const page = await response.json() as {
     room_id?: string;
     messages?: Parameters<typeof mapRoomMessagePayload>[0][];
@@ -1340,7 +1188,7 @@ async function emitLatestRoomMessageWindow(
     type: "message_window",
     roomIdentifier: page.room_id || stream.roomIdentifier,
     messages: (page.messages || []).map(mapRoomMessagePayload),
-  }, { deliverToManagedAgents: false });
+  });
 }
 
 function requestDurableMessageRepair(
@@ -1370,7 +1218,7 @@ function repairDurableMessagesAfterBrokerGap(
   gapRepairToken: number,
 ): void {
   // Keep one durable fallback alive until the bounded catch-up closes the
-  // broker gap. Both channels share by-id managed-agent dedupe.
+  // broker gap. Both channels share the by-id dedupe.
   startFallbackPoll(stream);
   void requestDurableMessageRepair(stream).then(() => {
     if (!isCurrentRoomStream(stream)) return;
@@ -1379,7 +1227,11 @@ function repairDurableMessagesAfterBrokerGap(
       commitCompletedGapRepair(stream);
     }
     stopFallbackPoll(stream);
-  }).catch(() => {
+  }).catch((error: unknown) => {
+    if (error instanceof RoomStreamAccessRefusedError) {
+      refuseRoomStream(stream, error);
+      return;
+    }
     if (isCurrentRoomStream(stream) && stream.pollActive) scheduleCatchUpRetry(stream);
   });
 }
@@ -1416,9 +1268,13 @@ function scheduleCatchUpRetry(
           commitCompletedGapRepair(stream);
         }
         stopFallbackPoll(stream);
-      } catch {
+      } catch (error) {
         if (!isCurrentRoomStream(stream) || stream.abortController.signal.aborted)
           return;
+        if (error instanceof RoomStreamAccessRefusedError) {
+          refuseRoomStream(stream, error);
+          return;
+        }
         if (stream.pollActive) {
           scheduleCatchUpRetry(stream);
         }
@@ -1426,6 +1282,8 @@ function scheduleCatchUpRetry(
     })();
   }, catchUpRetryDelayMs);
 }
+
+const localPollFallbackQueryMs = 10_000;
 
 async function pollLocalDesktopRoomMessages(
   stream: NonNullable<typeof activeRoomStream>,
@@ -1436,23 +1294,30 @@ async function pollLocalDesktopRoomMessages(
     roomIdentifier: stream.roomIdentifier,
   });
 
+  // Skip the message query while the database shows no change since the last
+  // query (no write here, no commit by another process). A slow fallback
+  // still queries every `localPollFallbackQueryMs`, in case a change is missed.
+  let lastQueryKey: string | null = null;
+  let lastQueryAt = 0;
   while (isCurrentRoomStream(stream)) {
     try {
+      const queryKey = `${await getLocalChatChangeStamp()}|${localRoomIdentifier}|${stream.lastMessageId ?? ""}`;
+      if (
+        lastQueryKey === queryKey &&
+        Date.now() - lastQueryAt < localPollFallbackQueryMs
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        continue;
+      }
+      lastQueryAt = Date.now();
+      lastQueryKey = null;
       const page = await getLocalChatMessages(localRoomIdentifier, {
         after: stream.lastMessageId,
         limit: roomMessageHistoryPageSize,
         readerKey: await resolveLocalThreadReaderKey(),
       });
       if (!isCurrentRoomStream(stream)) return;
-      const pageMessages = await localAccountAgentRoutingHydrator(
-        stream.roomIdentifier,
-        localRoomIdentifier,
-        page.messages.map(mapRoomMessagePayload),
-      );
-      if (pageMessages.some((message) => message.accountAgentRouting?.authority === "invalid")) {
-        throw new Error("Local message routing authority is temporarily unavailable.");
-      }
-      for (const message of pageMessages) {
+      for (const message of page.messages.map(mapRoomMessagePayload)) {
         if (!isCurrentRoomStream(stream)) return;
         const shouldEmitToRenderer = stream.localUiMessageTracker.remember(
           stream.roomIdentifier,
@@ -1463,11 +1328,13 @@ async function pollLocalDesktopRoomMessages(
             type: "message",
             roomIdentifier: stream.roomIdentifier,
             message,
-          }, { deliverToManagedAgents: false });
+          });
         }
-        await deliverDesktopRoomMessageToManagedAgents(stream.roomIdentifier, message);
         stream.lastMessageId = message.id;
       }
+      // Remember the key from BEFORE the query. A write that landed during the
+      // query changes the next key, so it cannot be missed.
+      lastQueryKey = page.has_more ? null : queryKey;
       await new Promise((resolve) => setTimeout(resolve, page.messages.length ? 250 : 1500));
     } catch (error) {
       if (!isCurrentRoomStream(stream)) return;
@@ -1496,20 +1363,31 @@ function parseRoomStreamChunk(
     let eventName = "message";
     let eventCursor: string | null = null;
     const dataLines: string[] = [];
+    let hasField = false;
     for (const line of lines) {
       if (!line || line.startsWith(":")) continue;
       if (line.startsWith("event:")) {
+        hasField = true;
         eventName = line.slice("event:".length).trim() || "message";
         continue;
       }
       if (line.startsWith("id:")) {
+        hasField = true;
         eventCursor = line.slice("id:".length).trim() || null;
         continue;
       }
       if (line.startsWith("data:")) {
+        hasField = true;
         dataLines.push(line.slice("data:".length).trimStart());
       }
     }
+    // The server keeps the stream open with a comment (": connected" at the
+    // start, ": heartbeat" every 15 s). A frame of comments names no event, no
+    // cursor and no data: it is not an event and never a damaged one. Read as
+    // an empty event, each one started a gap repair and a full room reload.
+    // The repair a new connection needs is started on purpose, at its first
+    // handshake (`repairUnprovenConnectionStart`).
+    if (!hasField) continue;
     queueOrHandleRoomStreamFrame(stream, eventName, dataLines.join("\n"), eventCursor);
   }
 
@@ -1555,7 +1433,7 @@ async function readDesktopRoomStreamBody(
         gap: true,
         verified: true,
         deliveryRepairToken: gapRepairToken,
-      }, { deliverToManagedAgents: false });
+      });
       repairDurableMessagesAfterBrokerGap(stream, gapRepairToken);
       await reader.cancel("SSE frame exceeded bounded size").catch(() => undefined);
       throw new Error("Room stream frame exceeded bounded size.");
@@ -1569,7 +1447,7 @@ async function openDesktopRoomStream(
   const storedAuth = await readStoredAuth();
   const requestHeaders = new Headers({
     Accept: "text/event-stream",
-
+    "User-Agent": DESKTOP_USER_AGENT,
   });
   if (storedAuth.token) {
     requestHeaders.set("Authorization", `Bearer ${storedAuth.token}`);
@@ -1577,11 +1455,16 @@ async function openDesktopRoomStream(
   if (stream.lastEventCursor) {
     requestHeaders.set("Last-Event-ID", stream.lastEventCursor);
   }
+  // Only a reconnect of this stream continues from a cursor the room on
+  // screen has followed. The first connection may carry a cursor remembered
+  // from an earlier visit; the room shown now can be older than that cursor.
+  const continuesFromOwnCursor = stream.syncedOnce && Boolean(stream.lastEventCursor);
 
   try {
     const streamParams = new URLSearchParams();
     if (stream.lastMessageId) streamParams.set("after", stream.lastMessageId);
     streamParams.append("stream_capability", "resource_invalidation_v1");
+    streamParams.append("stream_capability", ROOM_TYPING);
     const response = await fetch(
       `${apiUrl}/rooms/${encodeURIComponent(stream.roomIdentifier)}/messages/stream?${streamParams.toString()}`,
       {
@@ -1591,10 +1474,15 @@ async function openDesktopRoomStream(
     );
 
     if (!response.ok || !response.body) {
-      throw new Error(`Room stream failed with HTTP ${response.status}.`);
+      throw (!response.ok ? await readRoomStreamRefusal(response) : null)
+        ?? new Error(`Room stream failed with HTTP ${response.status}.`);
     }
 
     stream.retryMs = 1000;
+    // Kept until a handshake comes: a connection that ended before its
+    // handshake leaves the start of the next one unproven too.
+    if (!continuesFromOwnCursor) stream.connectGapPending = true;
+    stream.connectCatchUpDone = false;
     emitRoomStreamEvent({
       type: "open",
       roomIdentifier: stream.roomIdentifier,
@@ -1613,7 +1501,7 @@ async function openDesktopRoomStream(
         checkpoint: stream.lastMessageId,
         gap: true,
         verified: false,
-      }, { deliverToManagedAgents: false });
+      });
       stream.resolveReady?.();
       stream.resolveReady = null;
     }, roomSyncHandshakeTimeoutMs);
@@ -1646,8 +1534,8 @@ async function openDesktopRoomStream(
     //      cursor and was either just delivered by the catch-up or will arrive
     //      on the SSE reader we start next. Any id delivered by both channels in
     //      the overlap window is collapsed by the existing by-id dedupe
-    //      (managedMessageDeliveryTracker for agents; message id downstream in
-    //      the renderer), so overlap is at worst a redundant emit, never a loss.
+    //      (message id in the renderer), so overlap is at worst a redundant
+    //      emit, never a loss.
     //   4. If the catch-up itself fails, we deliberately leave the fallback poll
     //      running as the gap-filler and still start the SSE reader; a bounded
     //      retry (scheduleCatchUpRetry) keeps re-running the catch-up until one
@@ -1656,14 +1544,19 @@ async function openDesktopRoomStream(
     try {
       await requestDurableMessageRepair(stream);
       if (!isCurrentRoomStream(stream)) return;
+      stream.connectCatchUpDone = true;
       if (stream.pendingGapRepair) {
         stream.pendingGapRepair.messagesRepaired = true;
         commitCompletedGapRepair(stream);
       }
       stopFallbackPoll(stream);
-    } catch {
+    } catch (error) {
       if (!isCurrentRoomStream(stream) || stream.abortController.signal.aborted)
         return;
+      if (error instanceof RoomStreamAccessRefusedError) {
+        refuseRoomStream(stream, error);
+        return;
+      }
       // A first-connect catch-up may fail before any fallback exists. Bring the
       // durable lane up in both initial and reconnect cases, then keep retrying
       // until the message cursor *and* any pending renderer window are repaired.
@@ -1677,6 +1570,11 @@ async function openDesktopRoomStream(
   } catch (error) {
     if (!isCurrentRoomStream(stream) || stream.abortController.signal.aborted)
       return;
+    if (error instanceof RoomStreamAccessRefusedError) {
+      refuseRoomStream(stream, error);
+      return;
+    }
+    if (error instanceof RoomStreamRetryLaterError) stream.retryLaterMs = error.retryMs;
     emitRoomStreamEvent({
       type: "error",
       roomIdentifier: stream.roomIdentifier,
@@ -1702,11 +1600,12 @@ async function openDesktopRoomStream(
         checkpoint: stream.lastMessageId,
         gap: true,
         verified: false,
-      }, { deliverToManagedAgents: false });
+      });
     }
     stream.resolveReady?.();
     stream.resolveReady = null;
-    const retryMs = Math.min(stream.retryMs, 30_000);
+    const retryMs = roomStreamReconnectDelayMs(stream.retryMs, stream.retryLaterMs);
+    stream.retryLaterMs = 0;
     stream.retryMs = Math.min(stream.retryMs * 2, 30_000);
     stream.reconnectTimer = setTimeout(() => {
       stream.reconnectTimer = null;
@@ -1714,6 +1613,76 @@ async function openDesktopRoomStream(
     }, retryMs);
   }
 }
+
+// The room open joins the room itself; the first check waits for that join.
+const OPEN_ROOM_JOIN_FIRST_CHECK_MS =
+  Number(process.env.LETAGENTS_OPEN_ROOM_JOIN_FIRST_CHECK_MS) > 0
+    ? Number(process.env.LETAGENTS_OPEN_ROOM_JOIN_FIRST_CHECK_MS)
+    : 30_000;
+const OPEN_ROOM_JOIN_CHECK_SLACK_MS = 1_000;
+const OPEN_ROOM_JOIN_RETRY_MS =
+  Number(process.env.LETAGENTS_OPEN_ROOM_JOIN_RETRY_MS) > 0
+    ? Number(process.env.LETAGENTS_OPEN_ROOM_JOIN_RETRY_MS)
+    : 60_000;
+
+function scheduleOpenRoomJoinCheck(
+  stream: NonNullable<typeof activeRoomStream>,
+  delayMs: number,
+): void {
+  if (!isCurrentRoomStream(stream) || stream.roomJoinTimer) return;
+  stream.roomJoinTimer = setTimeout(() => {
+    stream.roomJoinTimer = null;
+    void checkOpenRoomJoin(stream);
+  }, delayMs);
+}
+
+/**
+ * Repeat the join of the room that is open when the remembered answer ends
+ * (five minutes, see `getJoinedRoomInfo`).
+ *
+ * The join is the only thing that tells the server the person still has the
+ * room open (the room's member list shows when each person was last there),
+ * and the only place a new room name, role or focus state comes from: no
+ * stream event carries them. A changed answer asks for one room read through
+ * `onJoinedRoomInfoChange`; a refusal asks for one here, and that read shows
+ * why the room is closed.
+ *
+ * Until 2026-11 a full room reload every 15 seconds did both by accident
+ * (see `repairUnprovenConnectionStart`), also while the window was hidden.
+ * This check runs in the main process for the same reason.
+ */
+async function checkOpenRoomJoin(stream: NonNullable<typeof activeRoomStream>): Promise<void> {
+  if (!isCurrentRoomStream(stream)) return;
+  let nextCheckMs = OPEN_ROOM_JOIN_RETRY_MS;
+  try {
+    await getJoinedRoomInfo(stream.roomIdentifier, { create: false });
+    nextCheckMs = joinedRoomInfoRemainingMs(stream.roomIdentifier) + OPEN_ROOM_JOIN_CHECK_SLACK_MS;
+  } catch (error) {
+    // No answer or a server fault: the room stays as it is, and the check comes again.
+    if (
+      isCurrentRoomStream(stream)
+      && error instanceof DesktopApiError
+      && [401, 403, 404, 410].includes(error.status)
+    ) startRoomStreamGapRepair(stream.roomIdentifier, { messagesRepaired: true });
+  }
+  scheduleOpenRoomJoinCheck(stream, nextCheckMs);
+}
+
+// The server now describes the open room in another way: read the room once.
+onJoinedRoomInfoChange((roomIdentifiers) => {
+  const stream = activeRoomStream;
+  if (!stream || !isCurrentRoomStream(stream) || stream.localRoomIdentifier) return;
+  const open = new Set([stream.roomIdentifier, stream.canonicalRoomIdentifier].map(roomInfoCacheKey).filter(Boolean));
+  if (roomIdentifiers.some((identifier) => open.has(roomInfoCacheKey(identifier)))) {
+    // No event was missed: only the room read is owed, and what a pending
+    // repair still owes for its messages stays owed. A read on its way may
+    // have used the earlier answer, so it cannot close this.
+    startRoomStreamGapRepair(stream.roomIdentifier, {
+      messagesRepaired: stream.pendingGapRepair ? stream.pendingGapRepair.messagesRepaired : true,
+      supersede: true,
+    });
+  }
+});
 
 export async function startDesktopRoomStream(
   roomIdentifier: string,
@@ -1746,11 +1715,10 @@ export async function startDesktopRoomStream(
     reconnectTimer: null,
     pollAbortController: null,
     retryMs: 1000,
+    retryLaterMs: 0,
     lastMessageId: afterMessageId || null,
     lastEventCursor: roomEventCursors.get(trimmedRoomIdentifier) ?? null,
     localRoomIdentifier: null,
-    managedMessageDeliveryTracker: createManagedMessageDeliveryTracker(),
-    managedTaskDeliveryTracker: createManagedMessageDeliveryTracker(),
     localUiMessageTracker: createManagedMessageDeliveryTracker(),
     messageRepairRequestedGeneration: 0,
     messageRepairCompletedGeneration: 0,
@@ -1770,6 +1738,10 @@ export async function startDesktopRoomStream(
     bufferedSseFrames: [],
     bufferedSseFrameBytes: 0,
     bufferedSseFrameOverflow: false,
+    roomJoinTimer: null,
+    syncedOnce: false,
+    connectGapPending: false,
+    connectCatchUpDone: false,
   };
   const startingStream = activeRoomStream;
   startingStream.readyTimer = setTimeout(() => {
@@ -1783,7 +1755,7 @@ export async function startDesktopRoomStream(
       checkpoint: startingStream.lastMessageId,
       gap: true,
       verified: false,
-    }, { deliverToManagedAgents: false });
+    });
   }, roomSyncHandshakeTimeoutMs);
   if (isDesktopSmokeCheck()) {
     emitRoomStreamEvent({
@@ -1812,8 +1784,7 @@ export async function startDesktopRoomStream(
     const reportTaskError = (error: unknown): void => {
       if (!isCurrentRoomStream(startingStream)) return;
       emitRoomStreamEvent({ type: "error", roomIdentifier: trimmedRoomIdentifier,
-        message: error instanceof Error ? error.message : "Local board updates disconnected." },
-      { deliverToManagedAgents: false });
+        message: error instanceof Error ? error.message : "Local board updates disconnected." });
     };
     void subscribeLocalTasks(startingStream.localRoomIdentifier, startingStream.abortController.signal,
       tasks => {
@@ -1821,13 +1792,11 @@ export async function startDesktopRoomStream(
         const nextTasks = new Map(tasks.map(task => [task.id, JSON.stringify(task)]));
         for (const task of tasks) {
           if (previousTasks.get(task.id) === nextTasks.get(task.id)) continue;
-          emitRoomStreamEvent({ type: "task_update", roomIdentifier: trimmedRoomIdentifier, task },
-            { deliverToManagedAgents: false });
+          emitRoomStreamEvent({ type: "task_update", roomIdentifier: trimmedRoomIdentifier, task });
         }
         for (const taskId of previousTasks.keys()) {
           if (!nextTasks.has(taskId)) {
-            emitRoomStreamEvent({ type: "task_remove", roomIdentifier: trimmedRoomIdentifier, taskId },
-              { deliverToManagedAgents: false });
+            emitRoomStreamEvent({ type: "task_remove", roomIdentifier: trimmedRoomIdentifier, taskId });
           }
         }
         previousTasks = nextTasks;
@@ -1844,6 +1813,7 @@ export async function startDesktopRoomStream(
   // `openDesktopRoomStream` brings up if/when SSE drops, and retires again on
   // reconnect — instead of running a second permanent transport per room.
   void openDesktopRoomStream(startingStream);
+  scheduleOpenRoomJoinCheck(startingStream, OPEN_ROOM_JOIN_FIRST_CHECK_MS);
   await startingStream.readyPromise;
 }
 
@@ -1861,7 +1831,6 @@ function stopActiveRoomStream(roomIdentifier?: string | null): void {
   )
     return;
 
-  clearLocalManagedMessageDeliveryRetries(activeRoomStream.roomIdentifier);
   activeRoomStream.stopped = true;
   activeRoomStream.resolveReady?.();
   activeRoomStream.resolveReady = null;
@@ -1880,5 +1849,9 @@ function stopActiveRoomStream(roomIdentifier?: string | null): void {
     clearTimeout(activeRoomStream.reconnectTimer);
   }
   clearCatchUpRetry(activeRoomStream);
+  if (activeRoomStream.roomJoinTimer) {
+    clearTimeout(activeRoomStream.roomJoinTimer);
+    activeRoomStream.roomJoinTimer = null;
+  }
   activeRoomStream = null;
 }

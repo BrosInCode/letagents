@@ -1,21 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { z } from "zod";
 import type { RetainedExecutionDetail } from "../shared/execution-protocol.js";
 import { parseRoomAgentWorkSummary, ROOM_WORK_OPERATION_OUTCOMES, type RoomAgentWorkSummary } from "../../../shared/room-agent-work.mjs";
 
 import { combineSideEffects, executionIdentity as id, ExecutionProtocolError, nativeTurnIdentity, parseExecutionFact, type ExecutionFact, type SideEffectState } from "./execution-protocol.js";
-import { emptyExecutionProjection, reduceExecutionFact, type ExecutionProjection } from "./execution-reducer.js";
-import { isTypedCaptureAuthority, lifecycleAuthorityModeSchema, type LifecycleAuthorityMode } from "./lifecycle-authority-mode.js";
-import { hasRuntimeRecoveryBoundary, recoveredRuntime, runtimeRecoveryStorageAvailable } from "./runtime-recovery-journal.js";
-import { LifecycleProjectionLedger, type LifecycleProjectionDiagnostics, type LifecycleProjectionObservation,
-  type LifecycleProjectionProvider } from "./lifecycle-projection-ledger.js";
+import { emptyExecutionProjection, reduceParsedExecutionFact, type ExecutionProjection } from "./execution-reducer.js";
+import { sameProviderActionConnectionSnapshot } from "./provider-action-port.js";
+import { executionRecordWindowStart, hasRuntimeRecoveryBoundary, recoveredRuntime, runtimeRecoveryStorageAvailable } from "./runtime-recovery-journal.js";
+import type { DaemonProviderConnection, ObservedState } from "./types.js";
 
 type Row = Record<string, string | number | null>;
 const time = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const runtimeInput = z.strictObject({
   agentId: id, executionGenerationId: id, runtimeGenerationId: id,
-  provider: z.enum(["codex", "claude-code", "cursor", "open-model"]), authorityMode: lifecycleAuthorityModeSchema,
+  provider: z.enum(["codex", "claude-code", "cursor", "open-model", "antigravity"]), authorityMode: z.literal("typed"),
   configRevision: time.min(1), createdAtMs: time,
 });
 const attemptInput = z.strictObject({ agentId: id, roomId: id, sourceMessageId: id, executionGenerationId: id, workspaceId: id, createdAtMs: time });
@@ -34,8 +33,40 @@ export type ShadowObserver = Readonly<{
   /** Durable cursor snapshot at admission; skip this source's committed replay prefix. */
   lastSourceSequence: number; maxObservedSequence: number;
 }>;
+export type ShadowIngestInstallation = {
+  workAttemptId: string;
+  providerContinuationId: string;
+  executionGenerationId: string;
+  configurationRevision: number;
+  providerConnection: DaemonProviderConnection;
+};
+export type ExecutionShadowStoreOptions = {
+  /** Synchronous generation fence check run inside every write transaction before COMMIT. */
+  assertWriteFence?: () => void;
+  /**
+   * True while the daemon is stopping this agent's runtime on purpose to apply
+   * its settings. The exit of that runtime is the planned replacement, not a
+   * failure, so it must not project the agent as failed.
+   */
+  configurationReplacementPlanned?: (agentId: string) => boolean;
+};
+export type LifecycleProjectionOutcome =
+  | { status: "applied"; observedState: ObservedState }
+  | { status: "pending" }
+  | { status: "superseded" };
+export type PendingLifecycleProjection = {
+  fact: ExecutionFact;
+  observerExecutionGenerationId: string;
+  observerRuntimeGenerationId: string;
+};
 export type ShadowIngestion =
-  | { status: "accepted" | "duplicate"; journalSequence: number; gapPending: boolean }
+  | {
+    status: "accepted" | "duplicate";
+    journalSequence: number;
+    gapPending: boolean;
+    projectedObservedState?: ObservedState | null;
+    lifecycleProjection?: LifecycleProjectionOutcome;
+  }
   | { status: "gap"; expectedSourceSequence: number; observedSourceSequence: number }
   | { status: "retention_limit"; limit: "facts" | "bytes"; expectedSourceSequence: number; observedSourceSequence: number };
 type RuntimeProjection = { projection: ExecutionProjection; unverifiedFacts: number; lastJournalSequence: number };
@@ -43,11 +74,17 @@ export type CapturedRoomWorkSummary =
   | { availability: "not_captured" | "unavailable" }
   | { availability: "available"; attemptId: string; summary: RoomAgentWorkSummary };
 type RetainedBudget = { facts: number; bytes: number };
+/** `replay` counts every journal row the projection reduced, as replayRows bounds them. */
+type CachedRuntime = { value: RuntimeProjection; replay: RetainedBudget; epoch: number; weight: number };
+/** `last` is the newest counted sequence in the record window that starts after `windowStart`. */
+type CachedBudget = { budget: RetainedBudget; windowStart: number; last: number; epoch: number };
+type ReplayState = RuntimeProjection & { replay: RetainedBudget };
 // Count nested entries, not just runtimes: one long-lived runtime can have many
 // turns and operations. Every retained identity is protocol-bounded to 512 chars.
 const MAX_CACHED_RUNTIMES = 16;
 const MAX_CACHED_ENTRIES = 4096;
 const MAX_CACHED_AGENT_BUDGETS = 16;
+const MAX_CACHED_STATEMENTS = 64;
 const MAX_RETAINED_FACTS_PER_AGENT = 10_000;
 const MAX_RETAINED_BYTES_PER_AGENT = 50 * 1024 * 1024;
 // A logical retention budget: stored TEXT bytes plus a conservative fixed
@@ -135,7 +172,7 @@ export function executionRuntimeStorageIdentity(
 export function materializeExecutionIdentity(database: DatabaseSync, value: {
   runtime: z.input<typeof runtimeInput>; message: z.input<typeof attemptInput>;
   turn: Omit<z.input<typeof turnInput>, "attemptId">;
-}): LifecycleAuthorityMode {
+}): "typed" {
   const runtime = validated(runtimeInput, value.runtime);
   const message = validated(attemptInput, value.message);
   const turn = validated(turnInput.omit({ attemptId: true }), value.turn);
@@ -154,7 +191,7 @@ export function materializeExecutionIdentity(database: DatabaseSync, value: {
 export function materializeRuntimeIdentity(
   database: DatabaseSync,
   value: z.input<typeof runtimeInput>,
-): LifecycleAuthorityMode {
+): "typed" {
   const input = validated(runtimeInput, value);
   if (!database.isTransaction) throw new ExecutionProtocolError("identity_mismatch");
   return materializeRuntime(database, input);
@@ -172,7 +209,7 @@ function insertIdentity(database: DatabaseSync, table: string, fields: Record<st
     .run(...Object.values(fields));
 }
 /** First exact materialization freezes authority; later policy requests can only observe it. */
-function materializeRuntime(database: DatabaseSync, input: z.output<typeof runtimeInput>): LifecycleAuthorityMode {
+function materializeRuntime(database: DatabaseSync, input: z.output<typeof runtimeInput>): "typed" {
   if (!exactRow(database, "execution_generations", "execution_generation_id", input.executionGenerationId, { agent_id: input.agentId })) {
     insertIdentity(database, "execution_generations", { execution_generation_id: input.executionGenerationId, agent_id: input.agentId, created_at_ms: input.createdAtMs });
   }
@@ -181,13 +218,12 @@ function materializeRuntime(database: DatabaseSync, input: z.output<typeof runti
   const existing = database.prepare("SELECT * FROM execution_runtime_generations WHERE runtime_generation_id=?").get(input.runtimeGenerationId);
   if (existing) {
     if (Object.entries(fields).some(([column, expected]) => existing[column] !== expected)) throw new ExecutionProtocolError("identity_mismatch");
-    const authorityMode = lifecycleAuthorityModeSchema.safeParse(existing.authority_mode);
-    if (!authorityMode.success) throw new ExecutionProtocolError("identity_mismatch");
-    return authorityMode.data;
+    if (existing.authority_mode !== "typed") throw new ExecutionProtocolError("identity_mismatch");
+    return "typed";
   }
-  insertIdentity(database, "execution_runtime_generations", { ...fields, authority_mode: input.authorityMode, runtime_state: "starting",
+  insertIdentity(database, "execution_runtime_generations", { ...fields, authority_mode: "typed", runtime_state: "starting",
     control_state: "connecting", continuation_state: "available", created_at_ms: input.createdAtMs });
-  return input.authorityMode;
+  return "typed";
 }
 function materializeMessage(database: DatabaseSync, input: z.output<typeof attemptInput>): string {
   const attempt = database.prepare("SELECT attempt_id FROM execution_message_attempts WHERE agent_id=? AND room_id=? AND source_message_id=?")
@@ -206,37 +242,48 @@ function materializeTurn(database: DatabaseSync, input: z.output<typeof turnInpu
   const fields = { turn_id: input.turnId, attempt_id: input.attemptId, agent_id: input.agentId, room_id: input.roomId,
     execution_generation_id: input.executionGenerationId, runtime_generation_id: input.runtimeGenerationId,
     provider_continuation_id: input.providerContinuationId, provider_turn_id: input.providerTurnId };
-  if (!exactRow(database, "execution_turns", "turn_id", input.turnId, fields)) {
-    insertIdentity(database, "execution_turns", { ...fields, state: "none", side_effects: "none", created_at_ms: input.createdAtMs });
+  if (!exactRow(database, "runs", "turn_id", input.turnId, fields)) {
+    insertIdentity(database, "runs", { ...fields, state: "none", side_effects: "none", created_at_ms: input.createdAtMs });
   }
 }
 
 /**
- * Structural shadow journal only; lifecycle and delivery authority stay separate.
- * This class owns neither the connection nor provider/delivery authority. Its
- * writes are restricted to execution_* tables; no handles for effects exist.
+ * Append-only execution evidence store and direct lifecycle projector on the
+ * process's single SQLite connection. Does not own the connection or provider
+ * control handles.
  */
 export class ExecutionShadowStore {
   private readonly observers = new WeakSet<ShadowObserver>();
-  private readonly projections = new Map<string, { value: RuntimeProjection; weight: number }>();
-  private readonly budgets = new Map<string, RetainedBudget>();
+  private readonly projections = new Map<string, CachedRuntime>();
+  private readonly budgets = new Map<string, CachedBudget>();
+  private readonly statements = new Map<string, StatementSync>();
   private projectionWeight = 0;
-  private projectionStamp: string | null = null;
-  private readonly lifecycleProjection: LifecycleProjectionLedger;
-  constructor(private readonly database: DatabaseSync) {
-    this.lifecycleProjection = new LifecycleProjectionLedger(database);
-  }
+  /**
+   * Cache entries carry the epoch they were last proven against. The epoch
+   * moves whenever the database stamp moves for a reason this store did not
+   * itself commit. An entry from an older epoch is not dropped: it is checked
+   * against its own journal key (see revalidateRuntime / retainedBudget).
+   */
+  private cacheEpoch = 0;
+  private cacheStamp: string | null = null;
+  private schemaVersion: number | null = null;
+  private agentsTablePresent: boolean | null = null;
+  constructor(
+    private readonly database: DatabaseSync,
+    private readonly options: ExecutionShadowStoreOptions = {},
+  ) {}
 
   private transaction<T>(body: () => T): T {
     this.database.exec("BEGIN IMMEDIATE");
     try {
       this.synchronizeCaches();
+      this.options.assertWriteFence?.();
       const result = body();
       // Own metadata/cursor writes do not invalidate fact budgets or replay.
       // Capture before COMMIT; an external commit afterwards must invalidate us.
       const stamp = this.databaseStamp();
       this.database.exec("COMMIT");
-      this.projectionStamp = stamp;
+      this.cacheStamp = stamp;
       return result;
     }
     catch (error) { this.clearProjections(); this.database.exec("ROLLBACK"); throw error; }
@@ -247,66 +294,172 @@ export class ExecutionShadowStore {
     // second store sharing this connection (including rolled-back writes).
     // schema_version prevents a same-connection DDL change being hidden by cache.
     const stamp = this.required("SELECT total_changes() AS changes,data_version,schema_version FROM pragma_data_version,pragma_schema_version");
-    return `${stamp.changes}:${stamp.data_version}:${stamp.schema_version}`;
+    const schemaVersion = Number(stamp.schema_version);
+    if (this.schemaVersion !== null && this.schemaVersion !== schemaVersion) {
+      // DDL can change what any cached projection or statement means.
+      this.clearProjections();
+      this.statements.clear();
+      this.agentsTablePresent = null;
+    }
+    this.schemaVersion = schemaVersion;
+    return `${stamp.changes}:${stamp.data_version}:${schemaVersion}`;
+  }
+  private hasAgentsTable(): boolean {
+    if (this.agentsTablePresent === null) {
+      this.agentsTablePresent = Boolean(this.row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agents'"));
+    }
+    return this.agentsTablePresent;
   }
   private clearProjections(): void {
     this.projections.clear();
     this.budgets.clear();
     this.projectionWeight = 0;
-    this.projectionStamp = null;
+    this.cacheStamp = null;
   }
   private synchronizeCaches(): void {
     const stamp = this.databaseStamp();
-    if (stamp !== this.projectionStamp) { this.clearProjections(); this.projectionStamp = stamp; }
+    // Someone else wrote (another connection, or another user of this one).
+    // Keep the entries but make each prove its own journal key before use.
+    if (stamp !== this.cacheStamp) { this.cacheEpoch++; this.cacheStamp = stamp; }
   }
-  private rememberBudget(agentId: string, budget: RetainedBudget): void {
+  private rememberBudget(agentId: string, entry: CachedBudget): void {
     this.budgets.delete(agentId);
     if (this.budgets.size >= MAX_CACHED_AGENT_BUDGETS) this.budgets.delete(this.budgets.keys().next().value!);
-    this.budgets.set(agentId, budget);
+    this.budgets.set(agentId, entry);
   }
-  private retainedBudget(agentId: string): RetainedBudget {
+  private retainedBudget(agentId: string): CachedBudget {
     this.synchronizeCaches();
-    let budget = this.budgets.get(agentId);
-    if (!budget) {
+    let entry = this.budgets.get(agentId);
+    if (entry && entry.epoch !== this.cacheEpoch) entry = this.revalidateBudget(agentId, entry);
+    if (!entry) {
+      const windowStart = executionRecordWindowStart(this.database, agentId);
       // Aggregate in SQLite, not a JS array. The extra row proves oversize
       // without scanning an arbitrarily large pre-existing agent journal.
-      const row = this.required(`SELECT COUNT(*) AS facts,COALESCE(SUM(${FACT_BYTE_COST_SQL}),0) AS bytes
-        FROM (SELECT ${FACT_TEXT_COLUMNS.join(",")} FROM execution_facts WHERE agent_id=? LIMIT ${MAX_RETAINED_FACTS_PER_AGENT + 1})`, agentId);
-      budget = { facts: Number(row.facts), bytes: Number(row.bytes) };
+      // Only the agent's current record window counts: see its start.
+      // Fresh prepare: a cold count is rare, and tests observe it by its SQL.
+      const row = this.database.prepare(`SELECT COUNT(*) AS facts,COALESCE(SUM(${FACT_BYTE_COST_SQL}),0) AS bytes,COALESCE(MAX(sequence),0) AS last
+        FROM (SELECT sequence,${FACT_TEXT_COLUMNS.join(",")} FROM execution_facts WHERE agent_id=? AND sequence>? LIMIT ${MAX_RETAINED_FACTS_PER_AGENT + 1})`)
+        .get(agentId, windowStart) as Row;
+      entry = { budget: { facts: Number(row.facts), bytes: Number(row.bytes) }, windowStart, last: Number(row.last), epoch: this.cacheEpoch };
     }
-    this.rememberBudget(agentId, budget);
-    return budget;
+    this.rememberBudget(agentId, entry);
+    return entry;
   }
-  private rememberProjection(runtimeId: string, value: RuntimeProjection): void {
+  /**
+   * An older-epoch budget is still exact when its record window starts at
+   * the same fact and every fact it counted is still there. The journal key
+   * proves the second part: the window holds exactly the counted facts plus
+   * those newer than `last`. Facts are immutable (a trigger refuses UPDATE)
+   * and AUTOINCREMENT never reuses a sequence, so newer facts are appends and
+   * are added on. A deleted fact breaks the count and forces a recount. (Not
+   * caught: a fact deleted and another inserted with that same explicit old
+   * sequence; nothing writes facts that way.)
+   */
+  private revalidateBudget(agentId: string, entry: CachedBudget): CachedBudget | undefined {
+    if (exceededBudget(entry.budget)) return undefined;
+    const windowStart = executionRecordWindowStart(this.database, agentId);
+    if (windowStart !== entry.windowStart) return undefined;
+    const key = this.required(`SELECT COUNT(*) AS seen,COALESCE(MAX(sequence),0) AS last
+      FROM (SELECT sequence FROM execution_facts WHERE agent_id=? AND sequence>? LIMIT ${MAX_RETAINED_FACTS_PER_AGENT + 1})`,
+    agentId, windowStart);
+    const seen = Number(key.seen);
+    const last = Number(key.last);
+    if (seen > MAX_RETAINED_FACTS_PER_AGENT || last < entry.last) return undefined;
+    if (last === entry.last) return seen === entry.budget.facts ? { ...entry, epoch: this.cacheEpoch } : undefined;
+    const added = this.required(`SELECT COUNT(*) AS added,COALESCE(SUM(${FACT_BYTE_COST_SQL}),0) AS bytes
+      FROM execution_facts WHERE agent_id=? AND sequence>?`, agentId, Math.max(entry.last, windowStart));
+    if (entry.budget.facts + Number(added.added) !== seen) return undefined;
+    return { budget: { facts: seen, bytes: entry.budget.bytes + Number(added.bytes) }, windowStart, last, epoch: this.cacheEpoch };
+  }
+  private rememberProjection(runtimeId: string, entry: Omit<CachedRuntime, "weight">): void {
     const old = this.projections.get(runtimeId);
     if (old) { this.projectionWeight -= old.weight; this.projections.delete(runtimeId); }
-    let weight = 1 + value.projection.turns.size * 4;
-    for (const turn of value.projection.turns.values()) weight += turn.operations.size;
+    let weight = 1 + entry.value.projection.turns.size * 4;
+    for (const turn of entry.value.projection.turns.values()) weight += turn.operations.size;
     if (weight > MAX_CACHED_ENTRIES) return;
     while (this.projections.size >= MAX_CACHED_RUNTIMES || this.projectionWeight + weight > MAX_CACHED_ENTRIES) {
       const oldest = this.projections.keys().next().value!;
       this.projectionWeight -= this.projections.get(oldest)!.weight;
       this.projections.delete(oldest);
     }
-    this.projections.set(runtimeId, { value, weight });
+    this.projections.set(runtimeId, { ...entry, weight });
     this.projectionWeight += weight;
   }
-  private cachedProjection(runtimeId: string): RuntimeProjection {
+  private cachedProjection(runtimeId: string): CachedRuntime | Omit<CachedRuntime, "weight"> {
     this.synchronizeCaches();
     const runtime = this.row("SELECT agent_id FROM execution_runtime_generations WHERE runtime_generation_id=?", runtimeId);
-    if (runtime && exceededBudget(this.retainedBudget(String(runtime.agent_id)))) throw new ExecutionProtocolError("retention_limit");
+    if (runtime && exceededBudget(this.retainedBudget(String(runtime.agent_id)).budget)) throw new ExecutionProtocolError("retention_limit");
     const cached = this.projections.get(runtimeId);
     if (cached) {
+      const current = cached.epoch === this.cacheEpoch ? cached : this.revalidateRuntime(runtimeId, cached);
+      if (current) {
+        this.rememberProjection(runtimeId, current);
+        return current;
+      }
+      this.projectionWeight -= cached.weight;
       this.projections.delete(runtimeId);
-      this.projections.set(runtimeId, cached);
-      return cached.value;
     }
-    const value = this.replayRuntime(runtimeId);
-    this.rememberProjection(runtimeId, value);
-    return value;
+    const entry = { ...this.replayRuntime(runtimeId), epoch: this.cacheEpoch };
+    this.rememberProjection(runtimeId, entry);
+    return entry;
+  }
+  /**
+   * An older-epoch projection is still exact when every fact it reduced is
+   * still there, by the same journal key as revalidateBudget: this runtime's
+   * facts are exactly the reduced ones plus those newer than its last
+   * journal sequence. Those newer facts (for example from another
+   * connection) are reduced on top of it, in journal order and with the same
+   * native-event deduplication as a full replay. A deleted fact breaks the
+   * count and the runtime replays from the start.
+   */
+  private revalidateRuntime(runtimeId: string, cached: CachedRuntime): Omit<CachedRuntime, "weight"> | undefined {
+    const last = cached.value.lastJournalSequence;
+    const key = this.required(`SELECT COUNT(*) AS seen,COALESCE(MAX(sequence),0) AS last
+      FROM (SELECT sequence FROM execution_facts WHERE runtime_generation_id=? LIMIT ${MAX_RETAINED_FACTS_PER_AGENT + 1})`, runtimeId);
+    const seen = Number(key.seen);
+    if (seen > MAX_RETAINED_FACTS_PER_AGENT || Number(key.last) < last) return undefined;
+    if (Number(key.last) === last) return seen === cached.replay.facts ? { ...cached, epoch: this.cacheEpoch } : undefined;
+    const rows = this.database.prepare(`SELECT f.*,t.provider_continuation_id,t.provider_turn_id FROM execution_facts f
+      LEFT JOIN runs t ON t.turn_id=f.turn_id WHERE f.runtime_generation_id=? AND f.sequence>? ORDER BY f.sequence
+      LIMIT ${MAX_RETAINED_FACTS_PER_AGENT + 1}`).all(runtimeId, last) as Row[];
+    if (cached.replay.facts + rows.length !== seen) return undefined;
+    const state = { projection: cached.value.projection, unverifiedFacts: cached.value.unverifiedFacts,
+      lastJournalSequence: last, replay: { ...cached.replay } };
+    this.replayInto(state, rows, (row, fact) => this.firstRetainedNativeEvent(row, fact));
+    return { value: { projection: state.projection, unverifiedFacts: state.unverifiedFacts, lastJournalSequence: state.lastJournalSequence },
+      replay: state.replay, epoch: this.cacheEpoch };
+  }
+  /** The first earlier verified witness of this native event, as a full replay would have kept it. */
+  private firstRetainedNativeEvent(row: Row, fact: ExecutionFact): string | undefined {
+    const earlier = this.database.prepare(`SELECT f.*,t.provider_continuation_id,t.provider_turn_id FROM execution_facts f
+      LEFT JOIN runs t ON t.turn_id=f.turn_id WHERE f.runtime_generation_id=? AND f.native_event_id=?
+      AND f.domain=? AND f.kind=? AND f.turn_id IS ? AND f.execution_id IS ? AND f.sequence<? ORDER BY f.sequence`).iterate(
+      fact.runtimeGenerationId, fact.nativeEventId!, fact.domain, fact.kind, "turnId" in fact ? fact.turnId : null,
+      fact.domain === "execution" ? fact.executionId : null, Number(row.sequence),
+    ) as Iterable<Row>;
+    for (const candidate of earlier) {
+      if (unverifiedHistoricalFact(candidate)) continue;
+      return semanticFact(this.decodeFact(candidate));
+    }
+    return undefined;
+  }
+  private statement(sql: string): StatementSync {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      // Every SQL text here is a constant of this module, so the set is
+      // small; the bound only guards against a future dynamic caller.
+      if (this.statements.size >= MAX_CACHED_STATEMENTS) this.statements.clear();
+      statement = this.database.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+  /** Reused statements: callers finish get/run synchronously and never iterate them. */
+  private run(sql: string, ...values: SQLInputValue[]): void {
+    this.statement(sql).run(...values);
   }
   private row(sql: string, ...values: SQLInputValue[]): Row | undefined {
-    return this.database.prepare(sql).get(...values) as Row | undefined;
+    return this.statement(sql).get(...values) as Row | undefined;
   }
   private required(sql: string, ...values: SQLInputValue[]): Row {
     const row = this.row(sql, ...values);
@@ -315,11 +468,11 @@ export class ExecutionShadowStore {
   }
   private insert(table: string, row: Record<string, SQLInputValue>): void {
     // Table/column names are internal constants, never protocol input.
-    this.database.prepare(`INSERT INTO ${table}(${Object.keys(row).join(",")}) VALUES(${Object.keys(row).map(() => "?").join(",")})`)
-      .run(...Object.values(row));
+    this.run(`INSERT INTO ${table}(${Object.keys(row).join(",")}) VALUES(${Object.keys(row).map(() => "?").join(",")})`,
+      ...Object.values(row));
   }
 
-  registerRuntime(value: z.input<typeof runtimeInput>): LifecycleAuthorityMode {
+  registerRuntime(value: z.input<typeof runtimeInput>): "typed" {
     const input = validated(runtimeInput, value);
     return this.transaction(() => materializeRuntimeIdentity(this.database, input));
   }
@@ -347,17 +500,17 @@ export class ExecutionShadowStore {
       this.required("SELECT 1 FROM execution_attempt_generations WHERE attempt_id=? AND execution_generation_id=?", input.attemptId, input.executionGenerationId);
       const runtime = this.required("SELECT * FROM execution_runtime_generations WHERE agent_id=? AND execution_generation_id=? AND runtime_generation_id=?",
         input.agentId, input.executionGenerationId, input.runtimeGenerationId);
-      const existing = this.row("SELECT * FROM execution_turns WHERE turn_id=?", input.turnId);
+      const existing = this.row("SELECT * FROM runs WHERE turn_id=?", input.turnId);
       if (existing) {
         materializeTurn(this.database, input);
         return;
       }
       if (attempt.state !== "active") throw new ExecutionProtocolError("attempt_settled");
-      if (runtime.runtime_state === "exited" || !isTypedCaptureAuthority(runtime.authority_mode)
-        || this.row(runtimeRecoveryStorageAvailable(this.database) ? `SELECT 1 FROM execution_turns t WHERE t.agent_id=? AND t.state IN ('none','active','lost')
+      if (runtime.runtime_state === "exited" || runtime.authority_mode !== "typed"
+        || this.row(runtimeRecoveryStorageAvailable(this.database) ? `SELECT 1 FROM runs t WHERE t.agent_id=? AND t.state IN ('none','active','lost')
           AND NOT EXISTS (SELECT 1 FROM agent_runtime_recoveries r WHERE r.agent_id=t.agent_id
             AND r.runtime_generation_id=t.runtime_generation_id AND r.phase IN ('stopped','complete'))`
-          : "SELECT 1 FROM execution_turns WHERE agent_id=? AND state IN ('none','active','lost')", input.agentId)) {
+          : "SELECT 1 FROM runs WHERE agent_id=? AND state IN ('none','active','lost')", input.agentId)) {
         throw new ExecutionProtocolError("invalid_transition");
       }
       materializeTurn(this.database, input);
@@ -374,12 +527,10 @@ export class ExecutionShadowStore {
     const token = this.transaction((): ShadowObserver => {
       const subject = this.required("SELECT * FROM execution_runtime_generations WHERE agent_id=? AND runtime_generation_id=?", input.agentId, input.subjectRuntimeGenerationId);
       const observer = this.required("SELECT * FROM execution_runtime_generations WHERE agent_id=? AND runtime_generation_id=?", input.agentId, input.observerRuntimeGenerationId);
-      // Cursor recovery may observe a shadow-born turn from a typed-born child
-      // (or the reverse); each exact runtime keeps its own frozen authority.
-      if (observer.runtime_state === "exited" || !isTypedCaptureAuthority(observer.authority_mode) || !isTypedCaptureAuthority(subject.authority_mode)
+      if (observer.runtime_state === "exited" || observer.authority_mode !== "typed" || subject.authority_mode !== "typed"
         || observer.provider !== subject.provider) throw new ExecutionProtocolError("identity_mismatch");
       if (input.recovery) {
-        this.required(`SELECT 1 FROM execution_turns WHERE turn_id=? AND agent_id=? AND execution_generation_id=?
+        this.required(`SELECT 1 FROM runs WHERE turn_id=? AND agent_id=? AND execution_generation_id=?
           AND runtime_generation_id=? AND provider_continuation_id=? AND provider_turn_id=?`,
         input.recovery.turnId, input.agentId, subject.execution_generation_id, subject.runtime_generation_id,
         input.recovery.providerContinuationId, input.recovery.providerTurnId);
@@ -412,15 +563,15 @@ export class ExecutionShadowStore {
       const lastSourceSequence = sameSource ? Number(current.last_source_sequence) : 0;
       const maxObservedSequence = sameSource ? Number(current.max_observed_sequence) : 0;
       const epoch = input.expectedEpoch + 1;
-      this.database.prepare(`INSERT INTO execution_observers(agent_id,execution_generation_id,runtime_generation_id,
+      this.run(`INSERT INTO execution_observers(agent_id,execution_generation_id,runtime_generation_id,
         observer_execution_generation_id,observer_runtime_generation_id,daemon_generation_id,observer_epoch,
         last_source_sequence,max_observed_sequence,recovery_turn_id,bound_at_ms,source_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(agent_id) DO UPDATE SET execution_generation_id=excluded.execution_generation_id,runtime_generation_id=excluded.runtime_generation_id,
         observer_execution_generation_id=excluded.observer_execution_generation_id,observer_runtime_generation_id=excluded.observer_runtime_generation_id,
         daemon_generation_id=excluded.daemon_generation_id,observer_epoch=excluded.observer_epoch,
         last_source_sequence=excluded.last_source_sequence,max_observed_sequence=excluded.max_observed_sequence,
-        recovery_turn_id=excluded.recovery_turn_id,bound_at_ms=excluded.bound_at_ms,source_id=excluded.source_id`)
-        .run(input.agentId, subject.execution_generation_id, subject.runtime_generation_id, observer.execution_generation_id,
+        recovery_turn_id=excluded.recovery_turn_id,bound_at_ms=excluded.bound_at_ms,source_id=excluded.source_id`,
+        input.agentId, subject.execution_generation_id, subject.runtime_generation_id, observer.execution_generation_id,
           observer.runtime_generation_id, input.daemonGenerationId, epoch, lastSourceSequence, maxObservedSequence,
           input.recovery?.turnId ?? null, input.boundAtMs, input.sourceId);
       if (!sameSource) this.insert("execution_observer_sources", { agent_id: input.agentId, source_id: input.sourceId });
@@ -451,8 +602,7 @@ export class ExecutionShadowStore {
       const current = this.currentObserver(sourceId, token);
       if (latestSequence < Number(current.last_source_sequence)) throw new ExecutionProtocolError("source_gap");
       if (latestSequence <= Number(current.max_observed_sequence)) return;
-      this.database.prepare("UPDATE execution_observers SET max_observed_sequence=MAX(max_observed_sequence,?) WHERE agent_id=?")
-        .run(latestSequence, token.agentId);
+      this.run("UPDATE execution_observers SET max_observed_sequence=MAX(max_observed_sequence,?) WHERE agent_id=?", latestSequence, token.agentId);
     });
   }
 
@@ -471,30 +621,42 @@ export class ExecutionShadowStore {
   }
 
   /** sourceId must come from the observation, not be copied from the token. */
-  ingest(sourceId: string, token: ShadowObserver, value: unknown): ShadowIngestion {
+  ingest(
+    sourceId: string,
+    token: ShadowObserver,
+    value: unknown,
+    ingestOptions?: { liveInstallation?: ShadowIngestInstallation | null },
+  ): ShadowIngestion {
     const fact = parseExecutionFact(value);
     if (!this.observers.has(token)) throw new ExecutionProtocolError("stale_observer");
     if (validated(id, sourceId) !== token.sourceId) throw new ExecutionProtocolError("identity_mismatch");
-    let committed: { value: RuntimeProjection; budget: RetainedBudget; stamp: string } | undefined;
+    let committed: { runtime: Omit<CachedRuntime, "weight">; budget: CachedBudget } | undefined;
     const result = this.transaction<ShadowIngestion>(() => {
       const current = this.currentObserver(sourceId, token);
       if (fact.observerEpoch !== token.epoch) throw new ExecutionProtocolError("stale_observer");
       if (fact.agentId !== token.agentId) throw new ExecutionProtocolError("identity_mismatch");
       let retainedTurn: Row | undefined;
-      let retainedRuntime: Row | undefined;
       if (fact.domain === "turn" || fact.domain === "execution") {
         if (fact.runtimeGenerationId !== token.runtimeGenerationId || fact.executionGenerationId !== token.executionGenerationId
           || (token.recoveryTurnId !== null && token.recoveryTurnId !== fact.turnId)) throw new ExecutionProtocolError("identity_mismatch");
-        retainedTurn = this.required(`SELECT * FROM execution_turns WHERE turn_id=? AND agent_id=? AND execution_generation_id=?
+        retainedTurn = this.required(`SELECT * FROM runs WHERE turn_id=? AND agent_id=? AND execution_generation_id=?
           AND runtime_generation_id=? AND provider_continuation_id=? AND provider_turn_id=?`, fact.turnId, fact.agentId,
         fact.executionGenerationId, fact.runtimeGenerationId, fact.providerContinuationId, fact.providerTurnId);
-        retainedRuntime = this.required("SELECT * FROM execution_runtime_generations WHERE runtime_generation_id=?", fact.runtimeGenerationId);
       } else if (fact.runtimeGenerationId !== token.observerRuntimeGenerationId || fact.executionGenerationId !== token.observerExecutionGenerationId) {
         throw new ExecutionProtocolError("identity_mismatch");
       }
+      // Same rows as `fact_id=? OR (agent_id=? AND observer_epoch=? AND
+      // source_sequence=?)`, in the order that OR plan returns them: fact_id
+      // first, then journal order. The second probe reaches the unique
+      // (runtime, epoch, source) key through the agent's own runtimes (every
+      // fact's runtime belongs to its agent by foreign key) instead of
+      // reading every retained fact of the agent.
       const duplicate = this.row(`SELECT f.*,t.provider_continuation_id,t.provider_turn_id FROM execution_facts f
-        LEFT JOIN execution_turns t ON t.turn_id=f.turn_id WHERE f.fact_id=? OR (f.agent_id=? AND f.observer_epoch=? AND f.source_sequence=?)`,
-      fact.factId, fact.agentId, fact.observerEpoch, fact.sourceSequence);
+        LEFT JOIN runs t ON t.turn_id=f.turn_id WHERE f.fact_id=?`, fact.factId)
+        ?? this.row(`SELECT f.*,t.provider_continuation_id,t.provider_turn_id FROM execution_runtime_generations r
+          CROSS JOIN execution_facts f ON f.runtime_generation_id=r.runtime_generation_id AND f.observer_epoch=? AND f.source_sequence=?
+          LEFT JOIN runs t ON t.turn_id=f.turn_id WHERE r.agent_id=? AND f.agent_id=? ORDER BY f.sequence LIMIT 1`,
+        fact.observerEpoch, fact.sourceSequence, fact.agentId, fact.agentId);
       if (duplicate) {
         if (JSON.stringify(this.decodeFact(duplicate)) !== JSON.stringify(fact)) throw new ExecutionProtocolError("sequence_conflict");
         // An exact stored witness consumes no capacity. A native-event replay
@@ -505,6 +667,8 @@ export class ExecutionShadowStore {
       if (fact.sourceSequence < expected) throw new ExecutionProtocolError("sequence_conflict");
       const stored: Row = {
         fact_id: fact.factId, agent_id: fact.agentId, execution_generation_id: fact.executionGenerationId, runtime_generation_id: fact.runtimeGenerationId,
+        observer_execution_generation_id: current.observer_execution_generation_id,
+        observer_runtime_generation_id: current.observer_runtime_generation_id,
         observer_epoch: fact.observerEpoch, source_sequence: fact.sourceSequence, native_event_id: fact.nativeEventId ?? null,
         turn_id: "turnId" in fact ? fact.turnId : null, execution_id: fact.domain === "execution" ? fact.executionId : null,
         domain: fact.domain, kind: fact.kind, state: "state" in fact ? fact.state : null,
@@ -515,28 +679,27 @@ export class ExecutionShadowStore {
         control_evidence: "controlEvidence" in fact ? fact.controlEvidence ?? null : null,
       };
       const retained = this.retainedBudget(fact.agentId);
-      const budget = { facts: retained.facts + 1, bytes: retained.bytes + factBytes(stored) };
+      const storedBytes = factBytes(stored);
+      const budget = { facts: retained.budget.facts + 1, bytes: retained.budget.bytes + storedBytes };
       const limit = exceededBudget(budget);
       if (limit) {
         // Capture is suspended, not provider work. Remember the unaccepted
         // source position so neither rebind nor a new source can erase the gap.
-        this.database.prepare("UPDATE execution_observers SET max_observed_sequence=MAX(max_observed_sequence,?) WHERE agent_id=?")
-          .run(fact.sourceSequence, fact.agentId);
+        this.run("UPDATE execution_observers SET max_observed_sequence=MAX(max_observed_sequence,?) WHERE agent_id=?", fact.sourceSequence, fact.agentId);
         return { status: "retention_limit", limit, expectedSourceSequence: expected, observedSourceSequence: fact.sourceSequence };
       }
       if (fact.sourceSequence > expected) {
-        this.database.prepare("UPDATE execution_observers SET max_observed_sequence=MAX(max_observed_sequence,?) WHERE agent_id=?")
-          .run(fact.sourceSequence, fact.agentId);
+        this.run("UPDATE execution_observers SET max_observed_sequence=MAX(max_observed_sequence,?) WHERE agent_id=?", fact.sourceSequence, fact.agentId);
         return { status: "gap", expectedSourceSequence: expected, observedSourceSequence: fact.sourceSequence };
       }
       let replay = false;
       if (fact.nativeEventId !== undefined) {
-        const observations = this.database.prepare(`SELECT f.*,t.provider_continuation_id,t.provider_turn_id FROM execution_facts f
-          LEFT JOIN execution_turns t ON t.turn_id=f.turn_id WHERE f.runtime_generation_id=? AND f.native_event_id=?
-          AND f.domain=? AND f.kind=? AND f.turn_id IS ? AND f.execution_id IS ? ORDER BY f.sequence`).iterate(
+        const observations = this.statement(`SELECT f.*,t.provider_continuation_id,t.provider_turn_id FROM execution_facts f
+          LEFT JOIN runs t ON t.turn_id=f.turn_id WHERE f.runtime_generation_id=? AND f.native_event_id=?
+          AND f.domain=? AND f.kind=? AND f.turn_id IS ? AND f.execution_id IS ? ORDER BY f.sequence`).all(
           fact.runtimeGenerationId, fact.nativeEventId, fact.domain, fact.kind, "turnId" in fact ? fact.turnId : null,
           fact.domain === "execution" ? fact.executionId : null,
-        ) as Iterable<Row>;
+        ) as Row[];
         for (const observation of observations) {
           if (unverifiedHistoricalFact(observation)) continue;
           if (semanticFact(this.decodeFact(observation)) !== semanticFact(fact)) throw new ExecutionProtocolError("sequence_conflict");
@@ -557,109 +720,344 @@ export class ExecutionShadowStore {
         }
       }
       const previous = this.cachedProjection(fact.runtimeGenerationId);
-      const next = replay ? previous.projection : reduceExecutionFact(previous.projection, fact);
+      const next = replay ? previous.value.projection : reduceParsedExecutionFact(previous.value.projection, fact);
       this.insert("execution_facts", stored);
       const journalSequence = Number(this.required("SELECT sequence FROM execution_facts WHERE fact_id=?", fact.factId).sequence);
-      if (fact.domain !== "execution") {
-        const subjectRuntime = retainedRuntime ?? this.required(
-          "SELECT * FROM execution_runtime_generations WHERE agent_id=? AND execution_generation_id=? AND runtime_generation_id=?",
-          fact.agentId, fact.executionGenerationId, fact.runtimeGenerationId,
-        );
-        const observerRuntime = this.required(
-          "SELECT * FROM execution_runtime_generations WHERE agent_id=? AND execution_generation_id=? AND runtime_generation_id=?",
-          fact.agentId, current.observer_execution_generation_id, current.observer_runtime_generation_id,
-        );
-        const effectKind = replay ? "none" : lifecycleEffectKind(fact, String(subjectRuntime.provider));
-        const operational = subjectRuntime.authority_mode === "typed"
-          && observerRuntime.authority_mode === "typed"
-          && effectKind !== "none";
-        const state = operational ? "pending"
-          : subjectRuntime.authority_mode === "typed_shadow" || observerRuntime.authority_mode === "typed_shadow"
-            ? "shadowed" : "applied";
-        this.insert("execution_lifecycle_effects", {
-          fact_id: fact.factId,
-          fact_sequence: journalSequence,
-          agent_id: fact.agentId,
-          observer_execution_generation_id: current.observer_execution_generation_id,
-          observer_runtime_generation_id: current.observer_runtime_generation_id,
-          observer_epoch: fact.observerEpoch,
-          subject_authority_mode: subjectRuntime.authority_mode,
-          observer_authority_mode: observerRuntime.authority_mode,
-          effect_kind: effectKind,
-          state,
-          created_at_ms: fact.observedAtMs,
-          disposed_at_ms: operational ? null : fact.observedAtMs,
-        });
-      }
-      this.recordLifecycleProjection(fact, retainedTurn, retainedRuntime);
-      this.database.prepare("UPDATE execution_observers SET last_source_sequence=?,max_observed_sequence=MAX(max_observed_sequence,?) WHERE agent_id=?")
-        .run(fact.sourceSequence, fact.sourceSequence, fact.agentId);
+      this.run("UPDATE execution_observers SET last_source_sequence=?,max_observed_sequence=MAX(max_observed_sequence,?) WHERE agent_id=?",
+        fact.sourceSequence, fact.sourceSequence, fact.agentId);
       if (!replay && fact.domain === "runtime") {
-        this.database.prepare(`UPDATE execution_runtime_generations SET runtime_state=?,
-          ended_at_ms=CASE WHEN ?='exited' THEN COALESCE(ended_at_ms,MAX(created_at_ms,?)) ELSE NULL END WHERE runtime_generation_id=?`)
-          .run(next.runtime, next.runtime, fact.observedAtMs, fact.runtimeGenerationId);
+        this.run(`UPDATE execution_runtime_generations SET runtime_state=?,
+          ended_at_ms=CASE WHEN ?='exited' THEN COALESCE(ended_at_ms,MAX(created_at_ms,?)) ELSE NULL END WHERE runtime_generation_id=?`,
+        next.runtime, next.runtime, fact.observedAtMs, fact.runtimeGenerationId);
       } else if (!replay && fact.domain === "control") {
-        this.database.prepare("UPDATE execution_runtime_generations SET control_state=? WHERE runtime_generation_id=?").run(next.control, fact.runtimeGenerationId);
+        this.run("UPDATE execution_runtime_generations SET control_state=? WHERE runtime_generation_id=?", next.control, fact.runtimeGenerationId);
       } else if (!replay && fact.domain === "continuation") {
-        this.database.prepare("UPDATE execution_runtime_generations SET continuation_state=? WHERE runtime_generation_id=?").run(next.continuation, fact.runtimeGenerationId);
+        this.run("UPDATE execution_runtime_generations SET continuation_state=? WHERE runtime_generation_id=?", next.continuation, fact.runtimeGenerationId);
       } else if (!replay && (fact.domain === "turn" || fact.domain === "execution")) {
         const turn = next.turns.get(fact.turnId)!;
         const sideEffects = combineSideEffects(retainedTurn!.side_effects as SideEffectState, turn.sideEffects);
         if (fact.domain === "execution") {
           // Late tool outcomes cannot rewrite independent native-turn state,
           // including migrated terminals whose exact outcome remains unknown.
-          this.database.prepare("UPDATE execution_turns SET side_effects=? WHERE turn_id=?").run(sideEffects, fact.turnId);
+          this.run("UPDATE runs SET side_effects=? WHERE turn_id=?", sideEffects, fact.turnId);
         } else {
-          this.database.prepare(`UPDATE execution_turns SET state=?,side_effects=?,
-            ended_at_ms=CASE WHEN ? IN ('terminal','lost') THEN COALESCE(ended_at_ms,MAX(created_at_ms,?)) ELSE NULL END WHERE turn_id=?`)
-            .run(turn.state, sideEffects, turn.state, fact.observedAtMs, fact.turnId);
+          this.run(`UPDATE runs SET state=?,side_effects=?,
+            ended_at_ms=CASE WHEN ? IN ('terminal','lost') THEN COALESCE(ended_at_ms,MAX(created_at_ms,?)) ELSE NULL END WHERE turn_id=?`,
+          turn.state, sideEffects, turn.state, fact.observedAtMs, fact.turnId);
+        }
+      }
+      let lifecycleProjection: LifecycleProjectionOutcome | undefined;
+      let projectedObservedState: ObservedState | null = null;
+      if (!replay && this.hasAgentsTable()) {
+        // First retry any durable pending lifecycle projection before evaluating
+        // the incoming fact so FIFO ordering is preserved and an unrelated
+        // superseded incoming fact never drops earlier pending work.
+        const existingPendingOutcome = this.tryApplyPendingLifecycle(current, ingestOptions?.liveInstallation);
+        let hasPendingRemaining = existingPendingOutcome.status === "pending";
+        if (existingPendingOutcome.status === "applied") {
+          projectedObservedState = existingPendingOutcome.observedState;
+        }
+        if (fact.domain !== "execution") {
+          const subjectRuntime = this.required(
+            "SELECT * FROM execution_runtime_generations WHERE agent_id=? AND execution_generation_id=? AND runtime_generation_id=?",
+            fact.agentId, fact.executionGenerationId, fact.runtimeGenerationId,
+          );
+          const observerRuntime = this.required(
+            "SELECT * FROM execution_runtime_generations WHERE agent_id=? AND execution_generation_id=? AND runtime_generation_id=?",
+            fact.agentId, current.observer_execution_generation_id, current.observer_runtime_generation_id,
+          );
+          const effectKind = lifecycleEffectKind(fact, String(subjectRuntime.provider));
+          if (effectKind !== "none"
+            && subjectRuntime.authority_mode === "typed"
+            && observerRuntime.authority_mode === "typed") {
+            const incoming = this.projectLifecycleToAgent(
+              fact,
+              effectKind,
+              current,
+              subjectRuntime,
+              observerRuntime,
+              ingestOptions?.liveInstallation,
+            );
+            if (incoming.status === "applied") {
+              if (hasPendingRemaining) {
+                this.run("UPDATE execution_observers SET pending_lifecycle_fact_id=NULL WHERE agent_id=?", fact.agentId);
+                hasPendingRemaining = false;
+              }
+              projectedObservedState = incoming.observedState;
+              lifecycleProjection = incoming;
+            } else if (incoming.status === "pending") {
+              const incomingIsRuntimeReady = fact.domain === "runtime" && fact.state === "ready";
+              if (!hasPendingRemaining || !incomingIsRuntimeReady) {
+                this.run("UPDATE execution_observers SET pending_lifecycle_fact_id=? WHERE agent_id=?",
+                  fact.factId, fact.agentId);
+                hasPendingRemaining = true;
+              }
+              lifecycleProjection = { status: "pending" };
+            } else {
+              // An unrelated superseded incoming fact (for example runtime/ready
+              // after the agent is already idle) MUST NOT erase a different
+              // pending projection such as an active turn awaiting alignment.
+              lifecycleProjection = hasPendingRemaining ? { status: "pending" } : { status: "superseded" };
+            }
+          } else if (hasPendingRemaining) {
+            lifecycleProjection = { status: "pending" };
+          }
+        } else if (hasPendingRemaining) {
+          lifecycleProjection = { status: "pending" };
         }
       }
       // Capture under the write transaction, never bless an external commit
       // racing after COMMIT. Publish this candidate to the cache only on success.
-      committed = { value: { projection: next, unverifiedFacts: previous.unverifiedFacts, lastJournalSequence: journalSequence }, budget, stamp: this.databaseStamp() };
+      // The candidate becomes current only if COMMIT succeeds; transaction()
+      // then records this write's stamp, so later foreign writes still show.
+      committed = {
+        runtime: { value: { projection: next, unverifiedFacts: previous.value.unverifiedFacts, lastJournalSequence: journalSequence },
+          replay: { facts: previous.replay.facts + 1, bytes: previous.replay.bytes + storedBytes }, epoch: this.cacheEpoch },
+        budget: { budget, windowStart: retained.windowStart, last: journalSequence, epoch: this.cacheEpoch },
+      };
       return {
         status: replay ? "duplicate" : "accepted", journalSequence,
         gapPending: Number(current.max_observed_sequence) > fact.sourceSequence,
+        ...(projectedObservedState !== null ? { projectedObservedState } : {}),
+        ...(lifecycleProjection !== undefined ? { lifecycleProjection } : {}),
       };
     });
     if (committed) {
-      this.projectionStamp = committed.stamp;
-      this.rememberProjection(fact.runtimeGenerationId, committed.value);
+      this.rememberProjection(fact.runtimeGenerationId, committed.runtime);
       this.rememberBudget(fact.agentId, committed.budget);
     }
     return result;
   }
 
-  recordLegacyLifecycle(value: LifecycleProjectionObservation): void {
-    this.lifecycleProjection.recordLegacy(value);
-  }
-
-  recordLifecycleProjectionUnavailable(provider: LifecycleProjectionProvider, count: number): void {
-    this.lifecycleProjection.recordUnavailable(provider, count);
-  }
-
-  lifecycleProjectionDiagnostics(): LifecycleProjectionDiagnostics {
-    return this.lifecycleProjection.diagnostics();
-  }
-
-  private recordLifecycleProjection(fact: ExecutionFact, retainedTurn: Row | undefined, retainedRuntime: Row | undefined): void {
-    if (fact.domain !== "turn" || fact.nativeEventId === undefined
-      || (fact.state !== "active" && fact.state !== "terminal") || !retainedTurn || !retainedRuntime) return;
-    const provider = String(retainedRuntime.provider);
-    if (!(["codex", "claude-code", "cursor", "open-model"] as const).includes(provider as LifecycleProjectionProvider)) return;
-    const generation = this.required(`SELECT workspace_id FROM execution_attempt_generations
-      WHERE attempt_id=? AND execution_generation_id=? AND agent_id=?`, retainedTurn.attempt_id,
-    fact.executionGenerationId, fact.agentId);
-    this.lifecycleProjection.recordTypedInCurrentTransaction({
-      agentId: fact.agentId,
-      provider: provider as LifecycleProjectionProvider,
-      workAttemptId: String(generation.workspace_id),
-      executionGenerationId: fact.executionGenerationId,
-      nativeEventId: fact.nativeEventId,
-      phase: fact.state === "active" ? "turn_active" : "turn_terminal",
-      state: fact.state === "active" ? "working" : "terminal",
+  /**
+   * Retries any durable pending lifecycle projection referenced by
+   * `execution_observers.pending_lifecycle_fact_id` for `agentId`. Fast no-op
+   * (no write lock) when no projection is pending.
+   */
+  retryPendingLifecycleProjection(
+    agentId: string,
+    liveInstallation?: ShadowIngestInstallation | null,
+  ): LifecycleProjectionOutcome | { status: "none" } {
+    if (!this.hasAgentsTable()) return { status: "none" };
+    const peek = this.row("SELECT pending_lifecycle_fact_id FROM execution_observers WHERE agent_id=?", agentId);
+    if (!peek || peek.pending_lifecycle_fact_id === null) return { status: "none" };
+    return this.transaction(() => {
+      const current = this.row("SELECT * FROM execution_observers WHERE agent_id=?", agentId);
+      if (!current || current.pending_lifecycle_fact_id === null) return { status: "none" };
+      return this.tryApplyPendingLifecycle(current, liveInstallation);
     });
+  }
+
+  /**
+   * Retries a previously pending lifecycle projection inside a fenced write
+   * transaction once the lane's live installation or `agents` row advances.
+   */
+  retryLifecycleProjection(
+    pending: PendingLifecycleProjection,
+    liveInstallation?: ShadowIngestInstallation | null,
+  ): LifecycleProjectionOutcome {
+    return this.transaction(() => {
+      if (!this.hasAgentsTable()) return { status: "superseded" };
+      const current = this.row("SELECT * FROM execution_observers WHERE agent_id=?", pending.fact.agentId);
+      if (!current
+        || String(current.observer_execution_generation_id) !== pending.observerExecutionGenerationId
+        || String(current.observer_runtime_generation_id) !== pending.observerRuntimeGenerationId) {
+        if (current?.pending_lifecycle_fact_id !== null) {
+          this.run("UPDATE execution_observers SET pending_lifecycle_fact_id=NULL WHERE agent_id=?", pending.fact.agentId);
+        }
+        return { status: "superseded" };
+      }
+      const outcome = this.evaluatePendingLifecycle(pending, current, liveInstallation);
+      if (outcome.status === "applied" || outcome.status === "superseded") {
+        this.run("UPDATE execution_observers SET pending_lifecycle_fact_id=NULL WHERE agent_id=?", pending.fact.agentId);
+      }
+      return outcome;
+    });
+  }
+
+  private tryApplyPendingLifecycle(
+    current: Row,
+    liveInstallation?: ShadowIngestInstallation | null,
+  ): LifecycleProjectionOutcome | { status: "none" } {
+    if (typeof current.pending_lifecycle_fact_id !== "string") return { status: "none" };
+    const agentId = String(current.agent_id);
+    const factRow = this.row(`SELECT f.*,t.provider_continuation_id,t.provider_turn_id
+      FROM execution_facts f LEFT JOIN runs t ON t.turn_id=f.turn_id
+      WHERE f.fact_id=? AND f.agent_id=?`, current.pending_lifecycle_fact_id, agentId);
+    if (!factRow) {
+      this.run("UPDATE execution_observers SET pending_lifecycle_fact_id=NULL WHERE agent_id=?", agentId);
+      return { status: "superseded" };
+    }
+    const pending: PendingLifecycleProjection = {
+      fact: this.decodeFact(factRow),
+      observerExecutionGenerationId: String(factRow.observer_execution_generation_id),
+      observerRuntimeGenerationId: String(factRow.observer_runtime_generation_id),
+    };
+    const outcome = this.evaluatePendingLifecycle(pending, current, liveInstallation);
+    if (outcome.status === "applied" || outcome.status === "superseded") {
+      this.run("UPDATE execution_observers SET pending_lifecycle_fact_id=NULL WHERE agent_id=?", agentId);
+    }
+    return outcome;
+  }
+
+  private evaluatePendingLifecycle(
+    pending: PendingLifecycleProjection,
+    current: Row,
+    liveInstallation?: ShadowIngestInstallation | null,
+  ): LifecycleProjectionOutcome {
+    if (String(current.observer_execution_generation_id) !== pending.observerExecutionGenerationId
+      || String(current.observer_runtime_generation_id) !== pending.observerRuntimeGenerationId) {
+      return { status: "superseded" };
+    }
+    const subjectRuntime = this.row(
+      "SELECT * FROM execution_runtime_generations WHERE agent_id=? AND execution_generation_id=? AND runtime_generation_id=?",
+      pending.fact.agentId, pending.fact.executionGenerationId, pending.fact.runtimeGenerationId,
+    );
+    const observerRuntime = this.row(
+      "SELECT * FROM execution_runtime_generations WHERE agent_id=? AND execution_generation_id=? AND runtime_generation_id=?",
+      pending.fact.agentId, pending.observerExecutionGenerationId, pending.observerRuntimeGenerationId,
+    );
+    if (!subjectRuntime || !observerRuntime
+      || subjectRuntime.authority_mode !== "typed"
+      || observerRuntime.authority_mode !== "typed") {
+      return { status: "superseded" };
+    }
+    const effectKind = lifecycleEffectKind(pending.fact, String(subjectRuntime.provider));
+    if (effectKind === "none") return { status: "superseded" };
+    return this.projectLifecycleToAgent(
+      pending.fact,
+      effectKind,
+      current,
+      subjectRuntime,
+      observerRuntime,
+      liveInstallation,
+    );
+  }
+
+  /**
+   * Direct in-transaction lifecycle projection onto `agents`, replacing the
+   * deleted `execution_lifecycle_effects` queue and async coordinator.
+   */
+  private projectLifecycleToAgent(
+    fact: ExecutionFact,
+    effectKind: "manifest_working" | "manifest_idle" | "manifest_failed",
+    observer: Row,
+    subjectRuntime: Row,
+    observerRuntime: Row,
+    liveInstallation?: ShadowIngestInstallation | null,
+  ): LifecycleProjectionOutcome {
+    const agent = this.row(`SELECT desired_state,observed_state,condition,work_attempt_id,
+      provider_work_attempt_id,provider_continuation_id,provider_execution_generation_id,
+      provider_connection_json,runtime_configuration_revision,turn_control_json
+      FROM agents WHERE agent_id=?`, fact.agentId);
+    if (!agent) return { status: "superseded" };
+    const manifestConnection = typeof agent.provider_connection_json === "string"
+      ? JSON.parse(agent.provider_connection_json) as DaemonProviderConnection
+      : null;
+    const manifestRuntimeId = typeof agent.provider_execution_generation_id === "string"
+      && manifestConnection && manifestConnection.pid !== null && manifestConnection.pid !== undefined
+      && manifestConnection.processIdentity
+      ? executionRuntimeStorageIdentity(fact.agentId, agent.provider_execution_generation_id,
+        manifestConnection.kind, manifestConnection.pid, manifestConnection.processIdentity)
+      : null;
+    const observerExecutionGenerationId = String(observer.observer_execution_generation_id);
+    const observerRuntimeGenerationId = String(observer.observer_runtime_generation_id);
+    const terminal = typeof agent.provider_work_attempt_id === "string"
+      ? this.row(`SELECT terminal_json FROM work_attempt_executions
+          WHERE work_attempt_id=? AND execution_generation_id=?`,
+        agent.provider_work_attempt_id, observerExecutionGenerationId)
+      : undefined;
+    const durableBirth = manifestRuntimeId === observerRuntimeGenerationId
+      && agent.provider_execution_generation_id === observerExecutionGenerationId;
+    const runtimeFailure = effectKind === "manifest_failed";
+    // The terminal coordinator records the planned exit as recovering.
+    if (runtimeFailure && this.options.configurationReplacementPlanned?.(fact.agentId)) return { status: "superseded" };
+    const cursorTurnEffect = subjectRuntime.provider === "cursor"
+      && fact.domain === "turn" && (fact.state === "terminal" || fact.state === "lost");
+    const runtimeReady = effectKind === "manifest_idle"
+      && fact.domain === "runtime" && fact.state === "ready";
+    const turnControl = typeof agent.turn_control_json === "string"
+      ? JSON.parse(agent.turn_control_json) as Record<string, unknown>
+      : null;
+    const completedStopTurn = agent.desired_state === "running"
+      && turnControl?.execution_generation_id === agent.provider_execution_generation_id
+      && turnControl?.status === "completed"
+      && turnControl?.has_correction === false
+      && turnControl?.interrupted === true
+      && turnControl?.resumed === false
+      && turnControl?.state === "idle";
+    const definitivelyStale = !durableBirth
+      || (!runtimeFailure && !cursorTurnEffect && (subjectRuntime.runtime_state === "exited"
+        || observerRuntime.runtime_state === "exited" || (terminal?.terminal_json ?? null) !== null))
+      || (runtimeReady && !["starting", "recovering"].includes(String(agent.observed_state)))
+      || (runtimeFailure && completedStopTurn)
+      || agent.desired_state !== "running"
+      || agent.condition === "quarantined";
+    if (definitivelyStale) return { status: "superseded" };
+
+    const bothRuntimesExited = subjectRuntime.runtime_state === "exited"
+      && observerRuntime.runtime_state === "exited";
+    const durableCursorTurn = cursorTurnEffect && durableBirth && bothRuntimesExited;
+    if (liveInstallation === null) {
+      if (!runtimeFailure && !durableCursorTurn) return { status: "pending" };
+      if (!bothRuntimesExited
+        || Number(agent.runtime_configuration_revision) !== Number(observerRuntime.config_revision)) {
+        return { status: "pending" };
+      }
+    } else if (liveInstallation !== undefined) {
+      if (liveInstallation.providerConnection.pid === null || !liveInstallation.providerConnection.processIdentity) {
+        return { status: "pending" };
+      }
+      const exactRuntimeId = executionRuntimeStorageIdentity(
+        fact.agentId,
+        liveInstallation.executionGenerationId,
+        liveInstallation.providerConnection.kind,
+        liveInstallation.providerConnection.pid,
+        liveInstallation.providerConnection.processIdentity,
+      );
+      if (exactRuntimeId !== observerRuntimeGenerationId
+        || Number(agent.runtime_configuration_revision) !== liveInstallation.configurationRevision
+        || agent.work_attempt_id !== liveInstallation.workAttemptId
+        || agent.provider_work_attempt_id !== liveInstallation.workAttemptId
+        || agent.provider_continuation_id !== liveInstallation.providerContinuationId
+        || agent.provider_execution_generation_id !== liveInstallation.executionGenerationId
+        || !sameProviderActionConnectionSnapshot(manifestConnection ?? undefined, liveInstallation.providerConnection)) {
+        return { status: "pending" };
+      }
+    } else if (Number(agent.runtime_configuration_revision) !== Number(observerRuntime.config_revision)) {
+      return { status: "pending" };
+    }
+
+    const observedAt = new Date(fact.observedAtMs).toISOString();
+    const observedState: ObservedState = effectKind === "manifest_working" ? "working"
+      : effectKind === "manifest_failed" ? "failed" : "idle";
+    const nativeLivenessJson = JSON.stringify({
+      state: effectKind === "manifest_working" ? "active"
+        : effectKind === "manifest_failed" ? "terminal" : "idle",
+      observed_at: observedAt,
+      detail: effectKind === "manifest_working" ? "Provider turn active"
+        : effectKind === "manifest_failed" ? "Provider runtime unavailable"
+          : runtimeReady ? "Provider runtime ready" : "Provider turn terminal",
+    });
+    if (runtimeReady) {
+      this.run(`UPDATE agents
+        SET observed_state=?,native_liveness_json=?,ready_reached_at=COALESCE(ready_reached_at,?),version=version+1
+        WHERE agent_id=?`, observedState, nativeLivenessJson, observedAt, fact.agentId);
+    } else {
+      this.run(`UPDATE agents
+        SET observed_state=?,native_liveness_json=?,version=version+1
+        WHERE agent_id=?`, observedState, nativeLivenessJson, fact.agentId);
+    }
+    return { status: "applied", observedState };
+  }
+
+  /**
+   * Whether the agent's record holds more facts than one window's worth: it
+   * has rolled over at a recovery boundary into a later window.
+   */
+  private recordRolledOver(agentId: string): boolean {
+    return Boolean(this.row(`SELECT 1 FROM execution_facts INDEXED BY execution_facts_agent_sequence
+      WHERE agent_id=? ORDER BY sequence DESC LIMIT 1 OFFSET ${MAX_RETAINED_FACTS_PER_AGENT}`, agentId));
   }
 
   /** A bounded, coherent view of retained evidence, never provider authority. */
@@ -669,19 +1067,31 @@ export class ExecutionShadowStore {
       validated(id, agentId); validated(id, roomId); validated(id, sourceMessageId);
       if (!this.database.isTransaction) { this.database.exec("BEGIN"); ownsSnapshot = true; }
       this.clearProjections();
-      if (exceededBudget(this.retainedBudget(agentId))) throw new ExecutionProtocolError("retention_limit");
+      if (exceededBudget(this.retainedBudget(agentId).budget)) throw new ExecutionProtocolError("retention_limit");
       // Bound the driving relation before filtering. Approval-only identities
       // are not capped; starting from turns would make LIMIT 33 an output-only bound.
-      const rows = this.database.prepare(`WITH captured AS MATERIALIZED (
+      // A record that has rolled over into later windows holds more facts than
+      // that bound, and a message in an earlier window is then found through
+      // its own turns instead, or it would read as never saved.
+      const rows = (this.recordRolledOver(agentId) ? this.database.prepare(`SELECT DISTINCT t.turn_id,t.runtime_generation_id,t.created_at_ms
+        FROM execution_message_attempts a
+        CROSS JOIN runs t ON t.agent_id=a.agent_id AND t.attempt_id=a.attempt_id AND t.room_id=a.room_id
+        CROSS JOIN execution_attempt_generations g ON g.attempt_id=a.attempt_id AND g.execution_generation_id=t.execution_generation_id
+          AND g.agent_id=a.agent_id AND g.room_id=a.room_id
+        WHERE a.agent_id=? AND a.room_id=? AND a.source_message_id=?
+          AND EXISTS (SELECT 1 FROM execution_facts f INDEXED BY execution_facts_turn_sequence WHERE f.turn_id=t.turn_id
+            AND f.agent_id=t.agent_id AND f.runtime_generation_id=t.runtime_generation_id AND f.domain IN ('turn','execution'))
+        ORDER BY t.created_at_ms DESC,t.turn_id DESC LIMIT 33`).all(agentId, roomId, sourceMessageId)
+        : this.database.prepare(`WITH captured AS MATERIALIZED (
           SELECT agent_id,turn_id,runtime_generation_id,domain FROM execution_facts
-          INDEXED BY execution_facts_agent_sequence WHERE agent_id=? ORDER BY sequence LIMIT ${MAX_RETAINED_FACTS_PER_AGENT + 1}
+          INDEXED BY execution_facts_agent_sequence WHERE agent_id=? ORDER BY sequence DESC LIMIT ${MAX_RETAINED_FACTS_PER_AGENT}
         ) SELECT DISTINCT t.turn_id,t.runtime_generation_id,t.created_at_ms FROM captured f
-        CROSS JOIN execution_turns t ON t.turn_id=f.turn_id AND t.agent_id=f.agent_id AND t.runtime_generation_id=f.runtime_generation_id
+        CROSS JOIN runs t ON t.turn_id=f.turn_id AND t.agent_id=f.agent_id AND t.runtime_generation_id=f.runtime_generation_id
         CROSS JOIN execution_message_attempts a ON a.attempt_id=t.attempt_id AND a.agent_id=t.agent_id AND a.room_id=t.room_id
         CROSS JOIN execution_attempt_generations g ON g.attempt_id=a.attempt_id AND g.execution_generation_id=t.execution_generation_id
           AND g.agent_id=a.agent_id AND g.room_id=a.room_id
         WHERE f.domain IN ('turn','execution') AND a.room_id=? AND a.source_message_id=?
-        ORDER BY t.created_at_ms DESC,t.turn_id DESC LIMIT 33`).all(agentId, roomId, sourceMessageId) as Row[];
+        ORDER BY t.created_at_ms DESC,t.turn_id DESC LIMIT 33`).all(agentId, roomId, sourceMessageId)) as Row[];
       let result: RetainedExecutionDetail = { availability: "not_captured" };
       if (rows.length) {
         const turns: Extract<RetainedExecutionDetail, { availability: "available" }>["turns"] = [];
@@ -736,7 +1146,7 @@ export class ExecutionShadowStore {
       validated(id, agentId); validated(id, roomId); validated(id, sourceMessageId);
       if (!this.database.isTransaction) { this.database.exec("BEGIN"); ownsSnapshot = true; }
       this.clearProjections();
-      if (exceededBudget(this.retainedBudget(agentId))) throw new ExecutionProtocolError("retention_limit");
+      if (exceededBudget(this.retainedBudget(agentId).budget)) throw new ExecutionProtocolError("retention_limit");
       const attempt = this.row("SELECT attempt_id,state,conclusion FROM execution_message_attempts WHERE agent_id=? AND room_id=? AND source_message_id=?",
         agentId, roomId, sourceMessageId);
       let result: CapturedRoomWorkSummary = { availability: "not_captured" };
@@ -753,6 +1163,8 @@ export class ExecutionShadowStore {
           captured = true;
           const runtime = this.replayRows(runtimeRows);
           incomplete ||= runtime.unverifiedFacts > 0;
+          // Only a runtime's most recent window's worth is replayed: what it recorded before then is not counted.
+          incomplete ||= Number(runtimeRows[0]!.runtime_facts ?? 0) > MAX_RETAINED_FACTS_PER_AGENT;
           const recovered = recoveredRuntime(this.database, agentId, String(runtimeRows[0]!.runtime_generation_id));
           incomplete ||= recovered?.incomplete ?? false;
           for (const turnId of selected) {
@@ -765,13 +1177,29 @@ export class ExecutionShadowStore {
         // Bound facts before joins. Approval-only turn identities have no fact
         // cap and must never become the driving relation. Grouping once avoids
         // an N+1 full runtime replay for messages spanning many generations.
-        const rows = this.database.prepare(`WITH captured AS MATERIALIZED (
-            SELECT * FROM execution_facts INDEXED BY execution_facts_agent_sequence
-            WHERE agent_id=? ORDER BY sequence LIMIT ${MAX_RETAINED_FACTS_PER_AGENT + 1}
+        // A record that has rolled over into later windows is read for the
+        // runtimes this message ran on, each up to one window's worth of its
+        // most recent facts, as a runtime's replay needs: a message in an
+        // earlier window would otherwise read as never saved.
+        const rows = (this.recordRolledOver(agentId) ? this.database.prepare(`WITH runtimes AS MATERIALIZED (
+            SELECT DISTINCT runtime_generation_id FROM runs WHERE agent_id=? AND attempt_id=?
+          ), recent AS MATERIALIZED (
+            SELECT * FROM (SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.runtime_generation_id ORDER BY f.sequence DESC) AS recency,
+                COUNT(*) OVER (PARTITION BY f.runtime_generation_id) AS runtime_facts
+              FROM execution_facts f INDEXED BY execution_facts_agent_sequence
+              WHERE f.agent_id=? AND f.runtime_generation_id IN (SELECT runtime_generation_id FROM runtimes))
+            WHERE recency <= ${MAX_RETAINED_FACTS_PER_AGENT}
           ) SELECT f.*,t.provider_continuation_id,t.provider_turn_id,t.attempt_id AS message_attempt_id
-          FROM captured f LEFT JOIN execution_turns t ON t.turn_id=f.turn_id AND t.agent_id=f.agent_id
+          FROM recent f LEFT JOIN runs t ON t.turn_id=f.turn_id AND t.agent_id=f.agent_id
             AND t.execution_generation_id=f.execution_generation_id AND t.runtime_generation_id=f.runtime_generation_id
-          ORDER BY f.runtime_generation_id,f.sequence`).iterate(agentId) as Iterable<Row>;
+          ORDER BY f.runtime_generation_id,f.sequence`).iterate(agentId, attempt.attempt_id, agentId)
+          : this.database.prepare(`WITH captured AS MATERIALIZED (
+            SELECT * FROM execution_facts INDEXED BY execution_facts_agent_sequence
+            WHERE agent_id=? ORDER BY sequence DESC LIMIT ${MAX_RETAINED_FACTS_PER_AGENT}
+          ) SELECT f.*,t.provider_continuation_id,t.provider_turn_id,t.attempt_id AS message_attempt_id
+          FROM captured f LEFT JOIN runs t ON t.turn_id=f.turn_id AND t.agent_id=f.agent_id
+            AND t.execution_generation_id=f.execution_generation_id AND t.runtime_generation_id=f.runtime_generation_id
+          ORDER BY f.runtime_generation_id,f.sequence`).iterate(agentId)) as Iterable<Row>;
         for (const row of rows) {
           if (runtimeRows.length && runtimeRows[0]!.runtime_generation_id !== row.runtime_generation_id) {
             summarizeRuntime(); runtimeRows = [];
@@ -805,7 +1233,7 @@ export class ExecutionShadowStore {
     // its later ROLLBACK need not change SQLite's total_changes counter.
     if (this.database.isTransaction) {
       this.clearProjections();
-      try { return this.replayRuntime(runtimeGenerationId); }
+      try { return this.replayRuntime(runtimeGenerationId).value; }
       finally { this.clearProjections(); }
     }
     // Capacity is agent-wide, replay is runtime-specific. Both must see the
@@ -813,54 +1241,71 @@ export class ExecutionShadowStore {
     this.database.exec("BEGIN");
     try {
       // ReadonlyMap is compile-time only; no public object may alias cache state.
-      const result = structuredClone(this.cachedProjection(runtimeGenerationId));
+      const result = structuredClone(this.cachedProjection(runtimeGenerationId).value);
       const stamp = this.databaseStamp();
       this.database.exec("COMMIT");
       // Never bless a concurrent writer's newer stamp after releasing our view.
-      this.projectionStamp = stamp;
+      this.cacheStamp = stamp;
       return result;
     } catch (error) { this.clearProjections(); this.database.exec("ROLLBACK"); throw error; }
   }
 
-  private replayRuntime(runtimeGenerationId: string): RuntimeProjection {
+  private replayRuntime(runtimeGenerationId: string): { value: RuntimeProjection; replay: RetainedBudget } {
     const runtime = this.row("SELECT agent_id FROM execution_runtime_generations WHERE runtime_generation_id=?", runtimeGenerationId);
-    if (runtime && exceededBudget(this.retainedBudget(String(runtime.agent_id)))) throw new ExecutionProtocolError("retention_limit");
+    if (runtime && exceededBudget(this.retainedBudget(String(runtime.agent_id)).budget)) throw new ExecutionProtocolError("retention_limit");
     const facts = this.database.prepare(`SELECT f.*,t.provider_continuation_id,t.provider_turn_id FROM execution_facts f
-      LEFT JOIN execution_turns t ON t.turn_id=f.turn_id WHERE f.runtime_generation_id=? ORDER BY f.sequence LIMIT ${MAX_RETAINED_FACTS_PER_AGENT + 1}`)
+      LEFT JOIN runs t ON t.turn_id=f.turn_id WHERE f.runtime_generation_id=? ORDER BY f.sequence LIMIT ${MAX_RETAINED_FACTS_PER_AGENT + 1}`)
       .iterate(runtimeGenerationId) as Iterable<Row>;
-    return this.replayRows(facts);
+    const state = this.replayFrom(facts);
+    return { value: { projection: state.projection, unverifiedFacts: state.unverifiedFacts, lastJournalSequence: state.lastJournalSequence },
+      replay: state.replay };
   }
 
   /** Both host detail and room counts use the same typed replay and deduplication. */
   private replayRows(facts: Iterable<Row>): RuntimeProjection {
-    let projection = emptyExecutionProjection();
-    let unverifiedFacts = 0;
-    let lastJournalSequence = 0;
-    const replayBudget = { facts: 0, bytes: 0 };
+    const { projection, unverifiedFacts, lastJournalSequence } = this.replayFrom(facts);
+    return { projection, unverifiedFacts, lastJournalSequence };
+  }
+
+  private replayFrom(facts: Iterable<Row>): ReplayState {
+    const state: ReplayState = { projection: emptyExecutionProjection(), unverifiedFacts: 0, lastJournalSequence: 0, replay: { facts: 0, bytes: 0 } };
     const nativeEvents = new Map<string, string>();
+    this.replayInto(state, facts, (_row, _fact, key, semantic) => {
+      const previous = nativeEvents.get(key);
+      if (previous === undefined) nativeEvents.set(key, semantic);
+      return previous;
+    });
+    return state;
+  }
+
+  /**
+   * Reduce journal rows in sequence order onto `state`. `earlier` returns the
+   * first earlier verified witness of the same native event, if any: a later
+   * witness must match it and is then skipped, never reduced twice.
+   */
+  private replayInto(state: ReplayState, facts: Iterable<Row>,
+    earlier: (row: Row, fact: ExecutionFact, key: string, semantic: string) => string | undefined): void {
     for (const row of facts) {
-      replayBudget.facts++;
-      replayBudget.bytes += factBytes(row);
-      if (exceededBudget(replayBudget)) throw new ExecutionProtocolError("retention_limit");
-      lastJournalSequence = Number(row.sequence);
+      state.replay.facts++;
+      state.replay.bytes += factBytes(row);
+      if (exceededBudget(state.replay)) throw new ExecutionProtocolError("retention_limit");
+      state.lastJournalSequence = Number(row.sequence);
       if (unverifiedHistoricalFact(row)) {
-        unverifiedFacts += 1;
+        state.unverifiedFacts += 1;
         continue;
       }
       const fact = this.decodeFact(row);
       const key = nativeEventKey(fact);
       if (key !== null) {
-        const previous = nativeEvents.get(key);
         const semantic = semanticFact(fact);
+        const previous = earlier(row, fact, key, semantic);
         if (previous !== undefined) {
           if (previous !== semantic) throw new ExecutionProtocolError("sequence_conflict");
           continue;
         }
-        nativeEvents.set(key, semantic);
       }
-      projection = reduceExecutionFact(projection, fact);
+      state.projection = reduceParsedExecutionFact(state.projection, fact);
     }
-    return { projection, unverifiedFacts, lastJournalSequence };
   }
 
   private decodeFact(row: Row): ExecutionFact {

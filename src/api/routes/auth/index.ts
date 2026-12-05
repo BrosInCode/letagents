@@ -1,3 +1,5 @@
+import { retireAccountCredentials } from "../../rooms/live-authorization.js";
+import { revokePageGrants } from "../../v1/page-grants.js";
 import crypto from "crypto";
 import type { Express } from "express";
 import { parseBearerAuthorization } from "../../request/bearer-authorization.js";
@@ -58,11 +60,17 @@ const deviceAuthClientStartWindows = new Map<string, DeviceAuthStartWindow>();
 export interface AuthLogoutRouteDeps {
   deleteOwnerTokenById: typeof deleteOwnerTokenById;
   deleteSessionByToken: typeof deleteSessionByToken;
+  /** Closes the live streams of the ended credentials. Defaults to the live-authorization event. */
+  retireCredentials?: typeof retireAccountCredentials;
+  /** Revokes the person's page grants (and closes their streams). */
+  revokePageGrants?: typeof revokePageGrants;
 }
 
 const defaultAuthLogoutRouteDeps: AuthLogoutRouteDeps = {
   deleteOwnerTokenById,
   deleteSessionByToken,
+  retireCredentials: retireAccountCredentials,
+  revokePageGrants,
 };
 
 function consumeWindow(
@@ -437,17 +445,36 @@ export function registerAuthLogoutRoute(
   deps: AuthLogoutRouteDeps = defaultAuthLogoutRouteDeps,
 ): void {
   app.post("/auth/logout", async (req: AuthenticatedRequest, res) => {
+    // Pages this app session opened end with it, on this device only. First,
+    // so their streams close now: deleting the session drops their rows.
+    // An owner token mints no page grants, so its sign-out revokes none.
+    // A failed revoke must not keep the person signed in: deleting the
+    // session below deletes its grants too, only without closing streams now.
+    if (req.authKind === "session" && req.sessionAccount && "id" in req.sessionAccount) {
+      try {
+        await (deps.revokePageGrants ?? revokePageGrants)({ sessionId: req.sessionAccount.id });
+      } catch (error) {
+        console.error("[auth/logout] could not revoke the session's page grants; the session delete removes them", error);
+      }
+    }
     const cookies = parseCookies(req.headers.cookie);
+    const retired: string[] = [];
     if (cookies.letagents_session) {
       await deps.deleteSessionByToken(cookies.letagents_session);
+      retired.push(cookies.letagents_session);
     }
     const authorization = parseBearerAuthorization(req.headers.authorization);
     if (req.authKind === "session" && authorization.kind === "token") {
       await deps.deleteSessionByToken(authorization.token);
+      retired.push(authorization.token);
     }
     if (req.authKind === "owner_token" && req.sessionAccount && "token_id" in req.sessionAccount) {
       await deps.deleteOwnerTokenById(req.sessionAccount.token_id);
+      if (authorization.kind === "token") retired.push(authorization.token);
     }
+    // The ended credentials' room streams and account activity stream close
+    // now, on every API instance, instead of at their next re-check.
+    (deps.retireCredentials ?? retireAccountCredentials)(retired);
     clearSessionCookie(res);
     res.json({ success: true });
   });

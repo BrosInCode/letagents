@@ -4,6 +4,7 @@ export type FocusRoomStatus = "active" | "concluded";
 export type AccountRoomMembershipRole = "admin" | "participant";
 
 export interface AccountRoomListFocusRoom {
+  archived?: boolean;
   room_id: string;
   display_name: string;
   kind: "focus";
@@ -52,6 +53,8 @@ export interface AccountRoomProject {
 export type AccountRoomProjectRow = Omit<AccountRoomProject, "kind" | "focus_status"> & {
   kind: string;
   focus_status: string | null;
+  /** The stored `rooms.origin`; recorded for the room's nature, not listed. */
+  origin?: string | null;
 };
 
 export interface AccountRoomCandidate {

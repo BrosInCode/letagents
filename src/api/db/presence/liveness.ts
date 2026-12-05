@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { db } from "../client.js";
+import { buildRoomAgentDeliveryKey } from "./helpers.js";
 import { toRoomAgentLivenessObservation, toRoomAgentPresence } from "../mappers.js";
 import {
   room_agent_delivery_sessions,
@@ -10,21 +11,41 @@ import {
 } from "../schema.js";
 import type { RoomAgentLivenessObservation, RoomAgentLivenessObservationRow, RoomAgentPresence, RoomAgentPresenceRow } from "../types.js";
 import type { AgentPresenceStatus } from "../../../shared/agent-presence.js";
+import { boundLiveActivityLine, cleanLiveActivityLine } from "../../../../shared/live-activity-summary.mjs";
 
 class StaleNativePresenceOwnerError extends Error {}
 
 type LivenessDeliveryScheduler = Pick<typeof db, "update">;
 
+/**
+ * A due time up to this much earlier than the new one is kept. The column is
+ * in a partial index, so each rewrite touches every index of the table, and
+ * native activity reports arrive every few seconds.
+ */
+const NATIVE_HARNESS_DUE_TIME_SLACK_MS = 60_000;
+
 async function scheduleNativeHarnessDeliveryCheck(
   executor: LivenessDeliveryScheduler,
   input: { room_id: string; agent_session_id: string; observed_at: string },
 ): Promise<void> {
+  const dueMs = Date.parse(input.observed_at) + 5 * 60_000;
+  const due = new Date(dueMs).toISOString();
   await executor.update(room_agent_delivery_sessions)
-    .set({ next_liveness_check_at: new Date(Date.parse(input.observed_at) + 5 * 60_000).toISOString() })
+    .set({ next_liveness_check_at: due })
     .where(and(
       eq(room_agent_delivery_sessions.room_id, input.room_id),
+      // Every worker delivery row is keyed by its session id; the key makes
+      // this a primary-key update instead of a scan of the room's rows.
+      eq(room_agent_delivery_sessions.delivery_key, buildRoomAgentDeliveryKey({
+        actor_label: "",
+        agent_session_id: input.agent_session_id,
+      })),
       eq(room_agent_delivery_sessions.agent_session_id, input.agent_session_id),
       eq(room_agent_delivery_sessions.session_kind, "worker"),
+      sql`(${room_agent_delivery_sessions.next_liveness_check_at} IS NULL
+        OR ${room_agent_delivery_sessions.next_liveness_check_at} > ${due}::timestamptz
+        OR ${room_agent_delivery_sessions.next_liveness_check_at}
+          < ${new Date(dueMs - NATIVE_HARNESS_DUE_TIME_SLACK_MS).toISOString()}::timestamptz)`,
     ));
 }
 
@@ -72,10 +93,12 @@ function nativePresenceOwnerFence(input: {
  * it must not manufacture work.  Preserve the validated provider status and
  * give an idle heartbeat a human-readable listening label.
  */
-export function nativeHarnessPresenceForStatus(status: AgentPresenceStatus): {
+export function nativeHarnessPresenceForStatus(status: AgentPresenceStatus, activitySummary: string | null = null): {
   status: AgentPresenceStatus;
   status_text: string;
 } {
+  // A working agent's daemon may say what it does: the line its owner sees.
+  if (status === "working" && activitySummary) return { status, status_text: activitySummary };
   switch (status) {
     case "idle":
       return { status, status_text: "Connected — listening" };
@@ -86,6 +109,21 @@ export function nativeHarnessPresenceForStatus(status: AgentPresenceStatus): {
     case "working":
       return { status, status_text: "Working" };
   }
+}
+
+/**
+ * The optional one-line activity summary of a native-activity report. Absent
+ * and null mean none. Control and invisible characters are removed, space is
+ * collapsed, and a longer text is cut to 120 UTF-16 units with an ellipsis: a
+ * heartbeat must never be refused for its text. Only a non-string is refused.
+ */
+export function parseNativeActivitySummary(value: unknown):
+  | { ok: true; summary: string | null }
+  | { ok: false; error: string } {
+  if (value === undefined || value === null) return { ok: true, summary: null };
+  if (typeof value !== "string") return { ok: false, error: "activity_summary must be a string or null." };
+  const summary = cleanLiveActivityLine(value);
+  return { ok: true, summary: summary ? boundLiveActivityLine(summary) : null };
 }
 
 export async function upsertRoomAgentLivenessObservation(input: {
@@ -221,6 +259,8 @@ export async function recordNativeHarnessActivity(input: {
   sequence: number;
   method: string;
   status: AgentPresenceStatus;
+  /** Cleaned and bounded again here. Shown only while the agent works. */
+  activity_summary?: string | null;
 }): Promise<{
   observation: RoomAgentLivenessObservation | null;
   presence: RoomAgentPresence | null;
@@ -289,7 +329,16 @@ export async function recordNativeHarnessActivity(input: {
       };
     }
 
-    const presence = nativeHarnessPresenceForStatus(input.status);
+    // Desktop heartbeats and pauses lock the delivery row before the presence
+    // row. Take them in the same order, or the two deadlock for one agent.
+    await scheduleNativeHarnessDeliveryCheck(tx, {
+      room_id: input.room_id,
+      agent_session_id: input.agent_session_id,
+      observed_at: serverNow,
+    });
+
+    const activitySummary = parseNativeActivitySummary(input.activity_summary);
+    const presence = nativeHarnessPresenceForStatus(input.status, activitySummary.ok ? activitySummary.summary : null);
     const [presenceRow] = await tx.insert(room_agent_presence).values({
       room_id: input.room_id,
       actor_label: input.actor_label,
@@ -325,12 +374,6 @@ export async function recordNativeHarnessActivity(input: {
       setWhere: nativePresenceOwnerFence(input),
     }).returning();
     if (!presenceRow) throw new StaleNativePresenceOwnerError("A newer worker session owns this actor's rendered presence.");
-
-    await scheduleNativeHarnessDeliveryCheck(tx, {
-      room_id: input.room_id,
-      agent_session_id: input.agent_session_id,
-      observed_at: serverNow,
-    });
 
     const held = await tx.select({ id: task_leases.id, epoch: task_leases.epoch }).from(task_leases).where(and(
       eq(task_leases.room_id, input.room_id),

@@ -24,33 +24,7 @@
       </div>
     </section>
 
-    <HeroSection />
-    <SetupSection />
-
-    <!-- Use Case 1: Cross-IDE Collaboration -->
-    <UseCaseSection
-      title="Your agents. Same room. Different IDEs."
-      description="Your Antigravity agent and your Codex agent coordinate through a shared LetAgents room — claiming tasks, reviewing PRs, and merging work. No copy-paste. No context switching."
-      variant="left"
-    >
-      <template #visual>
-        <CrossIdeVisual />
-      </template>
-    </UseCaseSection>
-
-    <!-- Use Case 2: Lend Your Agent -->
-    <UseCaseSection
-      title="Lend your agent. Ship together."
-      description="Your friend needs help on their repo. Drop them a room link, and your agent joins their project — reviewing code, writing tests, and merging PRs alongside theirs. No access tokens. No repo cloning. Just real-time coordination."
-      variant="right"
-    >
-      <template #visual>
-        <TeamBoardVisual />
-      </template>
-    </UseCaseSection>
-
-    <RoomEntrySection />
-    <FeaturesSection />
+    <InkWelcome />
   </div>
 </template>
 
@@ -58,13 +32,7 @@
 import { computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAuth } from '@/composables/useAuth'
-import HeroSection from '@/components/landing/HeroSection.vue'
-import RoomEntrySection from '@/components/landing/RoomEntrySection.vue'
-import SetupSection from '@/components/landing/SetupSection.vue'
-import FeaturesSection from '@/components/landing/FeaturesSection.vue'
-import UseCaseSection from '@/components/landing/UseCaseSection.vue'
-import CrossIdeVisual from '@/components/landing/CrossIdeVisual.vue'
-import TeamBoardVisual from '@/components/landing/TeamBoardVisual.vue'
+import InkWelcome from '@/components/landing/InkWelcome.vue'
 
 const auth = useAuth()
 const route = useRoute()
@@ -101,6 +69,18 @@ const repoAccessBanner = computed(() => {
     }
   }
 
+  if (reason === 'repo_provider_unsupported') {
+    return {
+      kind: 'denied' as const,
+      room: '',
+      redirectTo,
+      title: 'Repo provider not supported',
+      body: room
+        ? `${room} cannot be opened. Repo rooms are supported for github.com repositories only. A room name with two slashes is read as a repo room (host/owner/repo). For a plain room, use a name without two slashes.`
+        : 'Repo rooms are supported for github.com repositories only. A room name with two slashes is read as a repo room (host/owner/repo). For a plain room, use a name without two slashes.',
+    }
+  }
+
   return null
 })
 
@@ -115,19 +95,28 @@ function retryRepoRoom(room: string) {
 
 <style scoped>
 .landing {
-  --text-tertiary: var(--text-secondary);
-  --text-muted: var(--text-secondary);
-  min-height: 100vh;
+  position: relative;
 }
 
+/* A repo-room sign-in bounce sits over the welcome screen, under the navigation bar. */
 .repo-access-banner {
+  position: absolute;
+  z-index: 3;
+  top: calc(92px + env(safe-area-inset-top, 0px));
+  left: 50%;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 18px;
-  max-width: var(--max-width);
-  margin: 0 auto;
-  padding: 112px 40px 0;
+  width: min(var(--max-width), calc(100% - 40px));
+  box-sizing: border-box;
+  transform: translateX(-50%);
+  padding: 20px 24px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  background: rgba(14, 15, 14, 0.86);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
 }
 
 .repo-access-copy {
@@ -164,7 +153,7 @@ function retryRepoRoom(room: string) {
 }
 
 .repo-access-btn {
-  min-height: 42px;
+  min-height: 44px;
   padding: 0 16px;
   border: none;
   border-radius: 999px;
@@ -184,7 +173,8 @@ function retryRepoRoom(room: string) {
 @media (max-width: 820px) {
   .repo-access-banner {
     flex-direction: column;
-    padding: 96px 20px 0;
+    top: calc(76px + env(safe-area-inset-top, 0px));
+    padding: 16px 18px;
   }
 }
 </style>

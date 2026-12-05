@@ -18,41 +18,14 @@
   position: relative;
   display: grid;
   align-content: start;
-  gap: 4px;
+  gap: 1px;
   min-height: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overflow-anchor: none;
-  overscroll-behavior: contain;
-  padding: 3px 4px var(--scroll-fade-size-active) 0;
-  scroll-padding-block: 8px var(--scroll-fade-size-active);
-  --sidebar-scroll-mask-edge: var(--scroll-fade-size);
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    #000,
-    #000 calc(100% - var(--sidebar-scroll-mask-edge)),
-    transparent
-  );
-  mask-image: linear-gradient(
-    to bottom,
-    #000,
-    #000 calc(100% - var(--sidebar-scroll-mask-edge)),
-    transparent
-  );
-  transition: --sidebar-scroll-mask-edge var(--duration-normal) var(--ease-out);
-}
-
-.project-list:hover,
-.project-list:focus-within,
-.pinned-list:hover,
-.pinned-list:focus-within {
-  --sidebar-scroll-mask-edge: var(--scroll-fade-size-active);
 }
 
 .project-group {
   position: relative;
   display: grid;
-  gap: 3px;
+  gap: 1px;
 }
 
 .sidebar-room-order-move {
@@ -73,7 +46,7 @@
 }
 
 .sidebar-project-row-shell:has(> .project-toggle) > :is(.pinned-room, .project-row) {
-  padding-right: 42px;
+  padding-right: 32px;
 }
 
 .sidebar-project-row-shell > .project-toggle {
@@ -87,25 +60,25 @@
   position: relative;
   display: block;
   min-width: 0;
-  min-height: 44px;
-  padding: 6px 7px;
-  border: 1px solid transparent;
-  border-radius: 9px;
+  min-height: 36px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
   background: transparent;
 }
 
 .project-row-main {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   min-width: 0;
+  min-height: 36px;
 }
 
 .sidebar-selection-indicator {
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   flex: 0 0 auto;
-  margin: 4px;
 }
 
 .project-copy,
@@ -114,6 +87,10 @@
   display: grid;
   gap: 2px;
   min-width: 0;
+}
+
+.project-copy {
+  flex: 1 1 auto;
 }
 
 .project-copy small {
@@ -128,9 +105,15 @@
 
 .room-title-line {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
+}
+
+/* The title takes the free space, so working and unread marks line up at the row's end. */
+.room-title-line > :first-child {
+  margin-right: auto;
 }
 
 .room-title-line .project-name,
@@ -143,9 +126,9 @@
 .system-copy > span {
   overflow: hidden;
   color: var(--text);
-  font-size: 0.9rem;
-  font-weight: 590;
-  line-height: 1.2;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -156,33 +139,58 @@
   flex: 0 0 auto;
   border-radius: 999px;
   background: var(--sidebar-selection);
-  box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.14);
 }
 
+.room-unread-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: var(--sidebar-selection);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+/* An unread mention: the same badge, with "@" for the number and a soft ring,
+   so it reads as "someone wants you" rather than "new messages". */
+.room-unread-badge[data-mention] {
+  padding-bottom: 1px;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-selection) 28%, transparent);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+/* Child rooms hang from a hairline under their parent's icon. */
 .project-room-list {
   position: relative;
   display: grid;
-  gap: 2px;
-  margin: 1px 0 6px;
-  padding-left: 38px;
+  gap: 1px;
+  margin: 0 0 4px;
+  padding-left: 26px;
 }
 
 .project-room-list::before {
   content: "";
   position: absolute;
-  top: 7px;
-  bottom: 7px;
-  left: 14px;
+  top: 2px;
+  bottom: 17px;
+  left: 17px;
   width: 1px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.085);
+  background: var(--border-strong);
 }
 
 .sidebar-child-selection-indicator {
   position: absolute;
   z-index: 1;
   top: 50%;
-  left: -33px;
+  left: -14px;
   width: 18px;
   height: 18px;
   transform: translateY(-50%);
@@ -192,8 +200,9 @@
   transform: translateY(-50%) scale(1.03);
 }
 
+/* Rows stay draggable for reordering, but hovering one is a click target first: the grab hand shows only while a drag is in progress. */
 :is(.pinned-room, .project-row, .room-row)[draggable="true"] {
-  cursor: grab;
+  cursor: pointer;
 }
 
 :is(.pinned-room, .project-row, .room-row)[data-dragging="true"],
@@ -239,14 +248,14 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 30px;
-  padding: 4px 8px;
-  border: 1px solid transparent;
+  min-height: 28px;
+  padding: 0 8px 0 12px;
+  border: 0;
   border-radius: 7px;
   background: transparent;
   color: var(--text-tertiary);
-  font-size: 0.7rem;
-  font-weight: 620;
+  font-size: 0.75rem;
+  font-weight: 500;
   text-align: left;
   transition:
     background-color var(--duration-fast) ease,
@@ -274,26 +283,8 @@
 
 .sidebar-pinned-section {
   display: grid;
-  flex: 0 1 auto;
-  grid-template-rows: max-content minmax(0, 1fr);
-  gap: 6px;
-  min-height: 0;
-  max-height: 50%;
-  overflow: hidden;
-}
-
-.sidebar-room-sections:has(
-    > .sidebar-section > .sidebar-section-header[data-collapsed="true"],
-    > .sidebar-section[data-empty="true"]
-  ) > .sidebar-pinned-section {
-  max-height: 100%;
-}
-
-.pinned-section-header {
-  min-height: 30px;
-}
-
-.pinned-list {
+  flex: 0 0 auto;
+  grid-template-rows: max-content max-content;
   gap: 2px;
 }
 
@@ -301,13 +292,20 @@
   position: relative;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   min-width: 0;
-  min-height: 40px;
-  padding: 5px 8px;
-  border: 1px solid transparent;
-  border-radius: 9px;
+  min-height: 36px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
   background: transparent;
+}
+
+.pinned-main {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
 }
 
 .pinned-title,
@@ -315,19 +313,9 @@
   min-width: 0;
   overflow: hidden;
   color: var(--text);
-  font-size: 0.84rem;
-  font-weight: 570;
-  line-height: 1.2;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pinned-meta {
-  overflow: hidden;
-  color: var(--text-tertiary);
-  font-size: 0.7rem;
+  font-size: 0.8125rem;
   font-weight: 500;
-  line-height: 1.25;
+  line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -335,48 +323,39 @@
 .pinned-room[data-unread="true"] .pinned-title,
 .project-row[data-unread="true"] .project-name,
 .room-row[data-unread="true"] .room-title {
-  font-weight: 680;
+  font-weight: 600;
 }
 
 .room-row {
   position: relative;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 7px;
   align-items: center;
   min-width: 0;
-  min-height: 35px;
-  padding: 6px 8px;
-  border: 1px solid transparent;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 0;
   border-radius: 7px;
   background: transparent;
 }
 
-.room-focus[data-kind="branch"] {
-  min-height: 39px;
-  gap: 2px;
-}
-
-.room-focus[data-active="true"] {
-  border-color: transparent;
-  background: var(--sidebar-selected);
-  box-shadow:
-    inset 2px 0 0 var(--sidebar-selection),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.025);
-}
-
+/* Several rooms picked for a batch action. */
 :is(.pinned-room, .project-row, .room-row)[data-selected="true"] {
-  border-color: color-mix(in srgb, var(--sidebar-selection) 22%, transparent);
-  background: color-mix(in srgb, var(--sidebar-selection) 10%, transparent);
-  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--sidebar-selection) 76%, white);
+  background: color-mix(in srgb, var(--sidebar-selection) 12%, transparent);
+  box-shadow: none;
 }
 
+/* Child rooms read a step quieter than their parent until they are open or new. */
 .room-focus .room-title {
   grid-column: 1;
-  font-size: 0.8rem;
-  line-height: 1.25;
+  color: var(--text-secondary);
 }
 
-.room-child-meta,
-.room-suggested-action {
+.room-focus:is([data-active="true"], [data-unread="true"]) .room-title {
+  color: var(--text);
+}
+
+.room-child-meta {
   min-width: 0;
   overflow: hidden;
   font-size: 0.68rem;
@@ -388,21 +367,6 @@
 
 .room-child-meta {
   color: var(--text-tertiary);
-}
-
-.room-suggested-action {
-  color: color-mix(in srgb, var(--accent, #7dd3fc) 78%, var(--text-secondary));
-}
-
-.room-workspace-pill {
-  flex: 0 0 auto;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--sidebar-selection) 14%, transparent);
-  color: color-mix(in srgb, var(--sidebar-selection) 72%, white);
-  font-size: 0.57rem;
-  font-weight: 760;
-  line-height: 1.45;
 }
 
 .room-empty {
@@ -488,42 +452,123 @@
   }
 }
 
-/* Short or zoomed windows need room to read a complete row. Keep the
-   toolbar and footer fixed while navigation shares a single scroll area. */
-@media (max-height: 640px) {
-  .sidebar-navigation {
-    grid-template-rows: max-content max-content;
-    align-content: start;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    scroll-padding-block: 4px;
-  }
+/* Rounded branches connect each child to the parent's trunk without competing with its label. */
+.project-room-list > :is(.room-row, .project-room-overflow-toggle)::before {
+  content: ""; position: absolute; top: 0; left: -9px; width: 9px; height: 17px;
+  border-left: 1px solid var(--border-strong); border-bottom: 1px solid var(--border-strong);
+  border-bottom-left-radius: 7px; pointer-events: none;
+}
+.project-room-overflow-toggle { position: relative; }
+.sidebar-child-icon { display: inline-flex; color: var(--text-tertiary); }
+.sidebar-child-icon svg { width: 14px; height: 14px; stroke-width: 1.65; }
 
-  .sidebar-pinned-section,
-  .sidebar-section {
-    flex: 0 0 auto;
-    grid-template-rows: max-content max-content;
+/* "New focus room": a name field in the place the new room will take, under its main room. */
+.sidebar-focus-draft {
+  grid-template-rows: 32px;
+  cursor: text;
+  background: var(--sidebar-hover);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 12%, transparent);
+  animation: sidebar-focus-draft-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.sidebar-focus-draft:focus-within {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 26%, transparent);
+}
+.sidebar-focus-draft[data-error] {
+  grid-template-rows: 32px auto;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 55%, transparent);
+}
+.sidebar-focus-draft[data-state="closing"] {
+  pointer-events: none;
+  animation: sidebar-focus-draft-out 120ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+.sidebar-focus-draft-icon {
+  display: grid;
+  grid-row: 1;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+}
+.sidebar-focus-draft-icon > * {
+  grid-area: 1 / 1;
+  transition: opacity 120ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.sidebar-focus-draft-spinner {
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 999px;
+  opacity: 0;
+  transform: scale(0.6);
+}
+.sidebar-focus-draft:is([data-state="creating"], [data-state="created"]) .sidebar-focus-draft-glyph {
+  opacity: 0;
+  transform: scale(0.6);
+}
+.sidebar-focus-draft:is([data-state="creating"], [data-state="created"]) .sidebar-focus-draft-spinner {
+  opacity: 1;
+  transform: none;
+  animation: sidebar-focus-draft-spin 700ms linear infinite;
+}
+.sidebar-focus-draft-input {
+  grid-row: 1;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  caret-color: var(--text);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+}
+.sidebar-focus-draft-input::placeholder {
+  color: var(--text-tertiary);
+  font-weight: 450;
+}
+.sidebar-focus-draft:is([data-state="creating"], [data-state="created"]) .sidebar-focus-draft-input {
+  color: var(--text-secondary);
+  cursor: default;
+}
+.sidebar-focus-draft-error {
+  grid-column: 2;
+  grid-row: 2;
+  margin: -5px 0 8px;
+  color: var(--red-text);
+  font-size: 0.71rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+@keyframes sidebar-focus-draft-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+}
+@keyframes sidebar-focus-draft-out {
+  to { opacity: 0; transform: translateY(-2px) scale(0.98); }
+}
+@keyframes sidebar-focus-draft-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-focus-draft,
+  .sidebar-focus-draft[data-state="closing"] {
+    animation: none;
   }
-
-  .sidebar-room-sections,
-  .sidebar-pinned-section,
-  .sidebar-section {
-    max-height: none;
-    overflow: visible;
+  .sidebar-focus-draft-icon > * {
+    transition: opacity 120ms var(--ease-out);
+    transform: none;
   }
-
-  .sidebar-room-sections:has(
-      > .sidebar-section > .sidebar-section-header[data-collapsed="true"],
-      > .sidebar-section[data-empty="true"]
-    ) > .sidebar-pinned-section {
-    max-height: none;
+  /* A full ring that fades in and out instead of a turning one. */
+  .sidebar-focus-draft:is([data-state="creating"], [data-state="created"]) .sidebar-focus-draft-spinner {
+    border-top-color: currentColor;
+    animation: sidebar-focus-draft-pulse 1.2s ease-in-out infinite alternate;
   }
-
-  .project-list,
-  .pinned-list {
-    overflow: visible;
-    padding-bottom: 0;
-    -webkit-mask-image: none;
-    mask-image: none;
-  }
+}
+@keyframes sidebar-focus-draft-pulse {
+  from { opacity: 0.85; }
+  to { opacity: 0.3; }
 }

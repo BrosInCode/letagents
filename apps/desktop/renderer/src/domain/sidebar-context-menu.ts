@@ -1,11 +1,14 @@
 import type { DesktopGitRoomInfo } from "../../../electron/ipc-types";
 import type { RoomEntry } from "../components/desktop/types";
-import { buildRoomPinMutation } from "./sidebar-rooms";
+import { buildRoomPinMutation, sidebarRoomIsLocalOnly } from "./sidebar-rooms";
+import type { RoomNotificationMenuItem } from "./room-notification-menu";
 
 export type SidebarRoomMenuActionId =
   | "open-room"
+  | "new-focus-room"
   | "select-room"
   | "mark-room-read"
+  | "mark-room-unread"
   | "pin-room"
   | "rename-room"
   | "copy-room-url"
@@ -14,12 +17,14 @@ export type SidebarRoomMenuActionId =
   | "toggle-project"
   | "conclude-focus-room"
   | "archive-focus-room"
-  | "archive-room";
+  | "archive-room"
+  | "delete-room";
 
 export type SidebarRoomMenuItem = {
-  id: SidebarRoomMenuActionId;
+  id: SidebarRoomMenuActionId | "notifications";
   label: string;
   danger?: boolean;
+  children?: RoomNotificationMenuItem[];
 };
 
 export type SidebarBackgroundMenuActionId =
@@ -38,6 +43,7 @@ export function buildSidebarRoomContextMenuItems(input: {
   hasProjectChildren: boolean;
   projectCollapsed: boolean;
   canManageRooms?: boolean;
+  notificationItems?: RoomNotificationMenuItem[];
 }): SidebarRoomMenuItem[][] {
   const { entry } = input;
   const canManageRooms = input.canManageRooms !== false;
@@ -48,11 +54,18 @@ export function buildSidebarRoomContextMenuItems(input: {
   if (selectable) {
     navigation.push({ id: "open-room", label: "Open room" });
   }
+  // A focus room hangs from a main room on the server; a device-only room has no server side.
+  if (canManageRooms && entry.kind === "parent" && selectable && !sidebarRoomIsLocalOnly(entry)) {
+    navigation.push({ id: "new-focus-room", label: "New focus room..." });
+  }
   if (selectable || buildRoomPinMutation(entry)) {
     navigation.push({ id: "select-room", label: "Select room" });
   }
   if (entry.hasUnread && selectable) {
     navigation.push({ id: "mark-room-read", label: "Mark as read" });
+  }
+  if (!entry.hasUnread && selectable && entry.latestMessageId && canManageRooms) {
+    navigation.push({ id: "mark-room-unread", label: "Mark as unread" });
   }
   if (navigation.length) groups.push(navigation);
 
@@ -73,6 +86,7 @@ export function buildSidebarRoomContextMenuItems(input: {
     management.push({ id: "conclude-focus-room", label: "Conclude focus room..." });
   }
   if (management.length) groups.push(management);
+  if (selectable && input.notificationItems) groups.push([{ id: "notifications", label: "Notifications", children: input.notificationItems }]);
 
   const clipboard: SidebarRoomMenuItem[] = [];
   if (selectable) {
@@ -103,6 +117,9 @@ export function buildSidebarRoomContextMenuItems(input: {
       label: entry.source === "recent" ? "Remove from my rooms" : "Hide room",
       danger: true,
     });
+  }
+  if (canManageRooms && selectable) {
+    destructive.push({ id: "delete-room", label: "Delete room…", danger: true });
   }
   if (destructive.length) groups.push(destructive);
 

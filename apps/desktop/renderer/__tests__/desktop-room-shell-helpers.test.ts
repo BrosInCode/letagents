@@ -19,18 +19,17 @@ import {
   buildLetAgentsFocusRoomUrl,
   buildLetAgentsRoomCopyValue,
   buildLetAgentsRoomUrl,
+  resolveSameRoomMessageReference,
 } from "../src/domain/room-urls";
 import {
   isLocalGitRoom,
   roomSupportsGitHubIntegration,
 } from "../src/domain/git-rooms";
 import {
-  readEnvironmentPanelOpen,
   readGitHubEventsVisible,
   readNotificationPermission,
   readNotificationsEnabled,
   readSoundEnabled,
-  rememberEnvironmentPanelOpen,
   rememberGitHubEventsVisible,
 } from "../src/components/desktop/content/room-shell/preferences";
 import {
@@ -262,6 +261,51 @@ describe("desktop room shell helpers", () => {
     assert.equal(hasFilteredRoomActivity.value, true);
   });
 
+  it("keeps routine system notices out of chat while preserving actionable notices and conversation", () => {
+    const messages = [
+      roomMessage({ id: "msg_10", sender: "letagents", source: null, text: "[status] task_230 moved to accepted: Fix CI" }),
+      roomMessage({ id: "msg_11", sender: "letagents", source: null, text: "[status] Focus Room opened: Focus: Modern Daemon" }),
+      roomMessage({ id: "msg_12", sender: "letagents", source: "system", text: "[status] Focus Room opened for task_231: Fix CI" }),
+      roomMessage({ id: "msg_13", sender: "letagents", source: null,
+        text: "[status] Jev linked pull request #2055 to SCRUM-1 as a suggestion. One change waits for a room admin under Board Manager > Requests." }),
+      roomMessage({ id: "msg_14", sender: "letagents", source: "system", text: "[status] task_231 is blocked: Fix CI" }),
+      roomMessage({ id: "msg_15", sender: "letagents", source: "system",
+        text: "[status] Focus Room concluded for task_231. Result: CI passed." }),
+      roomMessage({ id: "msg_16", sender: "letagents", source: "browser", text: "[status] Focus Room opened: Focus: Modern Daemon" }),
+      roomMessage({ id: "msg_17", sender: "Agent", source: "agent", text: "PR #2055 is ready for review." }),
+      roomMessage({ id: "msg_18", sender: "letagents", source: "system", text: "[status] task_232 moved to accepted: See attached report",
+        attachments: [{ id: "report", fileName: "report.txt", mimeType: "text/plain", sizeBytes: 20, href: null }] }),
+    ];
+    const chat = useDesktopRoomMessages({
+      room: ref(roomInfo()), messages: ref(messages), githubEventsVisible: ref(true),
+      playRoomSound: () => undefined, onMessageSent: () => undefined,
+    });
+
+    assert.deepEqual(chat.timelineMessages.value.map(message => message.id), ["msg_14", "msg_15", "msg_16", "msg_17", "msg_18"]);
+    assert.equal(chat.roomMessagesForAgentInsight.value.length, messages.length);
+  });
+
+  it("loads older conversation when the opening history contains only routine system notices", async () => {
+    const notice = (id: string) => roomMessage({ id, sender: "letagents", source: null, text: "[status] Focus Room opened: Focus: Modern Daemon" });
+    const cursors: string[] = [];
+    await withWindowAsync({
+      letagentsDesktop: { room: { async getMessagesBefore(_roomIdentifier: string, cursor: string) {
+        cursors.push(cursor);
+        return cursor === "msg_20" ? { messages: [notice("msg_10")], hasOlder: true }
+          : { messages: [roomMessage({ id: "msg_1", text: "Earlier conversation" })], hasOlder: false };
+      } } },
+    }, async () => {
+      const chat = useDesktopRoomMessages({
+        room: ref(roomInfo()), messages: ref([notice("msg_20")]), githubEventsVisible: ref(true),
+        playRoomSound: () => undefined, onMessageSent: () => undefined,
+      });
+      await flushPromises();
+
+      assert.deepEqual(cursors, ["msg_20", "msg_10"]);
+      assert.deepEqual(chat.timelineMessages.value.map(message => message.id), ["msg_1"]);
+    });
+  });
+
   it("auto-loads older history when the latest page only has filtered activity", async () => {
     const githubEventsVisible = ref(false);
     const messages = ref([
@@ -353,10 +397,10 @@ describe("desktop room shell helpers", () => {
         room: ref(roomInfo()), messages: ref([roomMessage({ id: "msg_20", text: "Latest" })]),
         githubEventsVisible: ref(false), playRoomSound: () => undefined, onMessageSent: () => undefined,
       });
-      assert.equal(await state.revealMessage("msg_1"), false);
+      assert.equal(await state.revealMessage("msg_1"), "unavailable");
       assert.equal(calls, 1);
       assert.equal(state.hasOlderMessages.value, true);
-      assert.equal(await state.revealMessage("msg_1"), false);
+      assert.equal(await state.revealMessage("msg_1"), "unavailable");
       assert.equal(calls, 2);
     });
   });
@@ -577,14 +621,17 @@ describe("desktop room shell preferences", () => {
       assert.equal(readNotificationsEnabled(), true);
       assert.equal(readGitHubEventsVisible("github.com/BrosInCode/letagents"), false);
       assert.equal(readGitHubEventsVisible("github.com/BrosInCode/other"), false);
-      assert.equal(readEnvironmentPanelOpen("github.com/BrosInCode/letagents"), false);
     });
 
+    withLocalStorage({ "letagents-desktop:notifications": "off" }, () => {
+      assert.equal(readNotificationsEnabled(), false);
+    });
+
+    // Notifications are on until the person turns them off.
     withLocalStorage({}, () => {
       assert.equal(readSoundEnabled(), true);
-      assert.equal(readNotificationsEnabled(), false);
+      assert.equal(readNotificationsEnabled(), true);
       assert.equal(readGitHubEventsVisible("github.com/BrosInCode/letagents"), false);
-      assert.equal(readEnvironmentPanelOpen("github.com/BrosInCode/letagents"), false);
     });
   });
 
@@ -602,26 +649,11 @@ describe("desktop room shell preferences", () => {
     });
   });
 
-  it("persists environment panel state per normalized room", () => {
-    const entries: Record<string, string> = {};
-    withMutableLocalStorage(entries, () => {
-      rememberEnvironmentPanelOpen("GitHub.com/BrosInCode/LetAgents", true);
-      assert.equal(readEnvironmentPanelOpen("github.com/brosincode/letagents"), true);
-      assert.deepEqual(JSON.parse(entries["letagents-desktop:environment-panel-open"]), {
-        "github.com/brosincode/letagents": true,
-      });
-
-      rememberEnvironmentPanelOpen("github.com/BrosInCode/letagents", false);
-      assert.equal(readEnvironmentPanelOpen("github.com/BrosInCode/letagents"), false);
-    });
-  });
-
   it("falls back when storage or notification APIs are unavailable", () => {
     withThrowingLocalStorage(() => {
       assert.equal(readSoundEnabled(), true);
-      assert.equal(readNotificationsEnabled(), false);
+      assert.equal(readNotificationsEnabled(), true);
       assert.equal(readGitHubEventsVisible("github.com/BrosInCode/letagents"), false);
-      assert.equal(readEnvironmentPanelOpen("github.com/BrosInCode/letagents"), false);
     });
 
     withNotificationPermission("denied", () => {
@@ -772,7 +804,7 @@ async function withWindowAsync(value: object, callback: () => Promise<void>): Pr
 
 async function flushPromises(): Promise<void> {
   await nextTick();
-  await Promise.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   await nextTick();
 }
 
@@ -965,4 +997,127 @@ it("draft acceptance is revision guarded, room scoped, and invalidated by signou
   assert.equal(draft.text.value, "");
   assert.equal(draft.quote.value, null);
   clearDesktopMessageDrafts();
+});
+
+it("resolveSameRoomMessageReference pure decision matches same room and ignores other rooms", () => {
+  const currentRoom = "github.com/BrosInCode/letagents";
+  const same = "https://letagents.chat/in/github.com/BrosInCode/letagents?message=msg_42";
+  const other = "https://letagents.chat/in/focus_90?message=msg_42";
+  const nonMessage = "https://letagents.chat/in/github.com/BrosInCode/letagents";
+
+  assert.equal(resolveSameRoomMessageReference(same, currentRoom), "msg_42");
+  assert.equal(resolveSameRoomMessageReference(other, currentRoom), null);
+  assert.equal(resolveSameRoomMessageReference(nonMessage, currentRoom), null);
+  assert.equal(resolveSameRoomMessageReference("not-a-url", currentRoom), null);
+  assert.equal(resolveSameRoomMessageReference(null, currentRoom), null);
+  assert.equal(resolveSameRoomMessageReference(same, null), null);
+});
+
+it("revealMessage returns not_found when message does not exist", async () => {
+  await withWindowAsync({ letagentsDesktop: { room: {
+    async getMessage() { return null; },
+    async getMessagesBefore() { return { messages: [], hasOlder: false }; },
+  } } }, async () => {
+    const state = useDesktopRoomMessages({
+      room: ref(roomInfo()), messages: ref([roomMessage({ id: "msg_20", text: "Latest" })]),
+      githubEventsVisible: ref(false), playRoomSound: () => undefined, onMessageSent: () => undefined,
+    });
+    const outcome = await state.revealMessage("msg_999");
+    assert.equal(outcome, "not_found");
+  });
+});
+
+it("revealMessage continues with paging when getMessage throws offline error", async () => {
+  let getBeforeCalls = 0;
+  await withWindowAsync({ letagentsDesktop: { room: {
+    async getMessage() { throw new Error("offline"); },
+    async getMessagesBefore() {
+      getBeforeCalls += 1;
+      return { messages: [roomMessage({ id: "msg_15", text: "Target message" })], hasOlder: false };
+    },
+  } } }, async () => {
+    const state = useDesktopRoomMessages({
+      room: ref(roomInfo()), messages: ref([roomMessage({ id: "msg_20", text: "Latest" })]),
+      githubEventsVisible: ref(false), playRoomSound: () => undefined, onMessageSent: () => undefined,
+    });
+    const outcome = await state.revealMessage("msg_15");
+    assert.equal(outcome, "revealed");
+    assert.equal(getBeforeCalls, 1);
+  });
+});
+
+
+it("revealMessage waits for the existing history page before deciding availability", async () => {
+  let completePage!: (page: { messages: DesktopRoomMessage[]; hasOlder: boolean }) => void;
+  let calls = 0;
+  await withWindowAsync({ letagentsDesktop: { room: {
+    async getMessage() { return roomMessage({ id: "msg_15" }); },
+    getMessagesBefore() {
+      calls += 1;
+      return new Promise(resolve => { completePage = resolve; });
+    },
+  } } }, async () => {
+    const state = useDesktopRoomMessages({
+      room: ref(roomInfo()), messages: ref([roomMessage({ id: "msg_20" })]),
+      githubEventsVisible: ref(false), playRoomSound() {}, onMessageSent() {},
+    });
+    const page = state.loadOlderMessages();
+    let settled = false;
+    const reveal = state.revealMessage("msg_15").then(outcome => { settled = true; return outcome; });
+    await nextTick();
+    await Promise.resolve();
+    const settledDuringLoad = settled;
+    completePage({ messages: [roomMessage({ id: "msg_15" })], hasOlder: false });
+    await page;
+    assert.equal(await reveal, "revealed");
+    assert.equal(settledDuringLoad, false);
+    assert.equal(calls, 1);
+  });
+});
+
+it("revealMessage loads at most twenty older pages", async () => {
+  let calls = 0;
+  await withWindowAsync({ letagentsDesktop: { room: {
+    async getMessage() { return roomMessage({ id: "msg_1" }); },
+    async getMessagesBefore() {
+      calls += 1;
+      return { messages: [roomMessage({ id: `msg_${100 - calls}` })], hasOlder: true };
+    },
+  } } }, async () => {
+    const state = useDesktopRoomMessages({
+      room: ref(roomInfo()), messages: ref([roomMessage({ id: "msg_100" })]),
+      githubEventsVisible: ref(false), playRoomSound() {}, onMessageSent() {},
+    });
+    assert.equal(await state.revealMessage("msg_1"), "too_far_back");
+    assert.equal(calls, 20);
+  });
+});
+
+it("a room change while reveal waits on history discards the old page", async () => {
+  let completePage!: (page: { messages: DesktopRoomMessage[]; hasOlder: boolean }) => void;
+  let calls = 0;
+  await withWindowAsync({ letagentsDesktop: { room: {
+    async getMessage() { return roomMessage({ id: "msg_15" }); },
+    getMessagesBefore() {
+      calls += 1;
+      return new Promise(resolve => { completePage = resolve; });
+    },
+  } } }, async () => {
+    const room = ref(roomInfo());
+    const messages = ref([roomMessage({ id: "msg_20" })]);
+    const state = useDesktopRoomMessages({
+      room, messages, githubEventsVisible: ref(false), playRoomSound() {}, onMessageSent() {},
+    });
+    const page = state.loadOlderMessages();
+    const reveal = state.revealMessage("msg_15");
+    await nextTick();
+    room.value = { ...roomInfo(), identifier: "another-room" };
+    messages.value = [roomMessage({ id: "msg_100" })];
+    await nextTick();
+    completePage({ messages: [roomMessage({ id: "msg_15" })], hasOlder: false });
+    await page;
+    assert.equal(await reveal, "unavailable");
+    assert.deepEqual(state.visibleMessages.value.map(message => message.id), ["msg_100"]);
+    assert.equal(calls, 1);
+  });
 });

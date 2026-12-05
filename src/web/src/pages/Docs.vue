@@ -1,17 +1,21 @@
 <template>
-  <div class="docs-page">
-    <div v-if="sidebarOpen" class="sidebar-overlay" @click="sidebarOpen = false" />
+  <div class="docs-page" @keydown="handlePageKeydown">
+    <InkGrain class="docs-grain" />
+    <div v-if="sidebarOpen" class="sidebar-overlay" @click="closeSidebar" />
 
     <div class="docs-layout">
       <DocsSidebar
         :sections="docsNavSections"
         :active-section="activeSection"
         :open="sidebarOpen"
+        :mobile="mobile"
         @navigate="closeSidebarOnMobile"
+        @close="closeSidebar"
       />
 
-      <main class="docs-content">
+      <main class="docs-content" :inert="sidebarOpen && mobile">
         <GettingStartedDocs />
+        <AgentsDocs />
         <RoomConceptDocs />
         <SecurityDocs />
         <OperationsDocs />
@@ -19,10 +23,13 @@
     </div>
 
     <button
+      ref="sidebarToggle"
       class="sidebar-toggle"
       type="button"
       aria-label="Toggle documentation navigation"
-      @click="sidebarOpen = !sidebarOpen"
+      :aria-expanded="sidebarOpen"
+      aria-controls="docs-navigation"
+      @click="sidebarOpen ? closeSidebar() : sidebarOpen = true"
     >
       <MenuIcon :size="22" label="Menu" />
     </button>
@@ -32,7 +39,9 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
 import DocsSidebar from '@/components/docs/DocsSidebar.vue'
+import InkGrain from '@/components/landing/InkGrain.vue'
 import MenuIcon from '@/components/icons/MenuIcon.vue'
+import AgentsDocs from '@/components/docs/sections/AgentsDocs.vue'
 import GettingStartedDocs from '@/components/docs/sections/GettingStartedDocs.vue'
 import OperationsDocs from '@/components/docs/sections/OperationsDocs.vue'
 import RoomConceptDocs from '@/components/docs/sections/RoomConceptDocs.vue'
@@ -42,9 +51,27 @@ import '@/components/docs/docs.css'
 
 const activeSection = ref('overview')
 const sidebarOpen = ref(false)
+const mobile = ref(false)
+const sidebarToggle = ref<HTMLButtonElement>()
+
+function closeSidebar() {
+  sidebarOpen.value = false
+  sidebarToggle.value?.focus({ preventScroll: true })
+}
+
+function handlePageKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !sidebarOpen.value) return
+  event.preventDefault()
+  closeSidebar()
+}
+
+function updateViewport() {
+  mobile.value = window.innerWidth <= 800
+  if (!mobile.value) sidebarOpen.value = false
+}
 
 function closeSidebarOnMobile() {
-  if (window.innerWidth <= 800) sidebarOpen.value = false
+  if (mobile.value) closeSidebar()
 }
 
 function updateActiveSection() {
@@ -57,11 +84,14 @@ function updateActiveSection() {
 }
 
 onMounted(() => {
+  updateViewport()
   updateActiveSection()
   window.addEventListener('scroll', updateActiveSection, { passive: true })
+  window.addEventListener('resize', updateViewport)
 })
 
 onUnmounted(() => {
   window.removeEventListener('scroll', updateActiveSection)
+  window.removeEventListener('resize', updateViewport)
 })
 </script>

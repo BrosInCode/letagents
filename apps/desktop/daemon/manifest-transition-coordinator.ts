@@ -1,4 +1,6 @@
 import { redactCredentialText } from "./credential-redaction.js";
+import { ManifestConflictError, type ManifestTransitionCommit } from "./manifest-store.js";
+import { resolveReadyReachedAt } from "./provider-stream-policy.js";
 import { advanceReconciliationState } from "./reconciler-state.js";
 import type {
   DaemonManifestEntry,
@@ -12,17 +14,21 @@ type CommitFence = (commit: () => Promise<void>) => Promise<void>;
 
 export type ManifestTransitionPorts = {
   store: {
-    getEntry(entryId: string): Promise<DaemonManifestEntry | undefined>;
+    getEntry(entryId: string, activityMode?: "full" | "summary"): Promise<DaemonManifestEntry | undefined>;
+    getEntryWithVersion(entryId: string, activityMode?: "full" | "summary"): Promise<{ entry: DaemonManifestEntry; version: number } | undefined>;
     replaceEntry(
-      expectedGeneration: number,
+      expectedVersion: number,
       entry: DaemonManifestEntry,
       commitFence: CommitFence,
       roomMoveCancellation?: { agentId: string; detail: string },
-    ): Promise<{ generation: number; entry: DaemonManifestEntry }>;
+    ): Promise<{ version: number; entry: DaemonManifestEntry }>;
+    commitTransition(
+      expectedVersion: number,
+      input: ManifestTransitionCommit,
+      commitFence: CommitFence,
+    ): Promise<{ version: number }>;
   };
   authority: {
-    currentManifestGeneration(): number;
-    acceptManifestGeneration(generation: number): void;
     assertCurrent(): Promise<void>;
     serializeMutation<T>(operation: () => Promise<T>): Promise<T>;
     serializeCommit<T>(operation: () => Promise<T>): Promise<T>;
@@ -46,24 +52,46 @@ export type ManifestTransitionPorts = {
 export class ManifestTransitionCoordinator {
   constructor(private readonly ports: ManifestTransitionPorts) {}
 
+  /**
+   * With `readsNoActivity`, the callback promises to read no activity event and
+   * to depend only on the entry it is given (it may run twice, so it must reset
+   * any state it sets). The first run gets the entry without its activity: the
+   * `activity` property is a non-enumerable getter that throws, so a callback
+   * that reads it fails at once (spreading the entry is safe). When the
+   * callback returns that entry unchanged, a summary read is returned, and its
+   * `activity` is only the short summary window, not the full stored list.
+   * When it returns a change, the full entry is read inside the same lock and
+   * the callback runs again on it, so the committed write always starts from
+   * the full committed row. Callers of this option must not use the returned
+   * entry's activity.
+   */
   async updateEntry(
     entryId: string,
     update: (entry: DaemonManifestEntry) => DaemonManifestEntry,
     roomMoveCancellation?: { agentId: string; detail: string },
+    options?: { readsNoActivity?: boolean },
   ): Promise<DaemonManifestEntry> {
     return this.ports.authority.serializeMutation(async () => {
       await this.ports.authority.assertCurrent();
-      const entry = await this.ports.store.getEntry(entryId);
-      if (!entry) throw new Error(`Unknown daemon manifest entry: ${entryId}`);
-      const updated = update(entry);
-      if (updated === entry) return entry;
+      if (options?.readsNoActivity) {
+        const scalars = await this.ports.store.getEntry(entryId, "summary");
+        if (!scalars) throw new Error(`Unknown daemon manifest entry: ${entryId}`);
+        const guarded = Object.defineProperty({ ...scalars }, "activity", {
+          enumerable: false,
+          get(): never { throw new Error("An update that declares readsNoActivity read the entry's activity."); },
+        }) as DaemonManifestEntry;
+        if (update(guarded) === guarded) return scalars;
+      }
+      const loaded = await this.ports.store.getEntryWithVersion(entryId);
+      if (!loaded) throw new Error(`Unknown daemon manifest entry: ${entryId}`);
+      const updated = update(loaded.entry);
+      if (updated === loaded.entry) return loaded.entry;
       const next = await this.ports.store.replaceEntry(
-        this.ports.authority.currentManifestGeneration(),
+        loaded.version,
         updated,
         this.ports.authority.fenceCommit,
         roomMoveCancellation,
       );
-      this.ports.authority.acceptManifestGeneration(next.generation);
       return next.entry;
     });
   }
@@ -75,9 +103,21 @@ export class ManifestTransitionCoordinator {
     cause: string,
     actor: string,
     reconciliation?: DaemonManifestEntry["reconciliation"],
+    expectedVersion?: number,
   ): Promise<void> {
     return this.ports.authority.serializeMutation(() =>
-      this.transitionOnce(entryId, to, condition, cause, actor, reconciliation));
+      this.transitionOnce(
+        entryId,
+        to,
+        condition,
+        cause,
+        actor,
+        reconciliation,
+        undefined,
+        undefined,
+        undefined,
+        expectedVersion,
+      ));
   }
 
   async transitionOnce(
@@ -90,10 +130,15 @@ export class ManifestTransitionCoordinator {
     notice?: ReconciliationNotice["kind"],
     terminal?: ExecutionTerminalPayload,
     commitFence?: CommitFence,
+    expectedVersion?: number,
   ): Promise<void> {
     await this.ports.authority.assertCurrent();
-    const entry = await this.ports.store.getEntry(entryId);
-    if (!entry) throw new Error(`Unknown daemon manifest entry: ${entryId}`);
+    const loaded = await this.ports.store.getEntryWithVersion(entryId, "summary");
+    if (!loaded) throw new Error(`Unknown daemon manifest entry: ${entryId}`);
+    if (expectedVersion !== undefined && loaded.version !== expectedVersion) {
+      throw new ManifestConflictError(`Agent ${entryId} version ${loaded.version} does not match expected ${expectedVersion}.`);
+    }
+    const entry = loaded.entry;
     const safeCause = redactCredentialText(cause).value;
     const safeActor = redactCredentialText(actor).value;
     const candidateReconciliation = reconciliation
@@ -129,20 +174,25 @@ export class ManifestTransitionCoordinator {
         : entry.last_error === null || entry.last_error === undefined
           ? null
           : redactCredentialText(entry.last_error).value;
-    const updated: DaemonManifestEntry = {
-      ...entry,
-      observed_state: to,
-      condition,
-      last_error: lastError,
-      reconciliation: nextReconciliation,
-      reconciliation_notices: notices.slice(-32),
-    };
-    const next = await this.ports.store.replaceEntry(
-      this.ports.authority.currentManifestGeneration(),
-      updated,
+    // Cursor runs no process between turns, so no runtime fact marks it ready
+    // while it starts: its first one comes with its first turn and finds it
+    // idle. Reaching idle after a launch is its ready mark.
+    const readyReachedAt = entry.provider === "cursor"
+      ? resolveReadyReachedAt({ ...entry, observed_state: to, condition }, false, new Date().toISOString())
+      : null;
+    const next = await this.ports.store.commitTransition(
+      expectedVersion ?? loaded.version,
+      {
+        agentId: entryId,
+        observedState: to,
+        condition,
+        lastError,
+        ...(readyReachedAt ? { readyReachedAt } : {}),
+        reconciliation: nextReconciliation,
+        reconciliationNotices: notices.slice(-32),
+      },
       commitFence ?? this.ports.authority.fenceCommit,
     );
-    this.ports.authority.acceptManifestGeneration(next.generation);
     await this.ports.authority.serializeCommit(async () => {
       await this.ports.authority.assertCurrent();
       await this.ports.audit.append({
@@ -152,7 +202,7 @@ export class ManifestTransitionCoordinator {
         to,
         cause: safeCause,
         actor: safeActor,
-        generation: next.generation,
+        generation: next.version,
       });
     });
   }

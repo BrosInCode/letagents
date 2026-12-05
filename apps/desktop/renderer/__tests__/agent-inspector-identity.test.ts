@@ -1,28 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type {
-  DesktopManagedAgentSession,
-  DesktopSupervisorManifestEntry,
-} from "../../electron/ipc-types";
+import type { DesktopParticipantSummary, DesktopRoomAgentWork, DesktopRoomMessage, DesktopSupervisorManifestEntry } from "../../electron/ipc-types";
 import {
-  agentInspectorRequestResetKey,
   isCurrentAgentInspectorOperation,
   isCurrentAgentInspectorSupervisorUpdate,
   participantAgentInspectorRequest,
   resolvingAgentInspectorRequest,
-  resolveAgentInspectorManagedSessions,
   resolveAgentInspectorSelection,
   resolveSupervisorEntryId,
   resolveSupervisorEntryIdForPublishedMessage,
+  initialTabEffects,
+  inspectorInitialTab,
   supervisedAgentInspectorRequest,
+  workIndicatorAgentTarget,
   type AgentInspectorOperationContext,
   type AgentInspectorOperationToken,
   type SupervisorEntriesResource,
 } from "../src/domain/agent-inspector-identity";
-import type {
-  AgentInspectorSelection,
-  AgentModalTarget,
-} from "../src/components/desktop/content/desktop-chat-message/types";
+import type { AgentModalTarget } from "../src/components/desktop/content/desktop-chat-message/types";
 
 function entry(overrides: Partial<DesktopSupervisorManifestEntry> = {}): DesktopSupervisorManifestEntry {
   return {
@@ -72,49 +67,6 @@ function target(overrides: Partial<AgentModalTarget> = {}): AgentModalTarget {
     agentSessionId: "session_current",
     ...overrides,
   };
-}
-
-function managedSession(overrides: Partial<DesktopManagedAgentSession> = {}): DesktopManagedAgentSession {
-  return {
-    id: "managed_garden",
-    providerId: "codex",
-    runtime: "codex",
-    roomIdentifier: "room_a",
-    roomDisplayName: null,
-    repoRootPath: "/tmp/repo",
-    repoBranch: null,
-    status: "running",
-    deliveryMode: "desktop_events",
-    permissionProfileId: "full_access",
-    permissionProfile: {
-      id: "full_access",
-      label: "Full access",
-      description: "Trusted local access.",
-      status: "available",
-      risk: "high",
-      detail: null,
-      isDefault: true,
-    },
-    canStop: true,
-    agentSessionId: "session_current",
-    actorLabel: "GardenSignal",
-    agentKey: "owner/garden-signal",
-    displayName: "GardenSignal",
-    ownerLabel: "EmmyMay",
-    ideLabel: "Codex",
-    reasoningSessionId: null,
-    activeWork: null,
-    pendingPermissionRequests: [],
-    startedAt: "2026-07-22T10:00:00.000Z",
-    updatedAt: "2026-07-22T10:00:00.000Z",
-    lastError: null,
-    supervisorEntryId: null,
-    ...overrides,
-  };
-}
-
-function externalSelection(overrides: Partial<AgentModalTarget> = {}): AgentInspectorSelection {
-  return { ...target(overrides), kind: "external" };
 }
 
 function resource(
@@ -372,6 +324,19 @@ test("direct Activity selections require the exact entry id and resource room", 
   assert.equal(missing.kind === "unavailable" ? missing.unavailableReason : null, "missing");
 });
 
+test("a direct request keeps the section its caller names, and only then", () => {
+  const garden = entry();
+  // The activity strip's Open on a background command asks for the Live section.
+  const live = supervisedAgentInspectorRequest(garden, { ownerAttribution: "EmmyMay's agent", initialTab: "live" });
+  assert.equal(live.target.initialTab, "live");
+  assert.equal(inspectorInitialTab(live.target), "live");
+  const selection = resolveAgentInspectorSelection(resource("ready", [garden]), live, "room_a");
+  assert.equal(selection.kind === "supervised" ? inspectorInitialTab(selection) : null, "live");
+  const plain = supervisedAgentInspectorRequest(garden, { ownerAttribution: "EmmyMay's agent" });
+  assert.equal("initialTab" in plain.target, false);
+  assert.equal(inspectorInitialTab(plain.target), "overview");
+});
+
 test("a retained direct request follows resource loss and recovery without identity inference", () => {
   const garden = entry();
   const request = supervisedAgentInspectorRequest(garden);
@@ -381,55 +346,6 @@ test("a retained direct request follows resource loss and recovery without ident
   assert.equal(missing.kind, "unavailable");
   assert.equal(missing.kind === "unavailable" ? missing.unavailableReason : null, "missing");
   assert.equal(resolveAgentInspectorSelection(resource("ready", [garden]), request, "room_a").kind, "supervised");
-});
-
-test("control-bearing managed sessions require one agreeing exact identity", () => {
-  const garden = managedSession();
-  assert.deepEqual(
-    resolveAgentInspectorManagedSessions([garden], externalSelection()),
-    [garden],
-  );
-
-  const sessionOwner = managedSession({ id: "session_owner", agentKey: "owner/a" });
-  const keyOwner = managedSession({ id: "key_owner", agentSessionId: "session_b" });
-  assert.deepEqual(resolveAgentInspectorManagedSessions(
-    [sessionOwner, keyOwner],
-    externalSelection({ agentSessionId: "session_current", agentKey: "owner/garden-signal" }),
-  ), []);
-});
-
-test("same labels and duplicate durable identities never expose managed controls or permissions", () => {
-  const permission = {
-    id: "permission_1",
-    providerId: "codex" as const,
-    sessionId: "session_current",
-    title: "Run command",
-    toolName: "shell",
-    toolUseId: null,
-    description: "Run a destructive command.",
-    inputSummary: "rm -rf /tmp/example",
-    decisionReason: null,
-    roomMessageId: null,
-    requestedAt: "2026-07-22T10:00:00.000Z",
-  };
-  const peers = [
-    managedSession({ id: "one", pendingPermissionRequests: [permission] }),
-    managedSession({ id: "two", pendingPermissionRequests: [permission] }),
-  ];
-  assert.deepEqual(resolveAgentInspectorManagedSessions(
-    peers,
-    externalSelection({ agentKey: null, agentSessionId: "session_current" }),
-  ), []);
-  assert.deepEqual(resolveAgentInspectorManagedSessions(
-    peers,
-    externalSelection({ agentKey: null, agentSessionId: null }),
-  ), []);
-
-  const supervisedPeers = peers.map((session) => ({ ...session, supervisorEntryId: "supervised_garden" }));
-  assert.deepEqual(resolveAgentInspectorManagedSessions(
-    supervisedPeers,
-    { ...target(), kind: "supervised", supervisorEntryId: "supervised_garden" },
-  ), []);
 });
 
 test("late supervisor actions cannot update a different room or Inspector request", () => {
@@ -517,11 +433,6 @@ test("a new exact request resets operations even when its presentation is unchan
     kind: "supervised" as const,
     supervisorEntryId: "supervised_garden",
   };
-  assert.notEqual(
-    agentInspectorRequestResetKey(samePresentation, 10),
-    agentInspectorRequestResetKey(samePresentation, 11),
-  );
-
   const oldContext: AgentInspectorOperationContext = {
     modalStateVersion: 10,
     roomIdentifier: "room_a",
@@ -581,4 +492,122 @@ test("contribution targets resolve a local supervisor by its projected key witho
   assert.equal(selection.kind === "supervised" && selection.supervisorEntryId, "supervised_garden");
   assert.equal(selection.workspaceSourceMessageId, "msg_1");
   assert.equal(resolveAgentInspectorSelection(resource("ready", [entry({ agentKey: null })]), request, "room_a").kind, "external");
+});
+
+test("workspace cards show a verified agent name or Agent, including historical contributions", async () => {
+  const { workspaceAgentTarget } = await import("../src/domain/room-contributions");
+  const workerId = "worker-1ef2ae46d42641c5a0d50eecba76178f";
+  const agentKey = "owner/" + workerId;
+  const work: DesktopRoomAgentWork = {
+    attemptId: "attempt_1", roomId: "room_a", sourceMessageId: "msg_1", agentKey, revision: 1,
+    summary: { version: 1, availability: "cleared" }, updatedAt: "2026-09-08T00:00:00Z",
+  };
+  const publisher: Pick<DesktopRoomMessage, "id" | "sender" | "actorLabel" | "agentIdentity"> = {
+    id: "msg_1", sender: "GardenSignal | Ada's agent | Codex", actorLabel: null,
+    agentIdentity: {
+      agentKey, displayName: "GardenSignal", name: null, ownerLabel: "Ada",
+      ownerAttribution: null, ideLabel: "Codex", actorLabel: null, agentSessionId: null,
+    },
+  };
+  const participant: DesktopParticipantSummary = {
+    kind: "agent", participantKey: "agent:" + agentKey, agentKey, displayName: "CopperVale", actorLabel: null,
+    githubLogin: null, ownerLabel: null, ideLabel: null, hiddenAt: null, activityState: "offline",
+    lastSeenAt: work.updatedAt, lastRoomActivityAt: null, lastLiveHeartbeatAt: null, sourceFlags: ["messages"],
+  };
+  const rawParticipant = { ...participant, displayName: workerId, actorLabel: workerId };
+
+  assert.equal(workspaceAgentTarget(work, [participant], publisher).displayName, "CopperVale");
+  assert.equal(workspaceAgentTarget(work, [rawParticipant], publisher).displayName, "GardenSignal");
+  assert.equal(workspaceAgentTarget(work, [], publisher).displayName, "GardenSignal");
+  assert.equal(workspaceAgentTarget(work, [], { ...publisher, id: "msg_2" }).displayName, "Agent");
+  assert.equal(workspaceAgentTarget(work, [], {
+    ...publisher, agentIdentity: { ...publisher.agentIdentity!, agentKey: "owner/other-agent" },
+  }).displayName, "Agent");
+  const unresolved = workspaceAgentTarget(work, [rawParticipant]);
+  assert.equal(unresolved.displayName, "Agent");
+  assert.equal(unresolved.sender, "Agent");
+  assert.equal(unresolved.agentKey, agentKey);
+  assert.equal(unresolved.workspaceSourceMessageId, work.sourceMessageId);
+});
+
+test("workIndicatorAgentTarget projects work indicators to an agent modal target with initialTab: live and no workSourceMessageId", () => {
+  const target = workIndicatorAgentTarget({
+    id: "work_1",
+    agentSessionId: "session_123",
+    agentKey: "owner/garden-signal",
+    displayName: "GardenSignal",
+    summary: "Refactoring tests",
+    observedAt: "2026-10-02T02:00:00.000Z",
+    sourceMessageId: "msg_42",
+  });
+  assert.equal(target.initialTab, "live");
+  assert.equal(target.workSourceMessageId, undefined);
+  assert.equal(target.displayName, "GardenSignal");
+  assert.equal(target.sender, "GardenSignal");
+  assert.equal(target.actorLabel, "GardenSignal");
+  assert.equal(target.agentKey, "owner/garden-signal");
+  assert.equal(target.agentSessionId, "session_123");
+  assert.equal(target.messageId, null);
+  assert.equal(target.clientMessageId, null);
+  assert.equal(target.messageSource, "agent");
+});
+
+test("workIndicatorAgentTarget handles missing sourceMessageId and optional keys", () => {
+  const target = workIndicatorAgentTarget({
+    id: "work_2",
+    displayName: "ExternalAgent",
+    summary: "Thinking",
+    observedAt: "2026-10-02T02:00:00.000Z",
+  });
+  assert.equal(target.initialTab, "live");
+  assert.equal(target.workSourceMessageId, undefined);
+  assert.equal(target.displayName, "ExternalAgent");
+  assert.equal(target.agentKey, null);
+  assert.equal(target.agentSessionId, null);
+});
+
+test("work indicator targets resolve supervisor entries by exact agentKey or session and preserve initialTab", () => {
+  const target = workIndicatorAgentTarget({
+    id: "work_1",
+    agentSessionId: "session_current",
+    agentKey: "owner/garden-signal",
+    displayName: "GardenSignal",
+    summary: "Refactoring tests",
+    observedAt: "2026-10-02T02:00:00.000Z",
+    sourceMessageId: "msg_42",
+  });
+  const request = participantAgentInspectorRequest(target);
+  assert.equal(request.target.initialTab, "live");
+  const selection = resolveAgentInspectorSelection(
+    resource("ready", [entry({ agentKey: "owner/garden-signal" })]),
+    request,
+    "room_a",
+  );
+  assert.equal(selection.kind, "supervised");
+  assert.equal(selection.kind === "supervised" && selection.supervisorEntryId, "supervised_garden");
+  assert.equal(selection.workSourceMessageId, undefined);
+
+  const externalSelection = resolveAgentInspectorSelection(
+    resource("ready", [entry({ agentKey: "someone-else", agentSessionId: "session_other" })]),
+    request,
+    "room_a",
+  );
+  assert.equal(externalSelection.kind, "external");
+});
+
+test("initialTabEffects returns emitLiveSelected: true only for live tab", () => {
+  assert.deepEqual(initialTabEffects("live"), { emitLiveSelected: true });
+  assert.deepEqual(initialTabEffects("overview"), { emitLiveSelected: false });
+  assert.deepEqual(initialTabEffects("work"), { emitLiveSelected: false });
+  assert.deepEqual(initialTabEffects("workspace"), { emitLiveSelected: false });
+  assert.deepEqual(initialTabEffects("settings"), { emitLiveSelected: false });
+  assert.deepEqual(initialTabEffects("diagnostics"), { emitLiveSelected: false });
+  assert.deepEqual(initialTabEffects(undefined), { emitLiveSelected: false });
+});
+
+test("inspectorInitialTab respects priority: initialTab, then work, then workspace, then overview", () => {
+  assert.equal(inspectorInitialTab({ initialTab: "live", workSourceMessageId: "msg_1", workspaceSourceMessageId: "msg_2" } as any), "live");
+  assert.equal(inspectorInitialTab({ workSourceMessageId: "msg_1", workspaceSourceMessageId: "msg_2" } as any), "work");
+  assert.equal(inspectorInitialTab({ workspaceSourceMessageId: "msg_2" } as any), "workspace");
+  assert.equal(inspectorInitialTab({} as any), "overview");
 });

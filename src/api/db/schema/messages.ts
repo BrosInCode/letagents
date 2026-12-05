@@ -1,8 +1,21 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, foreignKey, index, integer, pgTable, primaryKey, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
+import { boolean, check, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 
+import type { RoomGif } from "../../../../shared/room-expressions.mjs";
 import { accounts, rooms } from "./core.js";
 import { rentalVisibilityEnum } from "./rentals.js";
+
+export type MessageNoWake =
+  | { reason: "no_agents" }
+  | { reason: "ambiguous_mention"; handles: string[] }
+  | { reason: "no_mention_large_room"; agent_count: number }
+  | { reason: "recent_agent_left"; agent_count: number; recent_agent: string }
+  | { reason: "routing_chose_none"; agent_count: number }
+  | { reason: "thread_no_agents" }
+  | { reason: "unknown" }
+  // Stored only: a wake rule woke an agent without a receipt. The receipts
+  // route reports it as "an agent woke" (no_wake null), never as a reason.
+  | { reason: "wake_rule" };
 
 export const messages = pgTable(
   "messages",
@@ -16,6 +29,7 @@ export const messages = pgTable(
     sender: text("sender").notNull(),
     text: text("text").notNull(),
     display_text: text("display_text"),
+    gif: jsonb("gif").$type<RoomGif>(),
     agent_prompt_kind: text("agent_prompt_kind"),
     source: text("source"),
     client_message_id: text("client_message_id"),
@@ -29,11 +43,21 @@ export const messages = pgTable(
     visibility: rentalVisibilityEnum("visibility"),
     // Links message to a rental session when sent by/for a rental participant
     rental_session_id: text("rental_session_id"),
+    // Why a human's message woke no agent, written when it commits with zero
+    // receipts (or when deferred routing elects nobody). Shown only to the
+    // sender through the receipts route.
+    no_wake: jsonb("no_wake").$type<MessageNoWake>(),
+    // What the agent that wrote this message expects the human to say next.
+    // Only agents set it, and only the suggested-reply route reads it.
+    suggested_reply: text("suggested_reply"),
     timestamp: timestamp("timestamp", { mode: "string", withTimezone: true }).notNull(),
   },
   (table) => ({
     pk: primaryKey({ name: "messages_pk", columns: [table.room_id, table.number] }),
     room_idx: index("messages_room_id_idx").on(table.room_id),
+    // Each room's latest visible message time for the room list.
+    // Built CONCURRENTLY by message-latest-time-rollout.ts, not by a migration.
+    room_timestamp_idx: index("messages_room_timestamp_idx").on(table.room_id, table.timestamp),
     reply_to_idx: index("messages_reply_to_idx").on(table.room_id, table.reply_to_number),
     thread_root_idx: index("messages_thread_root_idx").on(table.room_id, table.thread_root_number),
     client_message_id_idx: uniqueIndex("messages_room_client_message_id_uq")
@@ -450,10 +474,21 @@ export const message_attachment_uploads = pgTable(
     attached_message_number: integer("attached_message_number"),
     created_at: timestamp("created_at", { mode: "string", withTimezone: true }).notNull(),
     attached_at: timestamp("attached_at", { mode: "string", withTimezone: true }),
+    // Who staged the upload: an app/owner-token account or a worker agent
+    // session, never both. Rows from before ownership have neither.
+    uploader_account_id: text("uploader_account_id"),
+    uploader_agent_session_id: text("uploader_agent_session_id"),
   },
   (table) => ({
     room_idx: index("message_attachment_uploads_room_idx").on(table.room_id, table.created_at),
     object_key_idx: uniqueIndex("message_attachment_uploads_object_key_idx").on(table.object_key),
+    pending_expiry_idx: index("message_attachment_uploads_pending_expiry_idx")
+      .on(table.expires_at, table.upload_id)
+      .where(sql`${table.status} = 'pending'`),
+    single_uploader_check: check(
+      "message_attachment_uploads_single_uploader_check",
+      sql`${table.uploader_account_id} IS NULL OR ${table.uploader_agent_session_id} IS NULL`
+    ),
     status_check: check(
       "message_attachment_uploads_status_check",
       sql`${table.status} IN ('pending', 'attached')`
@@ -480,6 +515,22 @@ export const message_agent_receipts = pgTable(
     // transition. Supervised publications carry no reply_to, so this is the
     // only durable link from a replied receipt to its answer.
     reply_message_number: integer("reply_message_number"),
+    // Sequential reply turns: when one broadcast or small-room message
+    // activates several agents, they answer one after another. NULL position
+    // means parallel (or legacy). A receipt is held — hidden from its agent's
+    // worker reads, with everything after it — while hold_release_after is
+    // set (and not yet passed) and hold_released_at is not. Position 1 is
+    // released at send time. turn_done_at marks the end of the agent's turn
+    // (replied, left, or a no-reply/failed/interrupted work report).
+    turn_position: integer("turn_position"),
+    turn_count: integer("turn_count"),
+    hold_release_after: timestamp("hold_release_after", { mode: "string", withTimezone: true }),
+    hold_released_at: timestamp("hold_released_at", { mode: "string", withTimezone: true }),
+    // Why a held turn was released: 'turn' (every earlier position ended its
+    // turn), 'deadline', 'activation' (a direct activation of the agent), or
+    // 'skipped' (the agent left while held). The guidance text depends on it.
+    hold_release_reason: text("hold_release_reason"),
+    turn_done_at: timestamp("turn_done_at", { mode: "string", withTimezone: true }),
     created_at: timestamp("created_at", { mode: "string", withTimezone: true }).notNull(),
     updated_at: timestamp("updated_at", { mode: "string", withTimezone: true }).notNull(),
   },
@@ -497,6 +548,14 @@ export const message_agent_receipts = pgTable(
     // One receipt per durable agent per message: several live sessions may
     // share an agent_key, but the agent was asked exactly once.
     agent_uq: uniqueIndex("message_agent_receipts_message_agent_uq").on(table.message_room_id, table.message_number, table.agent_key),
+    // Per-agent worker read frontier and the deadline sweep; held rows only.
+    // Built CONCURRENTLY by reply-turn-hold-rollout.ts, not by a migration.
+    reply_turn_hold_idx: index("message_agent_receipts_reply_turn_hold_idx")
+      .on(table.message_room_id, table.agent_key, table.message_number)
+      .where(sql`${table.hold_released_at} IS NULL AND ${table.hold_release_after} IS NOT NULL`),
+    reply_turn_due_idx: index("message_agent_receipts_reply_turn_due_idx")
+      .on(table.hold_release_after)
+      .where(sql`${table.hold_released_at} IS NULL AND ${table.hold_release_after} IS NOT NULL`),
   })
 );
 
@@ -558,5 +617,53 @@ export const message_human_read_ranges = pgTable(
   (table) => ({
     room_account_idx: index("message_human_read_ranges_room_account_idx").on(table.room_id, table.account_id),
     batch_uq: uniqueIndex("message_human_read_ranges_batch_uq").on(table.room_id, table.account_id, table.client_batch_id),
+    // Built CONCURRENTLY after the migrations by read-range-index-rollout.ts; the account's read point per room.
+    read_point_idx: index("message_human_read_ranges_read_point_idx").on(table.room_id, table.account_id, table.last_message_sequence),
   })
 );
+
+/**
+ * Emoji reactions people leave on room messages. A reaction is not a message:
+ * it is never routed to an agent and never notifies anyone.
+ */
+export const message_reactions = pgTable(
+  "message_reactions",
+  {
+    room_id: text("room_id").notNull(),
+    message_number: integer("message_number").notNull(),
+    account_id: text("account_id")
+      .notNull()
+      .references(() => accounts.id, { onDelete: "cascade", onUpdate: "cascade" }),
+    agent_key: text("agent_key").notNull().default(""),
+    agent_name: text("agent_name"),
+    emoji: text("emoji").notNull(),
+    created_at: timestamp("created_at", { mode: "string", withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    pk: primaryKey({
+      name: "message_reactions_pk",
+      columns: [table.room_id, table.message_number, table.account_id, table.agent_key, table.emoji],
+    }),
+    message_fk: foreignKey({
+      name: "message_reactions_message_fk",
+      columns: [table.room_id, table.message_number],
+      foreignColumns: [messages.room_id, messages.number],
+    }).onDelete("cascade").onUpdate("cascade"),
+    account_idx: index("message_reactions_account_idx").on(table.account_id),
+    emoji_check: check("message_reactions_emoji_check", sql`octet_length(${table.emoji}) BETWEEN 1 AND 64`),
+  })
+);
+
+/** Room pin membership stays separate from message payloads. */
+export const message_pins = pgTable("message_pins", {
+  room_id: text("room_id").notNull(),
+  message_number: integer("message_number").notNull(),
+  pinned_by_account_id: text("pinned_by_account_id").notNull()
+    .references(() => accounts.id, { onDelete: "cascade", onUpdate: "cascade" }),
+  pinned_at: timestamp("pinned_at", { mode: "string", withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+  pk: primaryKey({ name: "message_pins_pk", columns: [table.room_id, table.message_number] }),
+  message_fk: foreignKey({ name: "message_pins_message_fk", columns: [table.room_id, table.message_number],
+    foreignColumns: [messages.room_id, messages.number] }).onDelete("cascade").onUpdate("cascade"),
+  account_idx: index("message_pins_account_idx").on(table.pinned_by_account_id),
+}));

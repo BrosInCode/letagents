@@ -1,117 +1,25 @@
 <template>
   <header class="desktop-room-header" data-testid="desktop-room-header">
-    <div class="desktop-room-header-main">
-      <button
-        v-if="sidebarMode === 'hidden'"
-        class="ghost-button sidebar-reveal-button desktop-room-sidebar-reveal"
-        type="button"
-        aria-label="Show sidebar"
-        data-testid="room-sidebar-reveal-button"
-        @click="emit('cycleSidebar')"
-      >
-        <svg class="sidebar-toggle-icon" viewBox="0 0 20 20" aria-hidden="true">
-          <path d="M4.5 3.5h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1Z" />
-          <path d="M12.5 3.5v13" />
-          <path d="m7.5 7.5 2.5 2.5-2.5 2.5" />
-        </svg>
+    <template v-if="sidebarMode === 'hidden'">
+      <button class="ghost-button sidebar-reveal-button desktop-room-sidebar-reveal" type="button" aria-label="Show sidebar" data-testid="room-sidebar-reveal-button" @click="emit('cycleSidebar')">
+        <svg class="sidebar-toggle-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 3.5h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1ZM12.5 3.5v13m-5-9 2.5 2.5-2.5 2.5" /></svg>
       </button>
-      <div class="desktop-room-heading">
-        <h3 class="desktop-room-title" :title="room.displayName">
-          <span class="desktop-room-title-text">{{ headerDisplayName }}</span>
-        </h3>
-        <div v-if="room.code || storage.effectiveMode === 'local'" class="desktop-room-badges">
-          <span
-            v-if="storage.effectiveMode === 'local'"
-            class="desktop-room-badge"
-            data-testid="desktop-room-local-badge"
-          >
-            Local
-          </span>
-          <span v-if="room.code" class="desktop-room-badge" data-testid="desktop-room-code">{{ room.code }}</span>
-        </div>
-      </div>
-    </div>
-
-    <div class="desktop-room-header-actions">
-      <button v-if="attentionCount" class="desktop-room-project-connect" type="button" :aria-label="`Open Inbox for ${room.displayName}, ${attentionCount} requests need you`" data-testid="room-inbox-shortcut" @click="emit('openInbox')">Needs you · {{ attentionCount }} ↗</button>
-      <button
-        v-if="projectConnectionNeeded"
-        class="desktop-room-project-connect"
-        type="button"
-        data-testid="desktop-room-connect-project"
-        @click="emit('connectProject')"
-      >
-        Connect project
-      </button>
-      <div
-        ref="overflowMenuRoot"
-        class="desktop-room-overflow"
-        data-testid="desktop-room-tools"
-        @pointerdown.stop
-        @keydown.escape.stop="closeOverflowMenu"
-      >
-        <button
-          class="desktop-room-overflow-button"
-          type="button"
-          aria-label="Room actions"
-          aria-haspopup="menu"
-          :aria-expanded="overflowMenuOpen"
-          :data-active="overflowMenuOpen || searchOpen || actionPanelOpen"
-          data-testid="desktop-room-overflow-toggle"
-          @click.stop="toggleOverflowMenu"
-        >
-          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M4 8h.01M8 8h.01M12 8h.01" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-          </svg>
-        </button>
-        <Transition name="desktop-room-overflow-pop" @after-leave="handleOverflowMenuAfterLeave">
-          <div
-            v-if="overflowMenuOpen"
-            class="desktop-room-overflow-menu"
-            role="menu"
-            data-testid="desktop-room-overflow-menu"
-          >
-            <button
-              class="desktop-room-menu-item"
-              type="button"
-              role="menuitem"
-              :data-active="searchOpen"
-              data-testid="desktop-room-search-toggle"
-              @click.stop="selectOverflowAction('find')"
-            >
-              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="m11 11 3 3M7 12a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-              </svg>
-              <span>Find</span>
-            </button>
-            <button
-              class="desktop-room-menu-item"
-              type="button"
-              role="menuitem"
-              :data-active="actionPanelOpen"
-              data-testid="desktop-room-actions-toggle"
-              @click.stop="selectOverflowAction('settings')"
-            >
-              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M3 5h10M3 11h10M6 3v4M10 9v4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-              </svg>
-              <span>Settings</span>
-            </button>
-          </div>
-        </Transition>
-      </div>
-
-      <nav class="desktop-room-tabs" aria-label="Room navigation" data-testid="desktop-room-tabs">
+      <!-- The sidebar's back and forward stay at hand while it is hidden. -->
+      <HistoryArrows class="desktop-room-history" />
+      <h3 class="desktop-room-toolbar-title" :title="room.gitRoom ? `${room.displayName} · ${room.gitRoom.repository.fullName}` : room.displayName">{{ headerDisplayName }}</h3>
+    </template>
+      <nav ref="tabsElement" class="desktop-room-tabs room-view-tabs" aria-label="Room navigation" data-testid="desktop-room-tabs">
         <button
           v-for="tab in tabs"
           :key="tab.id"
-          class="desktop-room-tab"
+          class="desktop-room-tab room-view-tab"
           :data-active="activeTab === tab.id"
           :data-testid="`desktop-room-tab-${tab.id}`"
           :aria-current="activeTab === tab.id ? 'page' : undefined"
           :aria-label="tabAriaLabel(tab)"
+          :title="tab.label"
           type="button"
-          @click="emit('selectTab', tab.id)"
+          @click="prepareTabChange($event, tab.id); emit('selectTab', tab.id)"
         >
           <svg class="desktop-room-tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path
@@ -123,7 +31,7 @@
             />
             <path
               v-else-if="tab.id === 'events'"
-              d="M2.5 8h2.25l1.5-3.5 3 7 1.25-3.5h3M11.5 3.5h2v2"
+              d="M5 5v8m6-2V7a3 3 0 0 0-3-3M3 3a2 2 0 1 0 4 0 2 2 0 0 0-4 0Zm6 10a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z"
               stroke="currentColor"
               stroke-width="1.4"
               stroke-linecap="round"
@@ -131,7 +39,7 @@
             />
             <path
               v-else-if="tab.id === 'board'"
-              d="M3.25 3.5h9.5M4.25 6h2.5v6h-2.5V6Zm5 0h2.5v3.75h-2.5V6Z"
+              d="M3 2.5h10v11H3zM6.5 2.5v11M10 2.5v11"
               stroke="currentColor"
               stroke-width="1.4"
               stroke-linecap="round"
@@ -139,7 +47,7 @@
             />
             <path
               v-else-if="tab.id === 'activity'"
-              d="M2.5 8h2.25l1.5-3.5 3 7 1.25-3.5h3"
+              d="M10 13v-1.5A2.5 2.5 0 0 0 7.5 9h-3A2.5 2.5 0 0 0 2 11.5V13M8 4.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm3-2a2 2 0 0 1 0 4M14 13v-1.5A2.5 2.5 0 0 0 12 9"
               stroke="currentColor"
               stroke-width="1.4"
               stroke-linecap="round"
@@ -147,7 +55,15 @@
             />
             <path
               v-else-if="tab.id === 'rooms'"
-              d="M5 3.5h7.5v7.5H5V3.5Zm-1.5 2v7h7"
+              d="M2.5 2.5h11v11h-11zM2.5 6h11M7 6v7.5"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <path
+              v-else-if="isRoomPageTabId(tab.id)"
+              :d="PAGE_ICON_PATH"
               stroke="currentColor"
               stroke-width="1.4"
               stroke-linecap="round"
@@ -155,51 +71,107 @@
             />
             <path
               v-else
-              d="M8 7.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5ZM3.5 13c.75-2.15 2.25-3.25 4.5-3.25 1.25 0 2.28.34 3.08 1.03M12.5 3.5v3M11 5h3"
+              d="M4 2.5h8v11l-4-2.5-4 2.5z"
               stroke="currentColor"
               stroke-width="1.4"
               stroke-linecap="round"
               stroke-linejoin="round"
             />
           </svg>
-          <span>{{ tab.label }}</span>
-          <small v-if="tab.count !== null">{{ tab.count }}</small>
-          <DesktopStatusIndicator
-            v-if="tab.indicator"
-            class="desktop-room-tab-indicator"
-            :label="tab.indicator.label"
-            :count="tab.indicator.count ?? null"
-            :tone="tab.indicator.tone ?? 'info'"
-            :pulse="tab.indicator.pulse ?? false"
-            :mode="tab.indicator.mode ?? 'dot'"
-          />
+          <span class="room-view-label" aria-hidden="true"><span>{{ tab.label }}</span></span>
+          <RoomViewCount v-if="tab.id === 'events'" :count="tab.indicator?.count ?? 0" notification />
+          <RoomViewCount v-else-if="tab.count !== null" :count="tab.count" />
         </button>
+        <!-- More than three pinned pages share one tab that opens a menu of them. -->
+        <button
+          v-if="pagesMenu?.length"
+          ref="pagesMenuTrigger"
+          class="desktop-room-tab room-view-tab"
+          :data-active="activePageInMenu !== null"
+          data-testid="desktop-room-tab-pages"
+          :aria-current="activePageInMenu ? 'page' : undefined"
+          :aria-label="activePageInMenu ? `Pages, ${activePageInMenu.label}` : 'Pages'"
+          :title="activePageInMenu?.label ?? 'Pages'"
+          aria-haspopup="menu"
+          :aria-expanded="pagesMenuOpen"
+          type="button"
+          @click="togglePagesMenu"
+          @keydown.down.prevent="openPagesMenu"
+        >
+          <svg class="desktop-room-tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path :d="PAGE_ICON_PATH" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span class="room-view-label" aria-hidden="true"><span>{{ activePageInMenu?.label ?? "Pages" }}</span></span>
+        </button>
+        <span ref="indicatorElement" class="desktop-room-tab-underline room-view-underline" style="visibility: hidden" aria-hidden="true" />
       </nav>
-
-    </div>
+      <div class="desktop-room-tools" data-testid="desktop-room-tools">
+        <button v-if="offerTour" class="desktop-room-settings-button" type="button" aria-label="Quick tour"
+          title="Quick tour" aria-haspopup="dialog" data-testid="room-header-quick-tour" @click="emit('openTour')"><Compass aria-hidden="true" /></button>
+        <RoomAttentionButton v-if="attentionCount" :count="attentionCount" :pulse="attention?.pulse" :aria-label="`Open Inbox for ${room.displayName}, ${attentionCount} ${attentionCount === 1 ? 'request needs' : 'requests need'} you`" data-testid="room-inbox-shortcut" @click="emit('openInbox')" />
+        <span v-if="storage.effectiveMode === 'local'" class="desktop-room-local-label" data-testid="desktop-room-local-badge">Local</span>
+        <button v-if="projectConnectionNeeded" class="desktop-room-project-connect" type="button" data-testid="desktop-room-connect-project" @click="emit('connectProject')">Connect project</button>
+        <button class="desktop-room-find" type="button" aria-label="Find in room" :title="`Find in room (${findShortcut})`" aria-keyshortcuts="Meta+f Control+f" :aria-expanded="searchOpen" :data-active="searchOpen" data-testid="desktop-room-search-toggle" @click="emit('toggleSearch')">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m11 11 3 3M7 12a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>
+        </button>
+        <button class="desktop-room-settings-button" type="button" aria-label="Room settings" title="Room settings" aria-haspopup="dialog" :aria-expanded="actionPanelOpen" :data-active="actionPanelOpen" data-testid="desktop-room-actions-toggle" @click="emit('toggleActionPanel')">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="3" cy="8" r="1" fill="currentColor"/><circle cx="8" cy="8" r="1" fill="currentColor"/><circle cx="13" cy="8" r="1" fill="currentColor"/></svg>
+        </button>
+      </div>
+    <Teleport to="body">
+      <div
+        v-if="pagesMenuOpen && pagesMenu?.length"
+        ref="pagesMenuElement"
+        class="room-message-context-menu desktop-room-pages-menu"
+        role="menu"
+        aria-label="Pages"
+        data-testid="desktop-room-pages-menu"
+        :style="pagesMenuPosition"
+        @keydown="pagesMenuKeydown"
+      >
+        <button
+          v-for="page in pagesMenu"
+          :key="page.id"
+          type="button"
+          role="menuitemradio"
+          :aria-checked="activeTab === page.id"
+          :data-testid="`desktop-room-pages-menu-${page.id}`"
+          @click="choosePage(page.id)"
+        >{{ page.label }}</button>
+      </div>
+    </Teleport>
   </header>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { Compass } from "@lucide/vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { DesktopRoomInfo, DesktopRoomStorageState } from "../../../../../../electron/ipc-types";
-import DesktopStatusIndicator from "../../controls/DesktopStatusIndicator.vue";
+import HistoryArrows from "../../controls/HistoryArrows.vue";
+import RoomViewCount from "../../../../../../../../shared/ui/RoomViewCount.vue";
+import RoomAttentionButton from "../../../../../../../../shared/ui/RoomAttentionButton.vue";
+import "../../../../../../../../shared/ui/room-navigation.css";
 import type { SidebarMode } from "../../types";
-import type { RoomTab, RoomTabId } from "./types";
+import { isRoomPageTabId, type RoomTab, type RoomTabId } from "./types";
+import { useSlidingTabIndicator } from "../../../../../../../../shared/ui/useSlidingTabIndicator";
 
 const props = defineProps<{
   sidebarMode: SidebarMode;
   room: DesktopRoomInfo;
   storage: DesktopRoomStorageState;
   tabs: RoomTab[];
+  offerTour?: boolean;
+  /** Pinned pages when there are more than fit as tabs; empty or absent otherwise. */
+  pagesMenu?: RoomTab[];
   activeTab: RoomTabId;
   searchOpen: boolean;
   actionPanelOpen: boolean;
   projectConnectionNeeded?: boolean;
-  attentionCount?: number;
+  attention?: { count: number; pulse: boolean };
 }>();
 
 const emit = defineEmits<{
+  openTour: [];
   cycleSidebar: [];
   toggleSearch: [];
   toggleActionPanel: [];
@@ -208,50 +180,80 @@ const emit = defineEmits<{
   openInbox: [];
 }>();
 
-const overflowMenuOpen = ref(false);
-const overflowMenuRoot = ref<HTMLElement | null>(null);
-const pendingOverflowAction = ref<"find" | "settings" | null>(null);
+const { tabsElement, indicatorElement, prepareTabChange } = useSlidingTabIndicator(() => props.activeTab);
+const findShortcut = ref("Ctrl F");
+const PAGE_ICON_PATH = "M4 2.5h5l3 3v8H4zM9 2.5v3h3M6 8.5h4M6 11h4";
+const pagesMenuTrigger = ref<HTMLButtonElement | null>(null);
+const pagesMenuElement = ref<HTMLElement | null>(null);
+const pagesMenuOpen = ref(false);
+const pagesMenuPosition = ref({ left: "0px", top: "0px" });
+const activePageInMenu = computed(() => props.pagesMenu?.find((page) => page.id === props.activeTab) ?? null);
 
-const headerDisplayName = computed(() =>
-  compactRoomDisplayName(props.room.displayName)
-);
-
-onMounted(() => {
-  document.addEventListener("pointerdown", handleDocumentPointerDown);
-});
-
-onBeforeUnmount(() => {
-  document.removeEventListener("pointerdown", handleDocumentPointerDown);
-});
-
-function toggleOverflowMenu(): void {
-  pendingOverflowAction.value = null;
-  overflowMenuOpen.value = !overflowMenuOpen.value;
+function openPagesMenu(): void {
+  const rect = pagesMenuTrigger.value?.getBoundingClientRect();
+  if (!rect) return;
+  pagesMenuPosition.value = { left: `${Math.max(8, Math.min(rect.left, window.innerWidth - 220))}px`, top: `${rect.bottom + 4}px` };
+  pagesMenuOpen.value = true;
+  void nextTick(() => pagesMenuElement.value?.querySelector<HTMLElement>('[aria-checked="true"], button')?.focus());
 }
 
-function closeOverflowMenu(): void {
-  overflowMenuOpen.value = false;
+function closePagesMenu(returnFocus = false): void {
+  if (!pagesMenuOpen.value) return;
+  pagesMenuOpen.value = false;
+  if (returnFocus) pagesMenuTrigger.value?.focus();
 }
 
-function selectOverflowAction(action: "find" | "settings"): void {
-  pendingOverflowAction.value = action;
-  closeOverflowMenu();
+function togglePagesMenu(): void {
+  if (pagesMenuOpen.value) closePagesMenu();
+  else openPagesMenu();
 }
 
-function handleOverflowMenuAfterLeave(): void {
-  const action = pendingOverflowAction.value;
-  pendingOverflowAction.value = null;
-  if (action === null) return;
-  runOverflowAction(action);
+function choosePage(tabId: RoomTabId): void {
+  closePagesMenu(true);
+  emit("selectTab", tabId);
 }
 
-function runOverflowAction(action: "find" | "settings"): void {
-  if (action === "find") {
-    emit("toggleSearch");
+function pagesMenuKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape" || event.key === "Tab") {
+    event.preventDefault();
+    closePagesMenu(true);
     return;
   }
-  emit("toggleActionPanel");
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  const items = Array.from(pagesMenuElement.value?.querySelectorAll<HTMLElement>("button") ?? []);
+  const index = items.findIndex((item) => item === document.activeElement);
+  items[(index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
 }
+
+function closePagesMenuOutside(event: PointerEvent): void {
+  const target = event.target as Node | null;
+  if (target && (pagesMenuElement.value?.contains(target) || pagesMenuTrigger.value?.contains(target))) return;
+  closePagesMenu();
+}
+
+watch(() => props.pagesMenu?.length ?? 0, (count) => { if (!count) closePagesMenu(); });
+const headerDisplayName = computed(() => compactRoomDisplayName(props.room.displayName));
+const attentionCount = computed(() => props.attention?.count ?? 0);
+
+function handleFindShortcut(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.altKey || event.shiftKey || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "f" || props.actionPanelOpen) return;
+  event.preventDefault();
+  if (props.searchOpen) {
+    tabsElement.value?.closest(".desktop-room-shell")?.querySelector<HTMLInputElement>(".desktop-room-search-strip input")?.focus();
+  } else {
+    emit("toggleSearch");
+  }
+}
+onMounted(() => {
+  findShortcut.value = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ F" : "Ctrl F";
+  window.addEventListener("keydown", handleFindShortcut);
+  window.addEventListener("pointerdown", closePagesMenuOutside, true);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleFindShortcut);
+  window.removeEventListener("pointerdown", closePagesMenuOutside, true);
+});
 
 function tabAriaLabel(tab: RoomTab): string {
   const parts = [tab.label];
@@ -293,11 +295,11 @@ function compactMiddle(value: string, maxLength: number): string {
   return `${value.slice(0, leftLength)}...${value.slice(-rightLength)}`;
 }
 
-function handleDocumentPointerDown(event: PointerEvent): void {
-  const target = event.target;
-  if (!(target instanceof Node)) return;
-  if (overflowMenuOpen.value && !overflowMenuRoot.value?.contains(target)) {
-    closeOverflowMenu();
-  }
-}
 </script>
+
+<style scoped>
+.desktop-room-pages-menu {
+  z-index: 130;
+  width: 212px;
+}
+</style>

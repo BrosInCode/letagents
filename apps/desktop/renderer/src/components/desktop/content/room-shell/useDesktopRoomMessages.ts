@@ -1,25 +1,38 @@
-import { computed, ref, watch, type Ref } from "vue";
+import type { RoomGif } from "../../../../../../../../shared/room-expressions.mjs";
+import { computed, getCurrentScope, onScopeDispose, provide, ref, watch, type Ref } from "vue";
 import type {
+  DesktopOutgoingMessageAttachment,
   DesktopRoomInfo,
   DesktopRoomMessage,
 } from "../../../../../../electron/ipc-types";
 import {
   compareRoomMessages,
+  createMessageIdentityVersion,
   isHiddenChatMessage,
   mergeRoomMessages,
 } from "./messages";
 import {
   isGitHubRoomMessage,
-  isLowSignalGitHubCheckMessage,
 } from "../desktop-chat-message/github-event";
 import { roomTimelineMessages } from "../room-chat/thread-utils";
 import { desktopIpc } from "../../../../ipc/index.js";
 
-import { desktopMessageOutbox, enqueueDesktopMessage, reconcileDesktopMessageOutbox, retryDesktopOutgoingMessage } from "../../../../domain/message-outbox";
+import {
+  desktopMessageOutbox,
+  enqueueDesktopMessage,
+  parseOutgoingSendError,
+  persistAndEnqueueDesktopMessage,
+  reconcileDesktopMessageOutbox,
+  registerDesktopOutboxConfirmationListener,
+  retryDesktopOutgoingMessage,
+} from "../../../../domain/message-outbox";
+
+import { unreadRevealKey } from "../../../../composables/roomUnread";
+import { errorTextForMatching } from "../../../../domain/user-visible-error";
 
 const messageHistoryPageSize = 150;
 const maxAutoHistoryBackfillPages = 5;
-const maxExplicitMessageRevealPages = 5;
+const maxExplicitMessageRevealPages = 20;
 
 export function useDesktopRoomMessages(options: {
   room: Readonly<Ref<DesktopRoomInfo>>;
@@ -40,17 +53,52 @@ export function useDesktopRoomMessages(options: {
   const loadingOlderMessages = ref(false);
   const olderMessagesError = ref<string | null>(null);
   let roomHistoryGeneration = 0;
+  let olderMessagesRequest: Promise<void> | null = null;
   const autoHistoryBackfillCount = ref(0);
   const ownMessageIds = new Set<string>();
+  let persistingSubmission = false;
+  let stopConfirmationListener: (() => void) | null = null;
+
+  watch(
+    () => [options.room.value.identifier, options.messageNamespace?.value ?? null] as const,
+    ([roomIdentifier, messageNamespace]) => {
+      stopConfirmationListener?.();
+      stopConfirmationListener = roomIdentifier
+        ? registerDesktopOutboxConfirmationListener(roomIdentifier, messageNamespace, (event) => {
+            if (
+              event.roomIdentifier !== options.room.value.identifier
+              || event.messageNamespace !== (options.messageNamespace?.value ?? null)
+            ) {
+              return;
+            }
+            ownMessageIds.add(event.message.id);
+            options.onMessageSent(event.message);
+          })
+        : null;
+    },
+    { immediate: true, flush: "sync" },
+  );
+
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      stopConfirmationListener?.();
+      stopConfirmationListener = null;
+    });
+  }
 
   const loadedServerMessages = computed(() => {
     return mergeRoomMessages(olderMessages.value, options.messages.value);
   });
   const visibleMessages = computed(() => {
-    return mergeRoomMessages(loadedServerMessages.value, localMessages.value)
+    // `loadedServerMessages` is already merged, hidden-filtered and sorted. With
+    // no unsent local messages a second merge would return the same list, so it
+    // is skipped. The merge stays for the pending-send case.
+    const merged = localMessages.value.length
+      ? mergeRoomMessages(loadedServerMessages.value, localMessages.value)
+      : loadedServerMessages.value;
+    return merged
       .filter((message) =>
-        !isLowSignalGitHubCheckMessage(message)
-        && (options.githubEventsVisible.value || !isGitHubRoomMessage(message))
+        options.githubEventsVisible.value || !isGitHubRoomMessage(message)
       );
   });
   const hasFilteredRoomActivity = computed(() => {
@@ -58,7 +106,6 @@ export function useDesktopRoomMessages(options: {
     return [...olderMessages.value, ...options.messages.value, ...localMessages.value]
       .some((message) =>
         isUserFacingFilteredMessage(message)
-        || isLowSignalGitHubCheckMessage(message)
         || (!options.githubEventsVisible.value && isGitHubRoomMessage(message))
       );
   });
@@ -67,10 +114,18 @@ export function useDesktopRoomMessages(options: {
     [...olderMessages.value, ...options.messages.value, ...localMessages.value].sort(compareRoomMessages)
   );
 
+  const messageIdentityVersion = createMessageIdentityVersion();
   watch(
-    () => options.messages.value.map((message) => `${message.id}:${message.clientMessageId || ""}`).join("|"),
-    () => {
-      autoHistoryBackfillCount.value = 0;
+    [
+      () => messageIdentityVersion(options.messages.value),
+      () => desktopMessageOutbox.value.length,
+      () => options.room.value.identifier,
+      () => options.messageNamespace?.value ?? null,
+    ],
+    ([version], [previousVersion]) => {
+      if (version !== previousVersion) {
+        autoHistoryBackfillCount.value = 0;
+      }
       reconcileDesktopMessageOutbox(options.room.value.identifier, options.messages.value, options.messageNamespace?.value ?? null);
     },
     { immediate: true },
@@ -82,6 +137,7 @@ export function useDesktopRoomMessages(options: {
       roomGeneration += 1;
       sendingMessage.value = false;
       roomHistoryGeneration += 1;
+      olderMessagesRequest = null;
       olderMessagesError.value = null;
       olderMessages.value = [];
       hasOlderMessages.value = true;
@@ -112,36 +168,111 @@ export function useDesktopRoomMessages(options: {
   async function sendRoomMessage(
     text: string,
     replyTo: string | null = null,
-    attachments: Array<{ upload_id: string }> = [],
+    attachments: DesktopOutgoingMessageAttachment[] = [],
     threadRootId: string | null = null,
     complete: (sent: boolean) => void = () => undefined,
+    gif?: RoomGif | null,
   ): Promise<void> {
     const trimmedText = text.trim();
     const roomIdentifier = options.room.value.identifier;
-    if ((!trimmedText && attachments.length === 0) || !roomIdentifier
+    if ((!trimmedText && !gif && attachments.length === 0) || !roomIdentifier
       || replyTo?.startsWith("pending:") || threadRootId?.startsWith("pending:")) {
       complete(false);
       return;
     }
-    const generation = roomGeneration;
+    if (persistingSubmission) {
+      complete(false);
+      return;
+    }
     const messageNamespace = options.messageNamespace?.value ?? null;
     const reply = visibleMessages.value.find(message => message.id === replyTo);
-    const clientMessageId = enqueueDesktopMessage({
-      roomIdentifier, messageNamespace, text: trimmedText, replyTo, threadRootId, attachments,
+    const enqueueInput = {
+      roomIdentifier,
+      messageNamespace,
+      text: trimmedText,
+      replyTo,
+      threadRootId,
+      attachments,
+      gif,
       replyPreview: reply ? {
         id: reply.id, sender: reply.sender, text: reply.text, source: reply.source,
         timestamp: reply.timestamp, agentIdentity: reply.agentIdentity,
       } : null,
-      onConfirmed: (message) => {
-        if (generation !== roomGeneration || roomIdentifier !== options.room.value.identifier || messageNamespace !== (options.messageNamespace?.value ?? null)) return;
-        ownMessageIds.add(message.id);
-        options.onMessageSent(message);
-      },
-    });
+      onConfirmed: () => undefined,
+    };
+
+    const isScopeOrValidationFailure = (error: unknown): boolean => {
+      const message = errorTextForMatching(error);
+      return (
+        message.includes("precommit_refusal:")
+        || message.includes("Invalid outgoing message identity.")
+        || message.includes("Choose a room before sending a message.")
+        || message.includes("Write a message before sending.")
+        || message.includes("different room storage mode")
+        || message.includes("different account")
+        || message.includes("GIFs require a cloud room.")
+      );
+    };
+
+    const generatedClientMessageId = `desktop-send:${crypto.randomUUID()}`;
+    let clientMessageId: string | null;
+    if (typeof desktopIpc.room?.saveOutgoingMessage === "function") {
+      persistingSubmission = true;
+      try {
+        clientMessageId = await persistAndEnqueueDesktopMessage({
+          ...enqueueInput,
+          clientMessageId: generatedClientMessageId,
+        });
+      } catch (error) {
+        const isLocalStorage = Boolean(messageNamespace && /:local:/i.test(messageNamespace));
+        if (isLocalStorage || isScopeOrValidationFailure(error)) {
+          sendError.value = parseOutgoingSendError(error).message;
+          complete(false);
+          return;
+        }
+        // Cloud room + local SQLite fault: keep the draft intact in the composer
+        // (never clear before either durable save or server confirmation) and
+        // deliver directly so a broken local DB does not deadlock cloud chat.
+        try {
+          const wireAttachments = attachments.map(({ upload_id }) => ({ upload_id }));
+          const result = await desktopIpc.room.sendMessage(
+            roomIdentifier,
+            trimmedText,
+            replyTo,
+            wireAttachments,
+            threadRootId,
+            generatedClientMessageId,
+            messageNamespace,
+            gif,
+          );
+          const confirmed = { ...result.message, clientMessageId: generatedClientMessageId };
+          ownMessageIds.add(confirmed.id);
+          options.onMessageSent(confirmed);
+          sendError.value = null;
+          complete(true);
+          options.playRoomSound("send");
+        } catch (sendFailure) {
+          sendError.value = parseOutgoingSendError(sendFailure).message;
+          complete(false);
+        }
+        return;
+      } finally {
+        persistingSubmission = false;
+      }
+      if (!clientMessageId) {
+        complete(false);
+        return;
+      }
+    } else {
+      clientMessageId = enqueueDesktopMessage({
+        ...enqueueInput,
+        clientMessageId: generatedClientMessageId,
+      });
+    }
     ownMessageIds.add(`pending:${clientMessageId}`);
     sendError.value = null;
-    // Local acceptance releases the composer synchronously. Delivery progress
-    // belongs to its message row, so the next draft remains editable.
+    // Durable local acceptance releases the composer right away. Delivery progress
+    // belongs to its message row, so the next draft remains editable while sending.
     complete(true);
     options.playRoomSound("send");
     await retryDesktopOutgoingMessage(clientMessageId);
@@ -151,10 +282,24 @@ export function useDesktopRoomMessages(options: {
     await desktopIpc.room.discardAttachment(options.room.value.identifier, uploadId);
   }
 
-  async function loadOlderMessages(): Promise<void> {
+  function loadOlderMessages(): Promise<void> {
+    if (olderMessagesRequest) return olderMessagesRequest;
+    const request = fetchOlderMessages();
+    olderMessagesRequest = request;
+    void request.finally(() => {
+      if (olderMessagesRequest !== request) return;
+      // Backfill can request another page as soon as loading becomes false.
+      olderMessagesRequest = null;
+      loadingOlderMessages.value = false;
+    });
+    return request;
+  }
+
+  async function fetchOlderMessages(): Promise<void> {
     if (loadingOlderMessages.value || !hasOlderMessages.value) return;
     const roomIdentifier = options.room.value.identifier;
-    const firstMessageId = oldestRoomHistoryCursor(loadedServerMessages.value);
+    // A page of filtered notices still advances the room's history cursor.
+    const firstMessageId = oldestRoomHistoryCursor([...olderMessages.value, ...options.messages.value]);
     if (!firstMessageId) {
       hasOlderMessages.value = false;
       return;
@@ -177,30 +322,53 @@ export function useDesktopRoomMessages(options: {
     } catch {
       if (!isCurrentHistory()) return;
       olderMessagesError.value = "Earlier messages could not be loaded. Retry to load them.";
-    } finally {
-      if (isCurrentHistory()) {
-        loadingOlderMessages.value = false;
-      }
     }
   }
 
   /**
    * Reveal an explicit causal link without unboundedly walking room history.
-   * A false result is intentionally surfaced by the App shell rather than
+   * Failure outcomes are intentionally surfaced by the App shell rather than
    * silently leaving a link that appears to have worked.
    */
-  async function revealMessage(messageId: string): Promise<boolean> {
+  async function revealMessage(
+    messageId: string,
+  ): Promise<"revealed" | "not_found" | "too_far_back" | "unavailable"> {
     const generation = roomHistoryGeneration;
     const targetId = messageId.trim();
-    if (!targetId) return false;
-    for (let page = 0; page <= maxExplicitMessageRevealPages; page += 1) {
-      if (visibleMessages.value.some((message) => message.id === targetId)) return true;
-      if (!hasOlderMessages.value || loadingOlderMessages.value) return false;
-      await loadOlderMessages();
-      if (roomHistoryGeneration !== generation || olderMessagesError.value) return false;
+    if (!targetId) return "unavailable";
+
+    if (visibleMessages.value.some((message) => message.id === targetId)) return "revealed";
+
+    // Pre-flight check: tell "not found" / hidden from "too far back"
+    if (typeof desktopIpc.room?.getMessage === "function") {
+      try {
+        const targetMessage = await desktopIpc.room.getMessage(options.room.value.identifier, targetId);
+        if (!targetMessage || isHiddenChatMessage(targetMessage)) {
+          return "not_found";
+        }
+      } catch {
+        // Thrown error means lookup failed (network, timeout, 500); fall through to paging.
+      }
     }
-    return visibleMessages.value.some((message) => message.id === targetId);
+
+    let pagesRequested = 0;
+    while (roomHistoryGeneration === generation) {
+      if (visibleMessages.value.some((message) => message.id === targetId)) return "revealed";
+      if (!olderMessagesRequest && !hasOlderMessages.value) return "unavailable";
+      if (pagesRequested >= maxExplicitMessageRevealPages) return "too_far_back";
+      pagesRequested += 1;
+      await loadOlderMessages();
+      if (roomHistoryGeneration !== generation || olderMessagesError.value) {
+        return "unavailable";
+      }
+    }
+    return "unavailable";
   }
+
+  provide(unreadRevealKey, async (id) => {
+    const outcome = await revealMessage(id);
+    return outcome === "revealed" && timelineMessages.value.some(message => message.id === id);
+  });
 
   return {
     sendingMessage,
@@ -208,7 +376,7 @@ export function useDesktopRoomMessages(options: {
     hasOlderMessages,
     loadingOlderMessages,
     olderMessagesError,
-      ownMessageIds,
+    ownMessageIds,
     hasFilteredRoomActivity,
     visibleMessages,
     timelineMessages,

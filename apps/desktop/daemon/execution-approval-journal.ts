@@ -1,10 +1,9 @@
-import { assertDecisionToolRule, hostToolDecisionWasWithdrawn } from "./host-tool-rules.js";
+import { assertDecisionToolRule, hostToolDecisionWasWithdrawn, isToolRuleDecision } from "./host-tool-rules.js";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { executionIdentity, nativeRuntimeDeathSchema } from "./execution-protocol.js";
 import type { ApprovalState } from "./execution-reducer.js";
 import { executionRuntimeStorageIdentity, executionStorageIdentity, materializeExecutionIdentity } from "./execution-shadow-store.js";
-import { lifecycleAuthorityModeForProvider } from "./lifecycle-authority-mode.js";
 import { sameProviderActionConnectionIdentity } from "./provider-action-port.js";
 import type { DaemonManifestEntry } from "./types.js";
 
@@ -18,12 +17,18 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const processBirth = z.string().min(1).max(512);
 const connection = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("claude_cli"), pid: time.min(1), processIdentity: processBirth }),
+  z.strictObject({ kind: z.literal("antigravity_acp"), pid: time.min(1), processIdentity: processBirth }),
   z.strictObject({ kind: z.literal("codex_app_server"), url: z.string().min(1).max(4096), pid: time.min(1), processIdentity: processBirth }),
   z.strictObject({ kind: z.literal("opencode_server"), url: z.string().min(1).max(4096), pid: time.min(1), processIdentity: processBirth, serverAuthPath: z.string().min(1).max(4096) }),
 ]);
 const authority = z.strictObject({ inboxItemId: executionIdentity, workAttemptId: executionIdentity,
-  executionGenerationId: executionIdentity, provider: z.enum(["codex", "open-model", "claude-code"]),
+  executionGenerationId: executionIdentity, provider: z.enum(["codex", "open-model", "claude-code", "antigravity"]),
   providerConnection: connection, configurationRevision: time.min(1) });
+/** The one native connection kind each approving provider runs on. */
+const PROVIDER_CONNECTION = { codex: "codex_app_server", "open-model": "opencode_server", "claude-code": "claude_cli",
+  antigravity: "antigravity_acp" } as const satisfies Record<z.infer<typeof authority>["provider"], z.infer<typeof connection>["kind"]>;
+/** Providers whose prompts close on a native closure and whose decisions settle on an exact tool result. */
+const CLAUDE_SHAPED_PROVIDERS: readonly unknown[] = ["claude-code", "antigravity"];
 const reference = z.strictObject({
   requestId: executionIdentity, requestVersion: time.min(1), requestSha256: digest,
   agentId: executionIdentity, roomId: executionIdentity, executionGenerationId: executionIdentity,
@@ -78,32 +83,23 @@ export type ExecutionApprovalRecord = {
 type Row = Record<string, unknown>;
 // Closing a provider prompt is independent of acknowledging the chosen decision.
 // Retain only exact structural identity; never retain the request payload.
-const legacyClosureSchema = `CREATE TABLE execution_approval_request_closures (
+const closureSchema = `CREATE TABLE execution_approval_request_closures (
   request_id TEXT NOT NULL,
   request_version INTEGER NOT NULL,
-  decision_id TEXT NOT NULL REFERENCES execution_approval_decisions(decision_id) ON DELETE CASCADE,
-  dispatch_id TEXT NOT NULL,
+  decision_id TEXT REFERENCES execution_approval_decisions(decision_id) ON DELETE CASCADE,
+  dispatch_id TEXT,
   observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms >= 0),
   PRIMARY KEY(request_id,request_version),
   FOREIGN KEY(request_id,request_version) REFERENCES execution_approval_requests(request_id,request_version) ON DELETE CASCADE
 ) STRICT`;
-const closureSchema = legacyClosureSchema.replace("decision_id TEXT NOT NULL", "decision_id TEXT")
-  .replace("dispatch_id TEXT NOT NULL", "dispatch_id TEXT");
 const normalizeClosureSql = (sql: string) => sql.replace(/IF NOT EXISTS /gi, "").replace(/\s+/g, " ").trim();
 export function applyApprovalRequestClosureSchema(db: DatabaseSync): void {
-  const row = db.prepare("SELECT sql FROM sqlite_master WHERE name='execution_approval_request_closures'").get();
-  if (row && normalizeClosureSql(String(row.sql)) === normalizeClosureSql(legacyClosureSchema)) {
-    // The caller owns the migration transaction. Preserve every historical receipt.
-    db.exec(`CREATE TEMP TABLE approval_closures_v44 AS SELECT * FROM execution_approval_request_closures;
-      DROP TABLE execution_approval_request_closures; ${closureSchema};
-      INSERT INTO execution_approval_request_closures SELECT * FROM approval_closures_v44;
-      DROP TABLE approval_closures_v44`);
-  } else db.exec(closureSchema.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"));
+  db.exec(closureSchema.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"));
   validateApprovalRequestClosureSchema(db);
 }
-export function validateApprovalRequestClosureSchema(db: DatabaseSync, legacy = false): void {
+export function validateApprovalRequestClosureSchema(db: DatabaseSync): void {
   const row = db.prepare("SELECT sql FROM sqlite_master WHERE name='execution_approval_request_closures'").get();
-  if (!row || normalizeClosureSql(String(row.sql)) !== normalizeClosureSql(legacy ? legacyClosureSchema : closureSchema)) {
+  if (!row || normalizeClosureSql(String(row.sql)) !== normalizeClosureSql(closureSchema)) {
     throw new Error("Approval request closure storage is missing or invalid.");
   }
 }
@@ -111,6 +107,22 @@ export class ApprovalJournalError extends Error {
   constructor(readonly code: "invalid_input" | "identity_mismatch" | "missing_turn" | "invalid_transition" | "decision_conflict" | "expired") {
     super(`Approval journal rejected: ${code}.`); this.name = "ApprovalJournalError";
   }
+}
+/** Recorded as the decider of an automatic review, so the journal shows that no person chose. */
+export const AUTOMATIC_REVIEW_ACTOR_ID = "automatic-review";
+/** A decision that is not stored yet: who chooses it, and whether a saved tool rule is created or used for it. */
+type PendingChoice = { actorId: string; toolRule: boolean };
+/**
+ * Whether a person's own Allow once or Deny stands behind a decision. The journal
+ * decides this from what it stores, never from what a caller says: a host decision,
+ * not made by the automatic reviewer, with no saved tool rule bound to it. A saved
+ * rule records its decisions under the owner's own actor, so the actor alone is not enough.
+ */
+function ownersAnswer(db: DatabaseSync, record: ExecutionApprovalRecord, pending?: PendingChoice): boolean {
+  const decision = record.decision;
+  if (decision) return decision.source === "host" && decision.actorId !== AUTOMATIC_REVIEW_ACTOR_ID
+    && !isToolRuleDecision(db, decision.decisionId);
+  return Boolean(pending) && pending!.actorId !== AUTOMATIC_REVIEW_ACTOR_ID && !pending!.toolRule;
 }
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
@@ -171,7 +183,7 @@ function exact(db: DatabaseSync, expected: ApprovalReference): ExecutionApproval
   return found;
 }
 function eligibleTurn(db: DatabaseSync, expected: Pick<ApprovalReference, "agentId" | "roomId" | "providerContinuationId" | "providerTurnId">, owned: ApprovalAuthority,
-  current: DaemonManifestEntry | undefined): { generation: string; runtimeId: string; turnId: string; sourceMessageId: string; createdAtMs: number } {
+  current: DaemonManifestEntry | undefined, savedEditMayWait: boolean): { generation: string; runtimeId: string; turnId: string; sourceMessageId: string; createdAtMs: number } {
   // Native pendingness comes from the broker's exact adapter callback. Storage
   // authority comes from the operational checkpoint, never observer projections.
   requireForeignKeys(db);
@@ -180,14 +192,23 @@ function eligibleTurn(db: DatabaseSync, expected: Pick<ApprovalReference, "agent
     || current.work_attempt_id !== owned.workAttemptId || current.provider_ref?.work_attempt_id !== owned.workAttemptId
     || current.provider_ref.execution_generation_id !== owned.executionGenerationId
     || current.provider_ref.provider_continuation_id !== expected.providerContinuationId
-    || owned.providerConnection.kind !== (owned.provider === "codex" ? "codex_app_server" : owned.provider === "claude-code" ? "claude_cli" : "opencode_server")
+    || owned.providerConnection.kind !== PROVIDER_CONNECTION[owned.provider]
     || !sameProviderActionConnectionIdentity(current.provider_ref.provider_connection, owned.providerConnection)) reject("missing_turn");
-  const configuration = db.prepare("SELECT config_revision,runtime_configuration_revision FROM agent_configurations WHERE agent_id=?").get(expected.agentId);
-  if (configuration?.config_revision !== owned.configurationRevision || configuration.runtime_configuration_revision !== owned.configurationRevision
+  // The applied revision must be the one this runtime started with. The saved
+  // revision may be ahead of it: an owner's edit (a new permission mode, for
+  // example) waits for the next start, so the live runtime still runs the old
+  // configuration and its open requests are still its own. Admitting a request
+  // and the owner's own answer to it may proceed then. Anything that depends on
+  // the configuration in force (an automatic or delegated decision, a saved
+  // tool rule) may not. The saved revision can never trail the applied one.
+  const configuration = db.prepare("SELECT config_revision,runtime_configuration_revision FROM agents WHERE agent_id=?").get(expected.agentId);
+  if (configuration?.runtime_configuration_revision !== owned.configurationRevision
+    || (configuration.config_revision !== owned.configurationRevision
+      && (!savedEditMayWait || (configuration.config_revision as number) < owned.configurationRevision))
     || !db.prepare("SELECT 1 FROM work_attempt_executions WHERE execution_generation_id=? AND work_attempt_id=? AND terminal_json IS NULL")
       .get(owned.executionGenerationId, owned.workAttemptId)) reject("missing_turn");
   const head = db.prepare(`SELECT inbox_item_id,room_id,state,provider_turn_id,outcome,source_message_id,created_at
-    FROM supervised_agent_inbox WHERE agent_id=?
+    FROM inbox_items WHERE agent_id=?
     AND state NOT IN ('acknowledged','acknowledged_no_reply','acknowledged_failed','cancelled_by_room_move','cancelled_by_user')
     ORDER BY fifo_sequence LIMIT 1`).get(expected.agentId);
   if (!head || head.inbox_item_id !== owned.inboxItemId || head.room_id !== expected.roomId
@@ -213,18 +234,19 @@ function eligibleTurn(db: DatabaseSync, expected: Pick<ApprovalReference, "agent
     sourceMessageId: String(head.source_message_id), createdAtMs };
 }
 export function validateExecutionApprovalAuthority(db: DatabaseSync, expected: ApprovalReference, input: ApprovalAuthority,
-  current: DaemonManifestEntry | undefined): void {
+  current: DaemonManifestEntry | undefined, pending?: PendingChoice): void {
   const r = parse(reference, expected); const owned = parse(authority, input);
-  if (exact(db, r).request.closedAtMs != null) reject("invalid_transition");
-  const turn = eligibleTurn(db, r, owned, current);
+  const record = exact(db, r);
+  if (record.request.closedAtMs != null) reject("invalid_transition");
+  const turn = eligibleTurn(db, r, owned, current, ownersAnswer(db, record, pending));
   if (r.executionGenerationId !== turn.generation || r.runtimeGenerationId !== turn.runtimeId || r.turnId !== turn.turnId) reject("missing_turn");
 }
 function liveSelection(db: DatabaseSync, record: ExecutionApprovalRecord, owned: ApprovalAuthority,
-  current: DaemonManifestEntry | undefined, atMs: number): void {
+  current: DaemonManifestEntry | undefined, atMs: number, pending?: PendingChoice): void {
   if (atMs < record.request.createdAtMs || atMs < (record.decision?.decidedAtMs ?? 0)) reject("invalid_input");
   if (atMs >= record.request.expiresAtMs) reject("expired");
   const expected = Object.fromEntries(Object.keys(reference.shape).map(key => [key, record.request[key as keyof ApprovalReference]])) as ApprovalReference;
-  validateExecutionApprovalAuthority(db, expected, owned, current);
+  validateExecutionApprovalAuthority(db, expected, owned, current, pending);
 }
 
 export function getExecutionApproval(db: DatabaseSync, input: ApprovalReference): ExecutionApprovalRecord | null {
@@ -260,7 +282,7 @@ export function admitExecutionApproval(db: DatabaseSync, input: AdmitOperational
       || Object.entries(parsed.request).some(([key, item]) => prior.request[key as keyof AdmitExecutionApproval] !== item)) reject("identity_mismatch");
     return { created: false, approval: prior }; // Receipt only; never reopens a request.
   }
-  const turn = eligibleTurn(db, parsed.request, parsed.authority, current);
+  const turn = eligibleTurn(db, parsed.request, parsed.authority, current, true);
   const value = parse(admission, { ...parsed.request, executionGenerationId: turn.generation, runtimeGenerationId: turn.runtimeId, turnId: turn.turnId });
   if (delegatable && (value.kind !== "file_change" || value.risk !== "low")) reject("invalid_input");
   // A caller cannot alias one native callback under another logical request ID.
@@ -294,7 +316,7 @@ export function admitExecutionApproval(db: DatabaseSync, input: AdmitOperational
   const common = { agentId: value.agentId, roomId: value.roomId, executionGenerationId: turn.generation, createdAtMs: turn.createdAtMs };
   materializeExecutionIdentity(db, {
     runtime: { agentId: value.agentId, executionGenerationId: turn.generation, runtimeGenerationId: turn.runtimeId,
-      provider: parsed.authority.provider, authorityMode: lifecycleAuthorityModeForProvider(parsed.authority.provider, "daemon_inbox"),
+      provider: parsed.authority.provider, authorityMode: "typed",
       configRevision: parsed.authority.configurationRevision, createdAtMs: turn.createdAtMs },
     message: { ...common, sourceMessageId: turn.sourceMessageId, workspaceId: parsed.authority.workAttemptId },
     turn: { ...common, turnId: turn.turnId, runtimeGenerationId: turn.runtimeId,
@@ -310,7 +332,8 @@ export function admitExecutionApproval(db: DatabaseSync, input: AdmitOperational
   return { created: true, approval: read(db, value.requestId, value.requestVersion)! };
 }
 
-export function selectHostApproval(db: DatabaseSync, input: SelectHostApproval, entry: DaemonManifestEntry | undefined): ExecutionApprovalRecord {
+export function selectHostApproval(db: DatabaseSync, input: SelectHostApproval, entry: DaemonManifestEntry | undefined,
+  toolRule = false): ExecutionApprovalRecord {
   const value = parse(selection, input); const current = exact(db, value.expected);
   if (current.decision) {
     const old = current.decision;
@@ -319,7 +342,7 @@ export function selectHostApproval(db: DatabaseSync, input: SelectHostApproval, 
     return current;
   }
   if (current.request.closedAtMs != null || current.request.state !== "requested") reject("invalid_transition");
-  liveSelection(db, current, value.authority, entry, value.atMs);
+  liveSelection(db, current, value.authority, entry, value.atMs, { actorId: value.actorId, toolRule });
   const r = current.request;
   db.prepare(`INSERT INTO execution_approval_decisions
     (decision_id,request_id,request_version,agent_id,room_id,execution_generation_id,turn_id,request_delegatable,request_sha256,
@@ -350,12 +373,12 @@ export function beginExecutionApprovalDispatch(db: DatabaseSync, input: Dispatch
   return { dispatch: true, approval: exact(db, value.expected) };
 }
 
-/** Exact Claude cancellation/completion closes the prompt independently of any decision. */
+/** Exact Claude (or Antigravity) cancellation/completion closes the prompt independently of any decision. */
 export function closeExecutionApprovalRequest(db: DatabaseSync, input: CloseExecutionApprovalRequest): ExecutionApprovalRecord {
   const value = parse(loss, input); const current = exact(db, value.expected); const d = current.decision;
   const provider = db.prepare("SELECT provider FROM execution_runtime_generations WHERE runtime_generation_id=? AND agent_id=? AND execution_generation_id=?")
     .get(value.expected.runtimeGenerationId, value.expected.agentId, value.expected.executionGenerationId)?.provider;
-  if (provider !== "claude-code" || !["requested", "decision_recorded", "dispatching", "resolved"].includes(current.request.state)) reject("invalid_transition");
+  if (!CLAUDE_SHAPED_PROVIDERS.includes(provider) || !["requested", "decision_recorded", "dispatching", "resolved"].includes(current.request.state)) reject("invalid_transition");
   if (current.request.closedAtMs != null) return current;
   if (value.atMs < (d?.dispatchStartedAtMs ?? d?.decidedAtMs ?? current.request.createdAtMs)) reject("invalid_input");
   db.prepare(`INSERT INTO execution_approval_request_closures
@@ -373,21 +396,18 @@ export function witnessedRuntimeApprovalClosures(db: DatabaseSync, agentId: stri
   // are not authority to settle an earlier native birth's requests.
   const completedTurns = db.prepare(`SELECT DISTINCT r.request_id,r.request_version
     FROM execution_approval_requests r
-    JOIN execution_turns t ON t.turn_id=r.turn_id AND t.agent_id=r.agent_id AND t.room_id=r.room_id
+    JOIN runs t ON t.turn_id=r.turn_id AND t.agent_id=r.agent_id AND t.room_id=r.room_id
       AND t.execution_generation_id=r.execution_generation_id AND t.runtime_generation_id=r.runtime_generation_id
       AND t.provider_continuation_id=r.provider_continuation_id AND t.provider_turn_id=r.provider_turn_id
     JOIN execution_runtime_generations g ON g.runtime_generation_id=r.runtime_generation_id
       AND g.execution_generation_id=r.execution_generation_id AND g.agent_id=r.agent_id
     JOIN execution_facts f ON f.turn_id=t.turn_id AND f.agent_id=r.agent_id
       AND f.execution_generation_id=r.execution_generation_id AND f.runtime_generation_id=r.runtime_generation_id
-    JOIN execution_lifecycle_effects e ON e.fact_id=f.fact_id AND e.fact_sequence=f.sequence
-      AND e.agent_id=f.agent_id AND e.observer_epoch=f.observer_epoch
-      AND e.observer_execution_generation_id=r.execution_generation_id AND e.observer_runtime_generation_id=r.runtime_generation_id
-    WHERE r.agent_id=? AND g.provider IN ('claude-code','codex') AND t.state='terminal'
+      AND f.observer_execution_generation_id=r.execution_generation_id
+      AND f.observer_runtime_generation_id=r.runtime_generation_id
+    WHERE r.agent_id=? AND g.provider IN ('claude-code','codex','antigravity') AND g.authority_mode='typed' AND t.state='terminal'
       AND t.ended_at_ms>=r.created_at_ms AND f.domain='turn' AND f.kind='state_changed' AND f.state='terminal'
       AND f.turn_outcome IN ('completed','failed','interrupted') AND f.observed_at_ms>=r.created_at_ms
-      AND e.subject_authority_mode='typed' AND e.observer_authority_mode='typed'
-      AND e.effect_kind='manifest_idle' AND e.state='applied'
       AND NOT EXISTS (SELECT 1 FROM execution_approval_request_closures c
         WHERE c.request_id=r.request_id AND c.request_version=r.request_version)`).all(agentId);
   const rows = db.prepare(`SELECT DISTINCT r.request_id,r.request_version,r.execution_generation_id,
@@ -397,7 +417,7 @@ export function witnessedRuntimeApprovalClosures(db: DatabaseSync, agentId: stri
       AND g.execution_generation_id=r.execution_generation_id AND g.agent_id=r.agent_id
     JOIN work_attempt_executions origin ON origin.execution_generation_id=r.execution_generation_id
     JOIN work_attempt_executions t ON t.work_attempt_id=origin.work_attempt_id
-    WHERE r.agent_id=? AND g.provider IN ('claude-code','codex') AND t.terminal_json IS NOT NULL
+    WHERE r.agent_id=? AND g.provider IN ('claude-code','codex','antigravity') AND t.terminal_json IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM execution_approval_request_closures c
         WHERE c.request_id=r.request_id AND c.request_version=r.request_version)`).all(agentId);
   // Explicit legacy recovery retains its independently verified death witness
@@ -412,7 +432,7 @@ export function witnessedRuntimeApprovalClosures(db: DatabaseSync, agentId: stri
     JOIN work_attempt_executions origin ON origin.execution_generation_id=r.execution_generation_id
     JOIN agent_runtime_recoveries recovery ON recovery.agent_id=r.agent_id AND recovery.room_id=r.room_id
       AND recovery.execution_generation_id=r.execution_generation_id AND recovery.runtime_generation_id=r.runtime_generation_id
-    WHERE r.agent_id=? AND g.provider IN ('claude-code','codex') AND recovery.phase='complete'
+    WHERE r.agent_id=? AND g.provider IN ('claude-code','codex','antigravity') AND recovery.phase='complete'
       AND NOT EXISTS (SELECT 1 FROM execution_approval_request_closures c
         WHERE c.request_id=r.request_id AND c.request_version=r.request_version)`).all(agentId);
   for (const row of recovered) {
@@ -430,7 +450,7 @@ export function witnessedRuntimeApprovalClosures(db: DatabaseSync, agentId: stri
   for (const row of rows) {
     const terminal = JSON.parse(String(row.terminal_json));
     const death = nativeRuntimeDeathSchema.safeParse(terminal?.native_runtime_death);
-    if (!death.success || death.data.kind !== (row.provider === "codex" ? "codex_app_server" : "claude_cli")
+    if (!death.success || death.data.kind !== PROVIDER_CONNECTION[row.provider as "codex" | "claude-code" | "antigravity"]
       || terminal.provider_continuation_id !== row.provider_continuation_id
       || !Number.isSafeInteger(Date.parse(terminal.ended_at))
       || Date.parse(terminal.ended_at) < Number(row.created_at_ms)) continue;
@@ -444,10 +464,57 @@ export function witnessedRuntimeApprovalClosures(db: DatabaseSync, agentId: stri
   return [...matches.values()];
 }
 
-export function settleWitnessedRuntimeApprovalClosures(db: DatabaseSync, agentId: string, nowMs: () => number): number {
+/**
+ * Open prompts of a native runtime other than the agent's live one. Only the live
+ * runtime has a lane that can observe its prompts, and every selection and dispatch
+ * for another runtime is refused, so these can never become actionable.
+ *
+ * A runtime that another exact birth has replaced (a restart or a recovery put a
+ * new process in its place) is known to be gone, and its prompts close now.
+ * Without such a successor (a stopped agent, no provider reference) the old process
+ * may still be alive, so its prompts close only once they have expired. Either way
+ * this infers neither process death nor that a decision was applied.
+ */
+export function retiredRuntimeApprovals(db: DatabaseSync, agentId: string, atMs: number,
+  currentEntry: () => DaemonManifestEntry | undefined): ExecutionApprovalRecord[] {
+  parse(executionIdentity, agentId);
+  const now = parse(time, atMs);
+  const rows = db.prepare(`SELECT request_id,request_version,execution_generation_id,runtime_generation_id,expires_at_ms
+    FROM execution_approval_requests r WHERE agent_id=?
+      AND state IN ('requested','decision_recorded','dispatching','lost')
+      AND NOT EXISTS (SELECT 1 FROM execution_approval_requests newer WHERE newer.request_id=r.request_id AND newer.request_version>r.request_version)
+      AND NOT EXISTS (SELECT 1 FROM execution_approval_request_closures c
+        WHERE c.request_id=r.request_id AND c.request_version=r.request_version)`).all(agentId);
+  if (!rows.length) return [];
+  const current = currentEntry();
+  const ref = current?.id === agentId ? current.provider_ref : null;
+  const live = ref?.provider_connection && !db.prepare(`SELECT 1 FROM work_attempt_executions
+    WHERE execution_generation_id=? AND terminal_json IS NOT NULL`).get(ref.execution_generation_id) ? ref.provider_connection : null;
+  // Without an exact birth the live runtime cannot be told apart from a retired one.
+  if (live && (!Number.isSafeInteger(live.pid) || live.pid! < 1 || !live.processIdentity?.trim())) return [];
+  const records: ExecutionApprovalRecord[] = [];
+  for (const row of rows) {
+    // A live request is bound to the live birth even when a recovered turn keeps
+    // an older origin generation, so compare births in each request's generation.
+    if (live && executionRuntimeStorageIdentity(agentId, String(row.execution_generation_id),
+      live.kind, live.pid!, live.processIdentity!) === row.runtime_generation_id) continue;
+    // Another exact birth runs this agent. With none known, wait for expiry.
+    if (!live && Number(row.expires_at_ms) > now) continue;
+    // Closure is hygiene. An old record whose evidence cannot be read stays as
+    // it was rather than failing convergence for the agent on every pass.
+    try { records.push(read(db, String(row.request_id), Number(row.request_version))!); }
+    catch { continue; }
+  }
+  return records;
+}
+
+export function settleWitnessedRuntimeApprovalClosures(db: DatabaseSync, agentId: string, nowMs: () => number,
+  currentEntry: () => DaemonManifestEntry | undefined): number {
   requireForeignKeys(db);
   if (!db.isTransaction) reject("invalid_transition");
-  const records = witnessedRuntimeApprovalClosures(db, agentId);
+  const records = [...new Map([...witnessedRuntimeApprovalClosures(db, agentId),
+    ...retiredRuntimeApprovals(db, agentId, nowMs(), currentEntry)]
+    .map(record => [JSON.stringify([record.request.requestId, record.request.requestVersion]), record])).values()];
   const insert = db.prepare(`INSERT INTO execution_approval_request_closures
     (request_id,request_version,decision_id,dispatch_id,observed_at_ms) VALUES(?,?,?,?,?)`);
   for (const { request, decision } of records) {
@@ -475,13 +542,13 @@ export function recordExecutionApprovalOutcome(db: DatabaseSync, input: RecordEx
     return exact(db, value.expected);
   }
   if (value.evidence === "native_processed" || value.evidence === "exact_native_execution") {
-    // OpenCode confirms processing in its reply endpoint. Codex and Claude require a
+    // OpenCode confirms processing in its reply endpoint. Codex, Claude and Antigravity require a
     // later exact tool execution fact; a socket send or serverRequest/resolved
     // alone still proves no chosen decision.
     const provider = db.prepare("SELECT provider FROM execution_runtime_generations WHERE runtime_generation_id=? AND agent_id=? AND execution_generation_id=?")
       .get(value.expected.runtimeGenerationId, value.expected.agentId, value.expected.executionGenerationId)?.provider;
     if ((value.evidence === "native_processed" && provider !== "open-model")
-      || (value.evidence === "exact_native_execution" && provider !== "codex" && provider !== "claude-code")) reject("invalid_transition");
+      || (value.evidence === "exact_native_execution" && provider !== "codex" && !CLAUDE_SHAPED_PROVIDERS.includes(provider))) reject("invalid_transition");
     if (current.request.state === "resolved" && d.dispatchState === "acknowledged") return current;
   }
   if (current.request.state !== "dispatching" || !["dispatching", "uncertain"].includes(d.dispatchState)) reject("invalid_transition");

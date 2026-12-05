@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { roomShellSource } from "./room-shell-source";
 
 function source(relative: string): string {
   return readFileSync(fileURLToPath(new URL(relative, import.meta.url)), "utf8");
 }
 
-const shell = source("../src/components/desktop/content/DesktopRoomShell.vue");
+const shell = roomShellSource();
 const surface = source("../src/components/desktop/content/agent-inspector/AgentInspectorSurface.vue");
 const control = source("../src/components/desktop/content/agent-inspector/AgentInspectorTurnControl.vue");
 const lifecycle = source("../src/components/desktop/content/agent-inspector/AgentInspectorLifecycleActions.vue");
@@ -34,19 +35,19 @@ test("the Inspector fences stale control completions and makes uncertainty recov
   assert.match(control, /:disabled="busy \|\| !control\.canRetry"/);
   assert.match(shell, /let turnControlFence: AgentInspectorTurnControlFence \| null = null/);
   assert.match(shell, /agentInspectorTurnControlFenceMatches\(turnControlFence, currentEntry, supervisorStatus\.value\?\.generation \?\? null\)/);
-  assert.match(shell, /const currentEntryAfterDigest = agentInspectorProjections\.value\.find/);
+  assert.match(shell, /const stillExact = \(\) => \{\s*const current = agentInspectorProjections\.value\.find/);
   assert.match(shell, /currentAgentInspectorAction\(operationId, intent, requestVersion, operationDaemonGeneration\)/);
   assert.match(shell, /if \(currentAgentInspectorActionIdentity\(operationId, intent, requestVersion\)\)/);
-  assert.match(shell, /agentInspectorTurnControlFenceMatches\(exactTurnControlFence, currentEntryAfterDigest, supervisorStatus\.value\?\.generation \?\? null\)/);
-  assert.match(shell, /inboxItemId: entry\.roomAgentState\?\.turn\.inboxItemId \?\? null/);
-  assert.match(shell, /sourceMessageId: entry\.roomAgentState\?\.turn\.sourceMessageId \?\? null/);
+  assert.match(shell, /agentInspectorTurnControlFenceMatches\(fence, current, supervisorStatus\.value\?\.generation \?\? null\)/);
+  assert.match(shell, /const inboxItemId = entry\.roomAgentState\?\.turn\.inboxItemId \?\? null/);
+  assert.match(shell, /const sourceMessageId = entry\.roomAgentState\?\.turn\.sourceMessageId \?\? null/);
   assert.match(control, /Mark as applied/);
   assert.match(control, /Mark as not applied/);
   assert.match(control, /“Not applied” lets you make a new request; it does not repeat the previous one\./);
   assert.doesNotMatch(control, /aria-live/, "the Inspector host owns one live region for action results");
   const resolveStart = shell.indexOf('if (intent.kind === "resolve_turn_control")');
   const retryStart = shell.indexOf('} else if (intent.kind === "retry_turn_control")', resolveStart);
-  const liveFenceStart = shell.indexOf("const currentWorkAttemptId = entry.workAttemptId", retryStart);
+  const liveFenceStart = shell.indexOf("turnControlFence = await dispatchExactTurnControl", retryStart);
   assert.ok(resolveStart >= 0 && retryStart > resolveStart && liveFenceStart > retryStart);
   const resolveBranch = shell.slice(resolveStart, retryStart);
   assert.match(resolveBranch, /workAttemptId: control\.workAttemptId/);
@@ -62,4 +63,13 @@ test("turn actions stay contextual, keyboard-sized, and do not introduce broad m
   assert.match(styles, /\.agent-inspector-turn-control-actions button[\s\S]*?min-height: 44px;/);
   assert.doesNotMatch(styles, /\.agent-inspector-turn-control[\s\S]*transition:\s*all/i);
   assert.doesNotMatch(styles, /\.agent-inspector-turn-control[\s\S]*ease-in/i);
+});
+
+test("a stop notice records the stopped turn and clears only when the same agent starts a different turn", () => {
+  const inspectorActions = source("../src/composables/room-shell/useRoomShellInspectorActions.ts");
+  const agentInspector = source("../src/composables/room-shell/useRoomShellAgentInspector.ts");
+  // The success path stores the identity of the stopped turn, and only for stop_turn.
+  assert.match(inspectorActions, /kind: intent\.kind,\s*status: "success",[\s\S]{0,200}?\.\.\.\(intent\.kind === "stop_turn" && turnControlFence\s*\?\s*\{ stoppedTurnKey: agentInspectorTurnKey\(turnControlFence\) \}/);
+  // The watcher runs for the selected entry only and clears the notice when the helper reports a new turn.
+  assert.match(agentInspector, /watch\(\(\) => agentInspectorStopNoticeEndedByNewTurn\(\s*agentInspectorActionStateForEntry\(agentInspectorActionState\.value, selectedAgentDetailProjection\.value\?\.entryId \?\? null\),\s*selectedAgentDetailProjection\.value\?\.entry\.roomAgentState\?\.turn,\s*\), \(ended\) => \{\s*if \(ended\) agentInspectorActionState\.value = null;\s*\}\);/);
 });

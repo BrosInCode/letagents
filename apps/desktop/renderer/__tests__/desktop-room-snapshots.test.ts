@@ -8,8 +8,12 @@ import type {
   DesktopRoomSnapshot,
 } from "../../electron/ipc-types";
 import {
+  ALL_SNAPSHOT_SOURCES,
   appendDesktopRoomMessage,
+  appendSnapshotMessage,
   applyRoomLiveMetadata,
+  completeRoomSnapshot,
+  isCompleteRoomSnapshot,
   mergeDesktopRoomMessages,
   mergeRoomSnapshotMessages,
   messageReferencesMissingThreadContext,
@@ -17,6 +21,20 @@ import {
 } from "../src/domain/desktop-room-snapshots";
 
 describe("desktop room snapshot merging", () => {
+  it("marks only a new live event or successful send, never merged history or duplicate delivery", () => {
+    const history = roomSnapshot("cloud", "old", "msg_1");
+    const refreshed = mergeRoomSnapshotMessages(history, roomSnapshot("cloud", "backfill", "msg_2"));
+    assert.ok(refreshed.messages.every(message => message.liveArrival === undefined));
+    const live = appendSnapshotMessage(refreshed, roomMessage("msg_3", "live"), true)!;
+    const firstArrival = live.messages.at(-1)!.liveArrival!;
+    assert.ok(firstArrival > 0);
+    const duplicate = appendSnapshotMessage(live, roomMessage("msg_3", "live"))!;
+    assert.equal(duplicate.messages.at(-1)!.liveArrival, firstArrival);
+    const historicalEvent = appendSnapshotMessage(duplicate, roomMessage("msg_9", "catch-up"))!;
+    assert.equal(historicalEvent.messages.at(-1)!.liveArrival, undefined);
+    const next = appendSnapshotMessage(duplicate, roomMessage("msg_4", "next"), true)!;
+    assert.ok(next.messages.at(-1)!.liveArrival! > firstArrival);
+  });
   it("replaces messages instead of merging when room storage changes namespace", () => {
     const current = roomSnapshot("cloud", "Cloud message", "msg_1");
     const incoming = roomSnapshot("local", "Local message", "msg_1", "local_room");
@@ -290,6 +308,26 @@ describe("applyRoomLiveMetadata", () => {
     assert.equal(applied.sourceStates.presence.status, "error");
   });
 
+  it("keeps the data and the state of a section that the read did not ask for", () => {
+    const history = [{ id: "agent:river" }];
+    const current = {
+      ...roomSnapshot("cloud", "hello", "msg_1"),
+      recentActivity: history,
+      participants: [{ participantKey: "old" }],
+      sourceStates: { ...readyStates(), activityHistory: { status: "error", error: "history down" } },
+    } as unknown as DesktopRoomSnapshot;
+    // A read without the activity history returns an empty, ready placeholder for it.
+    const metadata = liveMetadata({ participants: [{ participantKey: "fresh" }] as unknown as DesktopRoomLiveMetadata["participants"] });
+
+    const applied = applyRoomLiveMetadata(current, metadata, ["focusRooms", "participants", "presence", "boardSettings"])!;
+
+    assert.equal(applied.recentActivity, history, "the history on screen is not replaced by the placeholder");
+    assert.deepEqual(applied.sourceStates.activityHistory, { status: "error", error: "history down" });
+    assert.deepEqual(applied.participants.map((p) => (p as { participantKey: string }).participantKey), ["fresh"]);
+    // Without the list, the same payload replaces the history as before.
+    assert.deepEqual(applyRoomLiveMetadata(current, metadata)!.recentActivity, []);
+  });
+
   it("returns the snapshot unchanged when the metadata is for a different room", () => {
     const current = roomSnapshot("cloud", "hello", "msg_1");
     const metadata = liveMetadata({ roomIdentifier: "some/other/room" });
@@ -299,6 +337,102 @@ describe("applyRoomLiveMetadata", () => {
 
   it("is a no-op on a null snapshot", () => {
     assert.equal(applyRoomLiveMetadata(null, liveMetadata({})), null);
+  });
+
+  it("returns the same snapshot object when an equal payload arrives again", () => {
+    const first = liveMetadata({
+      participants: [{ participantKey: "a" }, { participantKey: "b" }] as unknown as DesktopRoomLiveMetadata["participants"],
+      presence: [{ actorLabel: "agent:river" }] as unknown as DesktopRoomLiveMetadata["presence"],
+    });
+    const current = applyRoomLiveMetadata(roomSnapshot("cloud", "hello", "msg_1"), first)!;
+    const again = applyRoomLiveMetadata(current, structuredClone(first));
+    assert.equal(again, current);
+  });
+
+  it("replaces only the changed section and keeps the other references", () => {
+    const first = liveMetadata({
+      participants: [{ participantKey: "a" }] as unknown as DesktopRoomLiveMetadata["participants"],
+      presence: [{ actorLabel: "agent:river", status: "online" }] as unknown as DesktopRoomLiveMetadata["presence"],
+    });
+    const current = applyRoomLiveMetadata(roomSnapshot("cloud", "hello", "msg_1"), first)!;
+    const changed = structuredClone(first);
+    (changed.presence as unknown as Array<{ status: string }>)[0]!.status = "away";
+    const next = applyRoomLiveMetadata(current, changed)!;
+    assert.notEqual(next, current);
+    assert.notEqual(next.presence, current.presence);
+    assert.equal(next.participants, current.participants);
+    assert.equal(next.focusRooms, current.focusRooms);
+    assert.equal(next.boardSettings, current.boardSettings);
+    assert.equal(next.messages, current.messages);
+  });
+});
+
+describe("completeRoomSnapshot", () => {
+  const POLL_ONLY = ["focusRooms", "participants", "presence", "activityHistory", "boardSettings"] as const;
+  const shown = (): DesktopRoomSnapshot => ({
+    ...roomSnapshot("cloud", "old message", "msg_1"),
+    tasks: [{ id: "task_old" }],
+    focusRooms: [{ roomId: "focus_1" }],
+    participants: [{ participantKey: "river" }],
+    participantHiddenCount: 3,
+    presence: [{ actorLabel: "agent:river" }],
+    recentActivity: [{ id: "agent:river" }],
+    boardSettings: { managerMode: "intent_required", activeManager: null, pendingIntentCount: 2 },
+    sourceStates: { ...readyStates(), presence: { status: "error", error: "presence down" } },
+  } as unknown as DesktopRoomSnapshot);
+  const streamFedRead = (): DesktopRoomSnapshot => ({
+    ...roomSnapshot("cloud", "new message", "msg_2"),
+    tasks: [{ id: "task_new" }],
+    unloadedSources: POLL_ONLY,
+  } as unknown as DesktopRoomSnapshot);
+
+  it("returns a complete read as it is", () => {
+    const read = roomSnapshot("cloud", "new message", "msg_2");
+    assert.equal(completeRoomSnapshot(shown(), read), read);
+  });
+
+  it("takes the sections a stream-fed read left out, and their states, from the room on screen", () => {
+    const current = shown();
+    const completed = completeRoomSnapshot(current, streamFedRead());
+
+    // What the read loaded is the read's.
+    assert.deepEqual(completed.tasks.map((task) => task.id), ["task_new"]);
+    assert.deepEqual(completed.messages.map((message) => message.id), ["msg_2"]);
+    // What it left out stays as shown, by reference.
+    assert.equal(completed.focusRooms, current.focusRooms);
+    assert.equal(completed.participants, current.participants);
+    assert.equal(completed.participantHiddenCount, 3);
+    assert.equal(completed.presence, current.presence);
+    assert.equal(completed.recentActivity, current.recentActivity);
+    assert.equal(completed.boardSettings, current.boardSettings);
+    assert.deepEqual(completed.sourceStates.presence, { status: "error", error: "presence down" });
+    assert.equal(completed.sourceStates.tasks.status, "ready");
+    assert.equal(completed.unloadedSources, undefined);
+    assert.ok(isCompleteRoomSnapshot(completed));
+  });
+
+  it("leaves the read marked when the room on screen cannot give the sections", () => {
+    const read = streamFedRead();
+    const placeholder = { ...shown(), unloadedSources: ALL_SNAPSHOT_SOURCES } as DesktopRoomSnapshot;
+    const otherRoom = { ...shown(), roomIdentifier: "some/other/room", room: null } as DesktopRoomSnapshot;
+    const refused = { ...shown(), access: { ...shown().access, status: "forbidden" } } as DesktopRoomSnapshot;
+    for (const current of [null, placeholder, otherRoom, refused]) {
+      const result = completeRoomSnapshot(current, read);
+      assert.equal(result, read);
+      assert.ok(!isCompleteRoomSnapshot(result));
+    }
+  });
+
+  it("keeps a read without source states without them", () => {
+    const { sourceStates: _states, ...withoutStates } = streamFedRead();
+    const completed = completeRoomSnapshot(shown(), withoutStates as DesktopRoomSnapshot);
+    assert.equal(completed.sourceStates, undefined);
+    assert.equal(completed.participantHiddenCount, 3);
+  });
+
+  it("does not complete a read that was refused", () => {
+    const read = { ...streamFedRead(), access: { ...streamFedRead().access, status: "unavailable" } } as DesktopRoomSnapshot;
+    assert.equal(completeRoomSnapshot(shown(), read), read);
   });
 });
 

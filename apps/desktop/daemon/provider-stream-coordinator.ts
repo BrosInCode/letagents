@@ -1,7 +1,6 @@
-import { ProviderLiveDisplay } from "./provider-live-display.js";
-import { publishWorkerNativeActivity } from "./cloud-http.js";
+import { ProviderLiveDisplay, liveDisplayFeedPlacement } from "./provider-live-display.js";
+import { liveActivitySummaryForEvent, type LiveActivitySummaryStatus } from "./live-activity-summary-relay.js";
 import { sanitizeDaemonActivityEvent } from "./credential-redaction.js";
-import type { WorkDurabilityStore } from "./durability-store.js";
 import type {
   ProviderActionHandle,
   ProviderActionConnectionRef,
@@ -10,14 +9,14 @@ import type {
   ProviderActionTerminal,
 } from "./provider-action-port.js";
 import { sameProviderActionConnectionSnapshot } from "./provider-action-port.js";
+import { DaemonFenceLostError } from "./singleton.js";
 import {
+  awaitsCredentialHandoff,
   isCorrelatedNonemptyWaitResult,
   isHumanRoomActivityEvent,
   isSupervisedQuietPollContinuation,
   isSupervisedWaitProviderEvent,
   providerStreamLifecycle,
-  supervisedWaitEvidenceFromProviderEvent,
-  type SupervisedWaitEvidence,
 } from "./provider-stream-policy.js";
 import type {
   DaemonActivityEvent,
@@ -31,15 +30,9 @@ import type {
   LiveBindingIdentity,
   WorkerRuntimeCustody,
 } from "./worker-runtime-custody.js";
-import {
-  unavailableLifecycleProjectionDiagnostics,
-  type LifecycleCaptureAdmissionDiagnostics,
-  type LifecycleCaptureAdmissionStatus,
-  type LifecycleProjectionDiagnostics,
-  type LifecycleProjectionObservation,
-  type LifecycleProjectionProvider,
-} from "./lifecycle-projection-ledger.js";
-import type { LifecycleAuthorityMode } from "./lifecycle-authority-mode.js";
+import type { LifecycleCaptureAdmissionStatus } from "./execution-capture-coordinator.js";
+import { launchProgress } from "./launch-progress.js";
+import { turnStartLatency } from "./turn-start-latency.js";
 
 /** Immutable identity for one exact durable provider installation. */
 export type ProviderInstallationToken = Readonly<{
@@ -52,7 +45,7 @@ export type ProviderInstallationToken = Readonly<{
   providerContinuationId: string;
   providerConnection: ProviderActionConnectionRef;
   configurationRevision: number;
-  authorityMode: LifecycleAuthorityMode | null;
+  authorityMode: "typed" | null;
 }>;
 
 type ProviderListenerLease = {
@@ -76,67 +69,24 @@ type PendingTypedOperationalActivation = {
 
 const TYPED_OPERATIONAL_RETRY_BASE_MS = 250;
 const TYPED_OPERATIONAL_RETRY_MAX_MS = 30_000;
-
-export type ProviderRecoveryDiagnostics = {
-  daemon_inbox_wait_evidence_dependency: number;
-  lifecycle_projection: LifecycleProjectionDiagnostics;
-  lifecycle_capture_admission: LifecycleCaptureAdmissionDiagnostics;
-  lifecycle_local_conformance_eligible: Record<LifecycleProjectionProvider, boolean>;
-};
-
-const lifecycleProjectionProviders = ["codex", "claude-code", "cursor", "open-model"] as const;
-function providerForLifecycleConnection(
-  connection: ProviderActionHandle["providerConnection"],
-): LifecycleProjectionProvider | null {
-  if (connection?.kind === "codex_app_server") return "codex";
-  if (connection?.kind === "claude_cli") return "claude-code";
-  if (connection?.kind === "cursor_cli") return "cursor";
-  if (connection?.kind === "opencode_server") return "open-model";
-  return null;
-}
-
-/**
- * Evidence-present-and-clean is only a local conformance prerequisite. It is
- * not soak sufficiency or authority to flip a provider. Projection totals are
- * monotonic, so any recorded mismatch, conflict, or unavailable observation
- * keeps that provider ineligible until a separately designed evidence epoch
- * exists; this read-time predicate never caches or persists a second result.
- */
-export function lifecycleLocalConformanceEligibility(
-  projection: LifecycleProjectionDiagnostics,
-  daemonInboxWaitEvidenceDependency: number,
-  captureAdmission: LifecycleCaptureAdmissionDiagnostics,
-): Record<LifecycleProjectionProvider, boolean> {
-  const cleanWaitAuthority = Number.isSafeInteger(daemonInboxWaitEvidenceDependency)
-    && daemonInboxWaitEvidenceDependency === 0;
-  return Object.fromEntries(lifecycleProjectionProviders.map((provider) => {
-    const evidence = projection.providers?.[provider];
-    const counters = evidence && [
-      evidence.comparedSegments,
-      evidence.matched,
-      evidence.missingInTyped,
-      evidence.missingInLegacy,
-      evidence.pairedButDifferent,
-      evidence.conflicts,
-      evidence.observationUnavailable,
-    ];
-    const validCounters = Boolean(counters?.every((value) => Number.isSafeInteger(value) && value >= 0));
-    const eligible = projection.available === true
-      && cleanWaitAuthority
-      && captureAdmission[provider] === "ready"
-      && validCounters
-      && evidence.comparedSegments >= 1
-      && evidence.missingInTyped === 0
-      && evidence.missingInLegacy === 0
-      && evidence.pairedButDifferent === 0
-      && evidence.conflicts === 0
-      && evidence.observationUnavailable === 0;
-    return [provider, eligible];
-  })) as Record<LifecycleProjectionProvider, boolean>;
-}
+/** An ended handle is handed to convergence at doubling gaps, then every 20 heartbeats (five minutes at 15 s). */
+const ENDED_HANDLE_HAND_OFF_MAX_GAP_TICKS = 20;
+/** How long the read model holds a Cursor lane's readiness through one turn boundary. */
+export const CURSOR_TURN_BOUNDARY_ADMISSION_HOLD_MS = 60_000;
 
 export type ProviderStreamManifest = {
   getEntry(entryId: string): Promise<DaemonManifestEntry | undefined>;
+  /**
+   * The same entry as getEntry, read for every stream event. It may share its
+   * activity events between reads, so they are read only, never changed.
+   */
+  getRecentEntry?(entryId: string): Promise<DaemonManifestEntry | undefined>;
+  /**
+   * The same entry as getEntry for a caller that reads only its scalar fields:
+   * the activity holds the short summary window, never payloads. The batcher's
+   * overlay still applies, so state it changed is seen. Falls back to getEntry.
+   */
+  getScalarEntry?(entryId: string): Promise<DaemonManifestEntry | undefined>;
   load(): Promise<{ entries: DaemonManifestEntry[] }>;
   updateEntry(
     entryId: string,
@@ -147,20 +97,12 @@ export type ProviderStreamManifest = {
     executionGenerationId: string;
     providerConnection: ProviderActionConnectionRef;
     configurationRevision: number;
-  }): Promise<LifecycleAuthorityMode | null>;
+  }): Promise<"typed" | null>;
 };
 
 export type ProviderStreamBindings = Pick<
   WorkerBindingStore,
-  | "get"
-  | "credentialFor"
-  | "verifyAndAdvanceExecutionGeneration"
-  | "checkpointCursorMonotonic"
->;
-
-export type ProviderStreamDurability = Pick<
-  WorkDurabilityStore,
-  "getAttempt" | "checkpoint"
+  "get"
 >;
 
 export type ProviderStreamRuntimeCustody = Pick<
@@ -168,10 +110,6 @@ export type ProviderStreamRuntimeCustody = Pick<
   | "liveBinding"
   | "installLiveBinding"
   | "deleteLiveBinding"
-  | "pendingResumeBinding"
-  | "hasPendingResumeBinding"
-  | "installPendingResumeBinding"
-  | "deletePendingResumeBinding"
 >;
 
 export type ProviderStreamTransition = (
@@ -182,6 +120,16 @@ export type ProviderStreamTransition = (
   actor: string,
 ) => Promise<void>;
 
+/**
+ * How long a stopping daemon waits for stream callbacks that are still
+ * running before it closes its socket and stores anyway. A callback writes
+ * one observation to local stores and takes milliseconds; ten seconds is
+ * far beyond that, and short enough that a stop whose callback never returns
+ * still releases what its successor needs. A callback still running then
+ * fails against the closed stores, which is how a fenced callback ends too.
+ */
+export const STOP_CALLBACKS_DEADLINE_MS = 10_000;
+
 export type ProviderStreamCoordinatorOptions = {
   /** Optional compatibility map shared with the temporarily-thin daemon facade. */
   liveHandles?: Map<string, ProviderActionHandle>;
@@ -190,17 +138,13 @@ export type ProviderStreamCoordinatorOptions = {
   observeExecution?(installation: ProviderInstallationToken): () => void;
   /** Advance an existing capture lease to a newly committed Cursor child birth. */
   advanceExecution?(installation: ProviderInstallationToken): void;
-  /** Raw legacy-classifier witness. This is comparison evidence, never lifecycle authority. */
-  observeLegacyLifecycle?(observation: LifecycleProjectionObservation): void;
-  markLifecycleProjectionUnavailable?(provider: LifecycleProjectionProvider): void;
-  lifecycleProjectionDiagnostics?(): LifecycleProjectionDiagnostics;
-  captureAdmission?(installation: ProviderInstallationToken): LifecycleCaptureAdmissionStatus;
   typedLifecycleAdmission?(installation: ProviderInstallationToken): LifecycleCaptureAdmissionStatus;
+  /** A lasting reason this installation's execution record cannot be continued, or null. */
+  recordBlock?(installation: ProviderInstallationToken): string | null;
   /** Operational approvals have their own lifetime, independent of optional capture. */
   observePermissions?: (entryId: string, handle: ProviderActionHandle, generation: string) => () => void;
   manifest: ProviderStreamManifest;
   bindings: ProviderStreamBindings;
-  durability: ProviderStreamDurability;
   runtimeCustody: ProviderStreamRuntimeCustody;
   serializeEntry<T>(entryId: string, operation: () => Promise<T>): Promise<T>;
   serializeManifest<T>(operation: () => Promise<T>): Promise<T>;
@@ -209,13 +153,22 @@ export type ProviderStreamCoordinatorOptions = {
     entryId: string,
     event: DaemonActivityEvent,
     activityOnly: boolean,
+    position?: "exact" | "after_latest",
   ): Promise<void>;
+  /**
+   * `whenDue`: no caller waits on the answer, so the publication may be left
+   * out while the room already has what it says (see publishIfDue of the
+   * native activity publication coordinator).
+   */
   publishNativeActivity(
     entryId: string,
     method: string,
     status: "working" | "idle",
     observedAt?: string,
+    whenDue?: boolean,
   ): Promise<unknown>;
+  /** The line the owner sees in the live strip, for every room member; null when the turn ends. */
+  observeActivitySummary?(entryId: string, summary: string | null, status: LiveActivitySummaryStatus): void;
   handleTerminal(
     installation: ProviderInstallationToken,
     bindingIdentity: LiveBindingIdentity | undefined,
@@ -224,11 +177,13 @@ export type ProviderStreamCoordinatorOptions = {
   streams: {
     reset(entryId: string): void;
     push(entryId: string, event: DaemonActivityEvent): void;
+    /** The newest value of one key: see AgentStreamRegistry.pushLatest. */
+    pushLatest(entryId: string, key: string, event: DaemonActivityEvent, options: { sticky?: boolean; immediate?: boolean }): void;
+    dropLatest(entryId: string, key: string): void;
     end(entryId: string): void;
   };
   delivery: {
     start(entryId: string): Promise<unknown>;
-    startCutover(entryId: string): Promise<unknown>;
   };
   heartbeat: {
     intervalMs: number;
@@ -241,11 +196,11 @@ export type ProviderStreamCoordinatorOptions = {
     ): Promise<boolean>;
     requestConvergence(entryId: string): void;
   };
-  publishWorkerActivity?: typeof publishWorkerNativeActivity;
   setInterval?: typeof setInterval;
   clearInterval?: typeof clearInterval;
   setTimeout?: typeof setTimeout;
   clearTimeout?: typeof clearTimeout;
+  nowMs?: () => number;
 };
 
 /**
@@ -266,8 +221,11 @@ export class ProviderStreamCoordinator {
   private readonly pendingTypedOperationalActivations = new Map<string, PendingTypedOperationalActivation>();
   private readonly typedDaemonInboxInstallations = new WeakSet<ProviderInstallationToken>();
   private readonly typedOperationalInstallations = new WeakSet<ProviderInstallationToken>();
-  private daemonInboxWaitEvidenceDependencies = 0;
-  private readonly publishWorkerActivity: typeof publishWorkerNativeActivity;
+  /** Display-only: a Cursor lane's readiness before its current turn boundary, and when that boundary began. */
+  private readonly cursorBoundaryAdmissions = new WeakMap<ProviderListenerLease, {
+    admission: "ready" | null;
+    boundarySinceMs: number;
+  }>();
   private readonly setHeartbeat: typeof setInterval;
   private readonly clearHeartbeat: typeof clearInterval;
   private readonly setRetryTimeout: typeof setTimeout;
@@ -275,7 +233,6 @@ export class ProviderStreamCoordinator {
 
   constructor(private readonly options: ProviderStreamCoordinatorOptions) {
     this.liveHandles = options.liveHandles ?? new Map<string, ProviderActionHandle>();
-    this.publishWorkerActivity = options.publishWorkerActivity ?? publishWorkerNativeActivity;
     this.setHeartbeat = options.setInterval ?? setInterval;
     this.clearHeartbeat = options.clearInterval ?? clearInterval;
     this.setRetryTimeout = options.setTimeout ?? setTimeout;
@@ -295,11 +252,16 @@ export class ProviderStreamCoordinator {
     return installation && this.isCurrentInstallation(installation) ? installation : undefined;
   }
 
+  /** The owner's Stop for one of the agent's background commands (see ProviderLiveDisplay.noteStopRequested). */
+  noteBackgroundStopRequested(entryId: string, taskId: string, requested: boolean): void {
+    const installation = this.currentInstallation(entryId);
+    if (installation) this.liveDisplay.get(installation)?.noteStopRequested(taskId, requested);
+  }
+
   /** Settle the exact typed Cursor child before its reusable lane drops that birth. */
   async settleCursorLifecycleBeforeIdle(
     agent: { agentId: string; handle: ProviderActionHandle | null; executionGenerationId: string },
     capture: { flush(installation: ProviderInstallationToken): void } | null | undefined,
-    effects: { settle(agentId: string): Promise<void> } | null | undefined,
   ): Promise<void> {
     const installation = this.currentInstallation(agent.agentId);
     if (!installation || installation.handle !== agent.handle
@@ -307,59 +269,17 @@ export class ProviderStreamCoordinator {
       throw new Error("Cursor lifecycle settlement lost its exact installed child birth.");
     }
     if (installation.authorityMode !== "typed") return;
-    if (!capture || !effects) throw new Error("Typed Cursor lifecycle settlement is unavailable.");
+    if (!capture) throw new Error("Typed Cursor lifecycle settlement is unavailable.");
+    // The child is about to leave the handle before its idle checkpoint lands.
+    // capture.flush() synchronously drains facts and projects lifecycle onto
+    // `agents` in one transaction on the shared connection.
+    const lease = this.listenerLeases.get(agent.agentId);
+    if (lease?.handle === agent.handle) this.beginCursorTurnBoundary(lease, installation);
     capture.flush(installation);
-    await effects.settle(agent.agentId);
   }
 
   isLatestInstallation(installation: ProviderInstallationToken): boolean {
     return this.latestInstallations.get(installation.entryId) === installation;
-  }
-
-  recoveryDiagnostics(): ProviderRecoveryDiagnostics {
-    const daemonInboxWaitEvidenceDependency = this.daemonInboxWaitEvidenceDependencies;
-    const lifecycleProjection = this.options.lifecycleProjectionDiagnostics?.()
-      ?? unavailableLifecycleProjectionDiagnostics();
-    const lifecycleCaptureAdmission = this.lifecycleCaptureAdmission();
-    return {
-      daemon_inbox_wait_evidence_dependency: daemonInboxWaitEvidenceDependency,
-      lifecycle_projection: lifecycleProjection,
-      lifecycle_capture_admission: lifecycleCaptureAdmission,
-      lifecycle_local_conformance_eligible: lifecycleLocalConformanceEligibility(
-        lifecycleProjection,
-        daemonInboxWaitEvidenceDependency,
-        lifecycleCaptureAdmission,
-      ),
-    };
-  }
-
-  private lifecycleCaptureAdmission(): LifecycleCaptureAdmissionDiagnostics {
-    const admissions = { codex: "unavailable", "claude-code": "unavailable", cursor: "unavailable",
-      "open-model": "unavailable" } as LifecycleCaptureAdmissionDiagnostics;
-    const seen = new Set<LifecycleProjectionProvider>();
-    const priority = { ready: 0, pending: 1, unavailable: 2 } as const;
-    for (const [entryId, handle] of this.liveHandles) {
-      const provider = providerForLifecycleConnection(handle.providerConnection);
-      if (!provider) continue;
-      const installation = this.currentInstallation(entryId);
-      let current: LifecycleCaptureAdmissionStatus = "unavailable";
-      if (installation) {
-        const admission = installation.authorityMode === "typed"
-          ? this.options.typedLifecycleAdmission
-          : this.options.captureAdmission;
-        try { current = admission?.(installation) ?? "unavailable"; }
-        catch { current = "unavailable"; }
-      }
-      if (!seen.has(provider) || priority[current] > priority[admissions[provider]]) admissions[provider] = current;
-      seen.add(provider);
-    }
-    return admissions;
-  }
-
-  private acceptsLegacyWaitAuthority(entry: DaemonManifestEntry): boolean {
-    if ((entry.delivery_mode ?? "mcp_polling") === "mcp_polling") return true;
-    if (entry.delivery_mode === "daemon_inbox") this.daemonInboxWaitEvidenceDependencies += 1;
-    return false;
   }
 
   /** Remove only one exact installation; handle identity alone is never enough. */
@@ -451,7 +371,7 @@ export class ProviderStreamCoordinator {
         ));
       });
       if (!this.adoptLeaseDisposer(lease, disposeExit)) return;
-      const currentEntry = await this.options.manifest.getEntry(entryId);
+      const currentEntry = await this.readScalarEntry(entryId);
       if (!this.isCurrentInstallation(installation)) return;
       if (!currentEntry || !this.entryMatchesInstallation(currentEntry, installation)) {
         throw new Error("Provider installation changed while attaching its operational prerequisites.");
@@ -529,8 +449,65 @@ export class ProviderStreamCoordinator {
       || this.typedOperationalInstallations.has(installation);
   }
 
+  /**
+   * Why the entry's running agent cannot be admitted for delivery: its
+   * execution record cannot be continued. Null for a runtime that is
+   * admitted, is still being admitted, or does not wait on its record.
+   */
+  recordBlock(entry: DaemonManifestEntry): string | null {
+    const installation = this.latestInstallations.get(entry.id);
+    if (!installation || !this.typedDaemonInboxInstallations.has(installation)
+      || this.typedOperationalInstallations.has(installation)
+      || !this.isCurrentInstallation(installation) || !this.entryMatchesInstallation(entry, installation)) return null;
+    try { return this.options.recordBlock?.(installation) ?? null; } catch { return null; }
+  }
+
   /** Read-model witness from the same exact-birth latch that owns delivery. */
   deliveryAdmission(entry: DaemonManifestEntry): LifecycleCaptureAdmissionStatus | null {
+    return this.holdCursorTurnBoundary(entry, this.exactDeliveryAdmission(entry));
+  }
+
+  /**
+   * Cursor re-arms readiness for every per-turn child: a new birth waits for
+   * typed promotion, and a finished child leaves the handle just before its
+   * idle checkpoint lands. Delivery still gates on the exact latch above. The
+   * read model only holds the same lane's last settled readiness through that
+   * boundary, for a bounded time, instead of flashing it as unavailable.
+   */
+  private holdCursorTurnBoundary(
+    entry: DaemonManifestEntry,
+    admission: LifecycleCaptureAdmissionStatus | null,
+  ): LifecycleCaptureAdmissionStatus | null {
+    const lease = this.listenerLeases.get(entry.id);
+    if (!lease || entry.provider !== "cursor" || entry.desired_state !== "running"
+      || !["working", "idle"].includes(entry.observed_state)
+      || !this.isCurrentListenerLease(lease)
+      || lease.executionGenerationId !== entry.provider_ref?.execution_generation_id
+      || lease.handle.workAttemptId !== entry.work_attempt_id) return admission;
+    if (admission === "ready" || admission === null) return admission;
+    const boundary = this.cursorBoundaryAdmissions.get(lease);
+    return boundary && this.nowMs() - boundary.boundarySinceMs < CURSOR_TURN_BOUNDARY_ADMISSION_HOLD_MS
+      ? boundary.admission
+      : admission;
+  }
+
+  /** A turn boundary starts from the readiness of the birth it replaces; an unsettled one is not held. */
+  private beginCursorTurnBoundary(lease: ProviderListenerLease, previous: ProviderInstallationToken | undefined): void {
+    if (this.cursorBoundaryAdmissions.has(lease)) return;
+    const admission = !previous ? undefined
+      : !this.typedDaemonInboxInstallations.has(previous) ? null
+      : this.typedOperationalInstallations.has(previous) ? "ready" as const
+      : undefined;
+    if (admission !== undefined) {
+      this.cursorBoundaryAdmissions.set(lease, { admission, boundarySinceMs: this.nowMs() });
+    }
+  }
+
+  private nowMs(): number {
+    return this.options.nowMs?.() ?? Date.now();
+  }
+
+  private exactDeliveryAdmission(entry: DaemonManifestEntry): LifecycleCaptureAdmissionStatus | null {
     const installation = this.latestInstallations.get(entry.id);
     if (!installation || !this.typedDaemonInboxInstallations.has(installation)) return null;
     if (!this.isCurrentInstallation(installation)
@@ -575,6 +552,7 @@ export class ProviderStreamCoordinator {
           || this.pendingTypedOperationalActivations.get(installation.entryId) !== pending
           || !await this.typedInstallationCanActivate(installation)) return false;
         this.typedOperationalInstallations.add(installation);
+        this.cursorBoundaryAdmissions.delete(lease);
         return true;
       });
       if (!admitted) {
@@ -604,7 +582,7 @@ export class ProviderStreamCoordinator {
     installation: ProviderInstallationToken,
   ): Promise<boolean> {
     if (!this.isCurrentInstallation(installation)) return false;
-    const entry = await this.options.manifest.getEntry(installation.entryId);
+    const entry = await this.readScalarEntry(installation.entryId);
     return Boolean(entry
       && this.entryMatchesInstallation(entry, installation)
       && entry.desired_state === "running"
@@ -668,33 +646,46 @@ export class ProviderStreamCoordinator {
     const { entryId, handle } = installation;
     const disposeStream = provider.onStream
       ? await provider.onStream(handle, (event) => {
-          const currentInstallation = this.currentInstallationForLease(lease);
-          if (!currentInstallation) {
-            this.markLifecycleProjectionUnavailableForEvent(event);
-            return;
-          }
-          this.track(this.enqueueInstalled(currentInstallation, event));
+        const currentInstallation = this.currentInstallationForLease(lease);
+        if (!currentInstallation) return;
+        this.track(this.enqueueInstalled(currentInstallation, event));
         })
       : () => {};
     if (!this.adoptLeaseDisposer(lease, disposeStream)) return;
+    // Consecutive ticks on which this lease's handle had ended while its room
+    // binding was intact, and the tick on which convergence is asked again.
+    let endedHandleTicks = 0;
+    let nextEndedHandleHandOff = 1;
     const heartbeat = this.setHeartbeat(() => {
       const heartbeatInstallation = this.currentInstallationForLease(lease);
       if (!heartbeatInstallation) return;
       const current = heartbeatInstallation.handle;
       this.track((async () => {
-        const manifestEntry = await this.options.manifest.getEntry(entryId);
+        // The heartbeat reads only scalar fields; it never needs the events.
+        const manifestEntry = await this.readScalarEntry(entryId);
         if (!manifestEntry || !this.entryMatchesInstallation(manifestEntry, heartbeatInstallation)
           || !this.isCurrentInstallation(heartbeatInstallation)) return;
         if (this.options.runtimeCustody.liveBinding(entryId)?.executionGenerationId
           !== manifestEntry.provider_ref?.execution_generation_id) return;
-        const retriesCredentialHandoff = manifestEntry.desired_state === "running"
-          && manifestEntry.observed_state === "recovering"
-          && manifestEntry.condition === "coordination_blocked"
-          && manifestEntry.last_error === "Provider is running; waiting for desktop credential handoff.";
-        if (!["working", "idle"].includes(manifestEntry.observed_state)
-          && !retriesCredentialHandoff) return;
-        if (!["working", "idle"].includes(current.observedState)) return;
-        if (manifestEntry.delivery_mode === "daemon_inbox"
+        const retriesCredentialHandoff = manifestEntry.observed_state === "recovering"
+          && awaitsCredentialHandoff(manifestEntry);
+        const publishesLiveness = ["working", "idle"].includes(manifestEntry.observed_state)
+          || retriesCredentialHandoff;
+        // A recovering agent still holds its bound bearer. Keep renewing and
+        // rotating it, so a recovery that waits longer than the bearer lives
+        // cannot leave the agent with an expired credential and nothing to
+        // replace it. Liveness is published only once the agent is ready.
+        const custodyOnly = !publishesLiveness && manifestEntry.desired_state === "running"
+          && manifestEntry.observed_state === "recovering";
+        if (!publishesLiveness && !custodyOnly) return;
+        // A handle can report that it ended while its entry still says the
+        // agent is running: no process exits, and the fact that should mark
+        // the entry failed can be lost. Such an agent gets no liveness, but
+        // leaving here used to skip its credential checks too, so its bearer
+        // expired and nothing ever replaced the runtime.
+        const handleEnded = ["failed", "stopped"].includes(current.observedState);
+        if (!handleEnded && !["working", "idle"].includes(current.observedState)) return;
+        if (!handleEnded && manifestEntry.delivery_mode === "daemon_inbox"
           && ["working", "idle"].includes(manifestEntry.observed_state)
           && provider.probeControl) {
           try { await provider.probeControl(current); }
@@ -710,20 +701,29 @@ export class ProviderStreamCoordinator {
           this.options.heartbeat.requestConvergence(entryId);
           return;
         }
-        if (hostGrant) {
-          const binding = await this.options.bindings.get(entryId);
-          if (binding
-            && await this.options.heartbeat.hostWorkerBearerNeedsRotation(manifestEntry, binding)) {
-            this.options.heartbeat.requestConvergence(entryId);
-            return;
-          }
+        const binding = hostGrant || handleEnded ? await this.options.bindings.get(entryId) : null;
+        if (hostGrant && binding
+          && await this.options.heartbeat.hostWorkerBearerNeedsRotation(manifestEntry, binding)) {
+          this.options.heartbeat.requestConvergence(entryId);
+          return;
         }
+        if (handleEnded) {
+          // Convergence decides what replaces it; this tick only asks, and only
+          // for an agent that still has its room binding. Without one,
+          // convergence would mint a session on every tick for a runtime it
+          // never reaches, also after room access was ended on purpose.
+          if (!binding) { endedHandleTicks = 0; nextEndedHandleHandOff = 1; return; }
+          endedHandleTicks += 1;
+          if (endedHandleTicks < nextEndedHandleHandOff) return;
+          nextEndedHandleHandOff = endedHandleTicks + Math.min(endedHandleTicks, ENDED_HANDLE_HAND_OFF_MAX_GAP_TICKS);
+          this.options.heartbeat.requestConvergence(entryId);
+          return;
+        }
+        endedHandleTicks = 0;
+        nextEndedHandleHandOff = 1;
+        if (custodyOnly) return;
         const status = current.observedState === "idle" ? "idle" : "working";
-        await this.options.publishNativeActivity(
-          entryId,
-          "native_harness.heartbeat",
-          status,
-        );
+        await this.announceLiveness(manifestEntry, "native_harness.heartbeat", status);
       })().catch(() => undefined));
     }, this.options.heartbeat.intervalMs);
     heartbeat.unref?.();
@@ -745,7 +745,7 @@ export class ProviderStreamCoordinator {
     entry: DaemonManifestEntry;
     handle: ProviderActionHandle;
     executionGenerationId: string;
-    authorityMode?: LifecycleAuthorityMode | null;
+    authorityMode?: "typed" | null;
   }): ProviderInstallationToken {
     const { entry, handle, executionGenerationId } = input;
     const connection = entry.provider_ref?.provider_connection;
@@ -774,7 +774,7 @@ export class ProviderStreamCoordinator {
     if (idle ? authorityMode !== null : !connection.processIdentity?.trim() || authorityMode == null) {
       throw new Error("Cursor runtime token requires authority for exactly one committed process birth.");
     }
-    const frozenAuthorityMode = authorityMode as LifecycleAuthorityMode | null;
+    const frozenAuthorityMode = authorityMode as "typed" | null;
     if (this.entryMatchesInstallation(entry, prior)
       && prior.authorityMode === frozenAuthorityMode
       && this.matchesInstallationSnapshot(prior)) return prior;
@@ -798,6 +798,7 @@ export class ProviderStreamCoordinator {
       this.clearPendingTypedOperationalActivation(entry.id, priorPending);
     }
     if (frozenAuthorityMode === "typed" && entry.delivery_mode === "daemon_inbox") {
+      this.beginCursorTurnBoundary(lease, prior);
       this.typedDaemonInboxInstallations.add(installation);
       this.pendingTypedOperationalActivations.set(entry.id, {
         installation,
@@ -813,6 +814,9 @@ export class ProviderStreamCoordinator {
         retryTimer: null,
       });
       this.typedLifecycleAdmissionChanged(entry.id);
+    } else {
+      // The processless lane is settled again; its turn boundary is over.
+      this.cursorBoundaryAdmissions.delete(lease);
     }
     return installation;
   }
@@ -830,7 +834,7 @@ export class ProviderStreamCoordinator {
       || configurationRevision! < 1) {
       throw new Error("Provider installation requires an exact durable provider birth.");
     }
-    const first = await this.options.manifest.getEntry(entryId);
+    const first = await this.readScalarEntry(entryId);
     if (!first || !this.entryMatchesBirth(first, handle, executionGenerationId, connection)) {
       throw new Error("Provider installation no longer matches its durable provider birth.");
     }
@@ -846,7 +850,7 @@ export class ProviderStreamCoordinator {
     if (!authorityMode && !idleCursor) {
       throw new Error("Provider installation has no frozen lifecycle authority.");
     }
-    const second = await this.options.manifest.getEntry(entryId);
+    const second = await this.readScalarEntry(entryId);
     if (!second || !this.entryMatchesBirth(second, handle, executionGenerationId, connection)) {
       throw new Error("Provider installation changed while verifying frozen lifecycle authority.");
     }
@@ -880,6 +884,11 @@ export class ProviderStreamCoordinator {
       && entry.provider_ref.execution_generation_id === executionGenerationId
       && sameProviderActionConnectionSnapshot(entry.provider_ref.provider_connection, connection)
       && handle.appliedConfigurationRevision !== undefined;
+  }
+
+  /** The entry for a reader of scalar fields only; its activity is not the full window. */
+  private readScalarEntry(entryId: string): Promise<DaemonManifestEntry | undefined> {
+    return this.options.manifest.getScalarEntry?.(entryId) ?? this.options.manifest.getEntry(entryId);
   }
 
   private entryMatchesInstallation(
@@ -939,161 +948,6 @@ export class ProviderStreamCoordinator {
     return false;
   }
 
-  async stageWorkerBindingAfterResume(
-    entry: DaemonManifestEntry,
-    priorBinding: WorkerSessionBinding,
-    successorExecutionGenerationId: string,
-    handle: ProviderActionHandle,
-  ): Promise<void> {
-    if (!this.acceptsLegacyWaitAuthority(entry)) {
-      throw new Error("Only legacy polling can await provider worker-wait evidence.");
-    }
-    const ref = entry.provider_ref;
-    if (!ref
-      || priorBinding.entry_id !== entry.id
-      || priorBinding.room_id !== entry.room_id
-      || priorBinding.work_attempt_id !== ref.work_attempt_id
-      || ref.execution_generation_id !== successorExecutionGenerationId
-      || handle.workAttemptId !== ref.work_attempt_id
-      || handle.providerContinuationId !== ref.provider_continuation_id) {
-      throw new Error("Resumed provider does not match the durable worker continuation identity.");
-    }
-    const attempt = await this.options.durability.getAttempt(ref.work_attempt_id);
-    const predecessor = attempt.execution_generations.find(
-      (candidate) => candidate.execution_generation_id === priorBinding.execution_generation_id,
-    );
-    const successor = attempt.execution_generations.find(
-      (candidate) => candidate.execution_generation_id === successorExecutionGenerationId,
-    );
-    if (!predecessor?.terminal) {
-      throw new Error("Worker binding predecessor execution is not durably terminal.");
-    }
-    if (predecessor.terminal.provider_continuation_id !== ref.provider_continuation_id) {
-      throw new Error("Worker binding predecessor belongs to a different provider continuation.");
-    }
-    if (!successor || successor.terminal
-      || attempt.execution_generations.filter((candidate) => candidate.terminal === null).length !== 1) {
-      throw new Error("Worker binding successor is not the single live execution generation.");
-    }
-    const current = await this.options.manifest.getEntry(entry.id);
-    if (!current || !this.acceptsLegacyWaitAuthority(current)
-      || current.room_id !== entry.room_id
-      || current.work_attempt_id !== ref.work_attempt_id
-      || current.provider_ref?.execution_generation_id !== successorExecutionGenerationId
-      || current.provider_ref.provider_continuation_id !== ref.provider_continuation_id) {
-      throw new Error("Provider authority changed before legacy worker-wait staging.");
-    }
-    this.options.runtimeCustody.installPendingResumeBinding(entry.id, {
-      roomId: entry.room_id,
-      workAttemptId: ref.work_attempt_id,
-      predecessorExecutionGenerationId: priorBinding.execution_generation_id,
-      successorExecutionGenerationId,
-      agentSessionId: priorBinding.agent_session_id,
-      providerContinuationId: ref.provider_continuation_id,
-    });
-  }
-
-  async restoreWorkerBindingFromWait(
-    entryId: string,
-    evidence: SupervisedWaitEvidence,
-  ): Promise<boolean> {
-    const entry = await this.options.manifest.getEntry(entryId);
-    if (!entry || !this.acceptsLegacyWaitAuthority(entry)) return false;
-    const pending = this.options.runtimeCustody.pendingResumeBinding(entryId);
-    if (!pending || evidence.agentSessionId !== pending.agentSessionId) return false;
-    const handle = this.liveHandles.get(entryId);
-    if (!entry || !handle
-      || entry.room_id !== pending.roomId
-      || entry.work_attempt_id !== pending.workAttemptId
-      || entry.provider_ref?.execution_generation_id !== pending.successorExecutionGenerationId
-      || entry.provider_ref.provider_continuation_id !== pending.providerContinuationId
-      || handle.workAttemptId !== pending.workAttemptId
-      || handle.providerContinuationId !== pending.providerContinuationId) {
-      throw new Error("Resumed wait evidence does not match the staged provider continuation.");
-    }
-    const attempt = await this.options.durability.getAttempt(pending.workAttemptId);
-    const predecessor = attempt.execution_generations.find(
-      (candidate) => candidate.execution_generation_id === pending.predecessorExecutionGenerationId,
-    );
-    const successor = attempt.execution_generations.find(
-      (candidate) => candidate.execution_generation_id === pending.successorExecutionGenerationId,
-    );
-    if (!predecessor?.terminal) {
-      throw new Error("Worker binding predecessor execution is not durably terminal.");
-    }
-    if (predecessor.terminal.provider_continuation_id !== pending.providerContinuationId) {
-      throw new Error("Worker binding predecessor belongs to a different provider continuation.");
-    }
-    if (!successor || successor.terminal
-      || attempt.execution_generations.filter((candidate) => candidate.terminal === null).length !== 1) {
-      throw new Error("Worker binding successor is not the single live execution generation.");
-    }
-    const method = "native_harness.resumed_binding";
-    const result = await this.options.bindings.verifyAndAdvanceExecutionGeneration({
-      entryId,
-      roomId: pending.roomId,
-      workAttemptId: pending.workAttemptId,
-      fromExecutionGenerationId: pending.predecessorExecutionGenerationId,
-      toExecutionGenerationId: pending.successorExecutionGenerationId,
-      agentSessionId: pending.agentSessionId,
-    }, async ({ binding, sequence, observed_at }) => {
-      const credential = await this.options.bindings.credentialFor(binding);
-      if (!credential) {
-        throw new Error("Worker credential is unavailable until desktop credential delivery.");
-      }
-      return {
-        accepted: await this.publishWorkerActivity({
-          apiUrl: binding.api_url,
-          roomId: binding.room_id,
-          agentSessionId: binding.agent_session_id,
-          bearer: credential,
-          observedAt: observed_at,
-          sequence,
-          method,
-          status: "working",
-          operation: "resumed credential verification",
-        }),
-      };
-    });
-    if (!result.accepted) {
-      throw new Error("Native activity endpoint rejected the retained worker credential.");
-    }
-    const verified = result.binding;
-    this.options.runtimeCustody.installLiveBinding(entry.id, {
-      agentSessionId: verified.agent_session_id,
-      executionGenerationId: verified.execution_generation_id,
-      updatedAt: verified.updated_at,
-    });
-    await this.options.manifest.updateEntry(entry.id, (current) => {
-      if (!this.acceptsLegacyWaitAuthority(current)
-        || current.room_id !== pending.roomId
-        || current.work_attempt_id !== pending.workAttemptId
-        || current.provider_ref?.execution_generation_id !== pending.successorExecutionGenerationId
-        || current.provider_ref.provider_continuation_id !== pending.providerContinuationId) {
-        throw new Error("Manifest moved while restoring the resumed worker binding.");
-      }
-      return {
-        ...current,
-        observed_state: "working" as const,
-        condition: "none" as const,
-        last_error: null,
-        workplace_liveness: {
-          state: "reachable" as const,
-          observed_at: verified.updated_at,
-          detail: "exact persisted worker session restored after native resume",
-        },
-        last_worker_binding: {
-          agent_session_id: verified.agent_session_id,
-          work_attempt_id: verified.work_attempt_id,
-          execution_generation_id: verified.execution_generation_id,
-          updated_at: verified.updated_at,
-        },
-      };
-    });
-    this.options.runtimeCustody.deletePendingResumeBinding(entryId);
-    return true;
-  }
-
   async enqueue(
     entryId: string,
     handle: ProviderActionHandle,
@@ -1103,7 +957,6 @@ export class ProviderStreamCoordinator {
     const installation = this.currentInstallation(entryId);
     if (!installation || installation.handle !== handle
       || (executionGenerationId && installation.executionGenerationId !== executionGenerationId)) {
-      this.markLifecycleProjectionUnavailableForEvent(event);
       return;
     }
     return this.enqueueInstalled(installation, event);
@@ -1114,7 +967,6 @@ export class ProviderStreamCoordinator {
     event: ProviderActionStreamEvent,
   ): Promise<void> {
     if (!this.eventMatchesInstallation(event, installation)) {
-      this.markLifecycleProjectionUnavailableForEvent(event, true);
       return;
     }
     const entryId = installation.entryId;
@@ -1139,10 +991,95 @@ export class ProviderStreamCoordinator {
     const installation = this.currentInstallation(entryId);
     if (!installation || installation.handle !== handle
       || (executionGenerationId && installation.executionGenerationId !== executionGenerationId)) {
-      this.markLifecycleProjectionUnavailableForEvent(event);
       return;
     }
     return this.handleInstalled(installation, event);
+  }
+
+  /**
+   * Tell the room that the agent is there, from the heartbeat or a provider
+   * event. Nobody waits on the answer, so the publication may be left out
+   * while the room already has what it says. One case needs the answer: an
+   * entry that waits for its credential handoff is recovered only by an
+   * accepted publication, so that one is always sent.
+   */
+  private announceLiveness(
+    entry: DaemonManifestEntry,
+    method: string,
+    status: "working" | "idle",
+    observedAt?: string,
+  ): Promise<unknown> {
+    return this.options.publishNativeActivity(entry.id, method, status, observedAt, !awaitsCredentialHandoff(entry));
+  }
+
+  /**
+   * The status an early activity-line publication may report, or null when
+   * the heartbeat would not announce liveness now. Same conditions as the
+   * heartbeat: the exact current runtime and binding generation, an entry that
+   * is working or idle (never recovering), and no pending host-grant renewal
+   * or bearer rotation. A refused line stays pending for the next heartbeat.
+   */
+  private async activitySummaryPublicationStatus(
+    installation: ProviderInstallationToken,
+  ): Promise<"working" | "idle" | null> {
+    const { entryId, handle } = installation;
+    const entry = await this.readScalarEntry(entryId);
+    if (!entry || !this.entryMatchesInstallation(entry, installation)
+      || !this.isCurrentInstallation(installation)) return null;
+    if (this.options.runtimeCustody.liveBinding(entryId)?.executionGenerationId
+      !== entry.provider_ref?.execution_generation_id) return null;
+    if (entry.observed_state !== "working" && entry.observed_state !== "idle") return null;
+    const state = handle.observedState;
+    if (state !== "working" && state !== "idle") return null;
+    if (await this.options.heartbeat.requiresHostGrant(entry)) {
+      const hostGrant = this.options.heartbeat.currentHostGrant(entry);
+      if (hostGrant && this.options.heartbeat.hostGrantNeedsRenewal(hostGrant)) return null;
+      const binding = hostGrant ? await this.options.bindings.get(entryId) : null;
+      if (hostGrant && binding && await this.options.heartbeat.hostWorkerBearerNeedsRotation(entry, binding)) return null;
+    }
+    return this.isCurrentInstallation(installation) ? state : null;
+  }
+
+  /** One live display event on the owner's feed: appended, or as the newest value of its command. */
+  private placeLiveDisplayEvent(entryId: string, event: DaemonActivityEvent): void {
+    const placement = liveDisplayFeedPlacement(event);
+    if (placement.kind === "latest") {
+      this.options.streams.pushLatest(entryId, placement.key, event, placement);
+      return;
+    }
+    // The final event of a call says how it ended; output that still waits for its turn would only repeat it.
+    if (placement.endsLatestKey) this.options.streams.dropLatest(entryId, placement.endsLatestKey);
+    this.options.streams.push(entryId, event);
+  }
+
+  /**
+   * A display-only event from an adapter: the live output of a running
+   * command, or the state of a background command. It reaches the owner's
+   * feed alone, as the newest value of its command. It is not activity, it
+   * proves no lifecycle and it changes no room state. Any other event that
+   * claims to be display-only is dropped.
+   */
+  private pushLiveDisplayOnly(entryId: string, event: ProviderActionStreamEvent): void {
+    const sanitized = sanitizeDaemonActivityEvent({
+      observed_at: event.observedAt,
+      sequence: event.sequence,
+      provider: event.provider,
+      kind: event.kind,
+      method: event.method,
+      summary: "",
+      status: "working",
+      payload: event.payload,
+      payload_truncated: event.payloadTruncated,
+      payload_redacted: event.payloadRedacted,
+      durable_payload_ref: null,
+    });
+    const placement = liveDisplayFeedPlacement(sanitized);
+    if (placement.kind !== "latest") return;
+    // Live output only says that a call runs: its status and error come from the call's own events.
+    const shown = placement.key.startsWith("output:")
+      ? { ...sanitized, payload: { ...(sanitized.payload as Record<string, unknown>), status: "running", error: null } }
+      : sanitized;
+    this.options.streams.pushLatest(entryId, placement.key, shown, placement);
   }
 
   private async handleInstalled(
@@ -1150,45 +1087,20 @@ export class ProviderStreamCoordinator {
     event: ProviderActionStreamEvent,
   ): Promise<void> {
     const installation = this.resolveCurrentInstallation(sourceInstallation, event);
-    if (!installation) {
-      this.markLifecycleProjectionUnavailableForEvent(event);
-      return;
-    }
-    const { entryId, handle, executionGenerationId } = installation;
-    const entry = await this.options.manifest.getEntry(entryId);
-    const observedLifecycle = providerStreamLifecycle(event, entry?.delivery_mode === "daemon_inbox");
+    if (!installation) return;
+    const { entryId, handle } = installation;
+    const entry = await (this.options.manifest.getRecentEntry?.(entryId) ?? this.options.manifest.getEntry(entryId));
+    const observedLifecycle = providerStreamLifecycle(event, true);
     if (!entry || !this.entryMatchesInstallation(entry, installation)
       || !this.isCurrentInstallation(installation)) {
-      this.markLifecycleProjectionUnavailableForEvent(event);
       return;
     }
-    if (event.lifecycleProjectionOnly && !isOpenModelLifecycleProjectionFrame(event)) {
-      if (event.provider === "codex" || event.provider === "claude-code" || event.provider === "cursor"
-        || event.provider === "open-model") this.options.markLifecycleProjectionUnavailable?.(event.provider);
+    if (event.liveDisplayOnly) {
+      this.pushLiveDisplayOnly(entryId, event);
       return;
     }
-    const projectionObserved = this.observeLegacyLifecycle(
-      entry,
-      sourceInstallation,
-      installation,
-      event,
-      observedLifecycle,
-      executionGenerationId,
-    );
-    if (event.lifecycleProjectionOnly) {
-      if (!projectionObserved) this.markLifecycleProjectionUnavailableForEvent(event);
-      return;
-    }
-    const daemonInbox = entry.delivery_mode === "daemon_inbox";
-    const typedDaemonInbox = daemonInbox
-      && this.typedDaemonInboxInstallations.has(installation);
-    const custodialPolling = !daemonInbox && await this.options.heartbeat.requiresHostGrant(entry);
-    const legacyCodexCutover = entry.provider === "codex"
-      && (entry.delivery_mode ?? "mcp_polling") === "mcp_polling"
-      && !custodialPolling
-      && entry.desired_state === "running";
-    const effectiveLifecycle = (daemonInbox || custodialPolling || legacyCodexCutover)
-      && observedLifecycle === "terminal"
+    const typedDaemonInbox = this.typedDaemonInboxInstallations.has(installation);
+    const effectiveLifecycle = observedLifecycle === "terminal"
       ? "idle"
       : observedLifecycle;
     const addressedWaitResult = observedLifecycle === "idle"
@@ -1201,7 +1113,7 @@ export class ProviderStreamCoordinator {
       || isSupervisedQuietPollContinuation(event, entry.activity ?? []);
     const status: DaemonActivityEvent["status"] = lifecycle === "failed"
       ? "blocked"
-      : lifecycle === "terminal" || quietlyPolling ? "idle" : lifecycle;
+      : quietlyPolling ? "idle" : lifecycle;
     const sanitizedEvent = sanitizeDaemonActivityEvent({
       observed_at: event.observedAt,
       sequence,
@@ -1225,45 +1137,25 @@ export class ProviderStreamCoordinator {
         this.liveDisplay.set(installation, display);
       }
       for (const projected of display.project(sanitizedEvent, event.nativeLifecyclePhase)) {
-        this.options.streams.push(entryId, projected);
+        this.placeLiveDisplayEvent(entryId, projected);
+        turnStartLatency.observeOutput(entryId, projected.method, event.observedAt);
+        launchProgress.observeOutput(entryId, projected.method);
       }
       await this.options.serializeEntry(entryId, async () => {
         if (!this.isCurrentInstallation(installation)) return;
+        // Its position was read before this write was serialized; a notice may have taken it since.
         await this.options.appendNativeActivity(entryId, sanitizedEvent,
-          daemonInbox && this.typedDaemonInboxInstallations.has(installation));
+          this.typedDaemonInboxInstallations.has(installation), "after_latest");
       });
       if (!this.isCurrentInstallation(installation)) return;
     }
-    const waitEvidence = (entry.delivery_mode ?? "mcp_polling") === "mcp_polling"
-      && !custodialPolling
-      ? supervisedWaitEvidenceFromProviderEvent(event)
-      : null;
-    if (waitEvidence) {
-      const pending = this.options.runtimeCustody.pendingResumeBinding(entryId);
-      if (pending && waitEvidence.agentSessionId === pending.agentSessionId) {
-        try {
-          await this.options.serializeEntry(
-            entryId,
-            () => this.restoreWorkerBindingFromWait(entryId, waitEvidence),
-          );
-        } catch (error) {
-          await this.options.serializeEntry(entryId, () => this.options.transition(
-            entryId,
-            "recovering",
-            "coordination_blocked",
-            `resumed provider credential verification failed: ${error instanceof Error ? error.message : "unknown credential verification failure"}`,
-            "daemon-provider-stream",
-          ));
-          return;
-        }
-      }
-      if (!this.options.runtimeCustody.hasPendingResumeBinding(entryId)) {
-        await this.checkpointObservedWaitCursor(
-          entry,
-          waitEvidence.roomCursor,
-          waitEvidence.agentSessionId,
-        );
-      }
+    // The same line the owner's live strip shows, for the other room members.
+    // A turn that ends or waits for room messages has no line.
+    const activityLine = observedLifecycle === "terminal" || lifecycle === "failed" || quietlyPolling
+      ? null
+      : isHumanRoomActivityEvent(event) ? liveActivitySummaryForEvent(sanitizedEvent) : undefined;
+    if (activityLine !== undefined) {
+      this.options.observeActivitySummary?.(entryId, activityLine, () => this.activitySummaryPublicationStatus(installation));
     }
     if (!typedDaemonInbox && lifecycle === "failed" && entry.observed_state !== "failed") {
       await this.options.transition(
@@ -1280,17 +1172,14 @@ export class ProviderStreamCoordinator {
       // This is authenticated worker-binding proof, not raw stream lifecycle
       // classification. Its coordinator may recover only the exact credential-
       // handoff latch after the remote publication accepts the scoped bearer.
-      await this.options.publishNativeActivity(
-        entryId,
+      await this.announceLiveness(
+        entry,
         sanitizedEvent.method,
         lifecycle === "working" && !quietlyPolling ? "working" : "idle",
         event.observedAt,
       ).catch(() => undefined);
     }
-    if (legacyCodexCutover && observedLifecycle === "terminal") {
-      void this.options.delivery.startCutover(entryId).catch(() => undefined);
-    }
-    if (!typedDaemonInbox && (lifecycle === "failed" || lifecycle === "terminal")
+    if (!typedDaemonInbox && lifecycle === "failed"
       && this.isCurrentInstallation(installation)
       && !["stopping", "stopped"].includes(handle.observedState)) {
       try {
@@ -1307,50 +1196,6 @@ export class ProviderStreamCoordinator {
           "daemon-provider-stream",
         );
       }
-    }
-  }
-
-  private observeLegacyLifecycle(
-    entry: DaemonManifestEntry,
-    sourceInstallation: ProviderInstallationToken,
-    currentInstallation: ProviderInstallationToken,
-    event: ProviderActionStreamEvent, state: "failed" | "terminal" | "idle" | "working",
-    executionGenerationId: string | undefined,
-  ): boolean {
-    if (!event.nativeEventId || !event.nativeLifecyclePhase || !this.options.observeLegacyLifecycle) return false;
-    const expectedProvider = entry.provider;
-    if (!(expectedProvider === "codex" || expectedProvider === "claude-code" || expectedProvider === "cursor"
-      || expectedProvider === "open-model")) return false;
-    const providerRef = entry.provider_ref;
-    // The listener closure owns the generation installed with this handle.
-    // A mutable successor manifest must neither relabel nor erase its tail.
-    if (entry.provider !== event.provider
-      || event.workAttemptId !== sourceInstallation.workAttemptId
-      || event.workAttemptId !== currentInstallation.workAttemptId
-      || event.workAttemptId !== entry.work_attempt_id || event.workAttemptId !== providerRef?.work_attempt_id
-      || !event.providerContinuationId
-      || event.providerContinuationId !== sourceInstallation.providerContinuationId
-      || providerRef.provider_continuation_id !== currentInstallation.providerContinuationId
-      || sourceInstallation.executionGenerationId !== currentInstallation.executionGenerationId
-      || !executionGenerationId) {
-      this.options.markLifecycleProjectionUnavailable?.(expectedProvider);
-      return false;
-    }
-    try {
-      this.options.observeLegacyLifecycle({
-        agentId: entry.id,
-        provider: expectedProvider,
-        workAttemptId: event.workAttemptId,
-        executionGenerationId,
-        nativeEventId: event.nativeEventId,
-        phase: event.nativeLifecyclePhase,
-        state,
-      });
-      return true;
-    } catch {
-      this.options.markLifecycleProjectionUnavailable?.(expectedProvider);
-      // Optional shadow observation never changes provider delivery or lifecycle.
-      return false;
     }
   }
 
@@ -1390,65 +1235,6 @@ export class ProviderStreamCoordinator {
       || !this.eventMatchesInstallation(event, source)
       || !this.eventMatchesInstallation(event, current)) return null;
     return current;
-  }
-
-  private markLifecycleProjectionUnavailableForEvent(
-    event: ProviderActionStreamEvent,
-    exactCursorBirthMissing = false,
-  ): void {
-    if (event.lifecycleProjectionOnly) {
-      if (event.provider === "codex" || event.provider === "claude-code" || event.provider === "cursor"
-        || event.provider === "open-model") this.options.markLifecycleProjectionUnavailable?.(event.provider);
-      return;
-    }
-    if (exactCursorBirthMissing && event.provider === "cursor") {
-      this.options.markLifecycleProjectionUnavailable?.("cursor");
-      return;
-    }
-    if (!event.nativeEventId || !event.nativeLifecyclePhase) return;
-    if (!(event.provider === "codex" || event.provider === "claude-code" || event.provider === "cursor"
-      || event.provider === "open-model")) return;
-    this.options.markLifecycleProjectionUnavailable?.(event.provider);
-  }
-
-  async checkpointObservedWaitCursor(
-    entry: DaemonManifestEntry,
-    roomCursor: string,
-    agentSessionId: string,
-  ): Promise<void> {
-    if (!this.acceptsLegacyWaitAuthority(entry)) return;
-    await this.options.serializeEntry(entry.id, () => this.serializeCursorCheckpoint(entry.id, async () => {
-      const executionGenerationId = entry.provider_ref?.execution_generation_id;
-      if (!entry.work_attempt_id || !executionGenerationId) return;
-      const currentEntry = await this.options.manifest.getEntry(entry.id);
-      if (!currentEntry
-        || !this.acceptsLegacyWaitAuthority(currentEntry)
-        || currentEntry.room_id !== entry.room_id
-        || currentEntry.work_attempt_id !== entry.work_attempt_id
-        || currentEntry.provider_ref?.execution_generation_id !== executionGenerationId) return;
-      const binding = await this.options.bindings.get(entry.id);
-      if (!binding
-        || binding.entry_id !== entry.id
-        || binding.room_id !== entry.room_id
-        || binding.work_attempt_id !== entry.work_attempt_id
-        || binding.agent_session_id !== agentSessionId
-        || binding.execution_generation_id !== executionGenerationId) return;
-      const checkpoint = await this.options.bindings.checkpointCursorMonotonic(
-        entry.id,
-        binding.agent_session_id,
-        executionGenerationId,
-        roomCursor,
-      );
-      const durableAttempt = await this.options.durability.getAttempt(entry.work_attempt_id);
-      const durableCursor = checkpoint.binding.room_cursor;
-      if (!durableCursor
-        || (!checkpoint.advanced
-          && durableAttempt.checkpoints.at(-1)?.room_cursor === durableCursor)) return;
-      await this.options.durability.checkpoint(entry.work_attempt_id, {
-        room_cursor: durableCursor,
-        provider_continuation_id: entry.provider_ref?.provider_continuation_id ?? null,
-      });
-    }));
   }
 
   /** Shared compatibility lane for worker RPC and provider-stream cursor commits. */
@@ -1500,10 +1286,25 @@ export class ProviderStreamCoordinator {
     await Promise.all([...this.callbacks]);
   }
 
-  async disposeAll(): Promise<void> {
+  async disposeAll(deadlineMs = STOP_CALLBACKS_DEADLINE_MS): Promise<void> {
     this.latestInstallations.clear();
     const failures = this.disposeEveryListener();
-    try { await this.drainCallbacks(); } catch (error) { failures.push(error); }
+    // Every callback is waited for, not only up to the first that fails: the
+    // stores close after this. A callback the stopping daemon's own fence
+    // refused has ended the way a fenced callback should; counting it as a
+    // failure made a stop give up with its socket and stores still open.
+    // The wait ends at the deadline, and what is still running is reported.
+    const running = [...this.callbacks];
+    const settled = Promise.all(running.map((callback) => callback.catch((reason: unknown) => {
+      if (!(reason instanceof DaemonFenceLostError)) failures.push(reason);
+    }))).then(() => true);
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const drained = await Promise.race([settled, new Promise<false>((resolve) => { deadline = setTimeout(() => resolve(false), deadlineMs); })]);
+    clearTimeout(deadline);
+    if (!drained) {
+      console.warn("[provider_stream_stop]", JSON.stringify({ deadline_ms: deadlineMs,
+        callbacks_still_running: running.filter((callback) => this.callbacks.has(callback)).length }));
+    }
     this.throwCleanupFailures(failures, "Provider stream disposal failed.");
   }
 
@@ -1538,12 +1339,4 @@ export class ProviderStreamCoordinator {
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, message);
   }
-}
-
-function isOpenModelLifecycleProjectionFrame(event: ProviderActionStreamEvent): boolean {
-  return event.provider === "open-model"
-    && event.kind === "turn_lifecycle"
-    && typeof event.nativeEventId === "string"
-    && ((event.method === "turn/started" && event.nativeLifecyclePhase === "turn_active")
-      || (event.method === "turn/completed" && event.nativeLifecyclePhase === "turn_terminal"));
 }

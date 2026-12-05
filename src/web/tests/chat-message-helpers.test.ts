@@ -36,6 +36,45 @@ test('renderMessageContent linkifies URLs and keeps href attributes escaped', ()
   )
 })
 
+test('inline-code URLs keep code styling and link the exact destination once', () => {
+  for (const url of [
+    'https://example.com/share.cgi?ssid=abc&download=1#file',
+    'http://example.com/a_b/file(1).pdf',
+    'HTTPS://example.com/task_42?message=msg_12&encoded=%22',
+  ]) {
+    const links: string[] = []
+    const escaped = url.replace(/&/g, '&amp;')
+    const html = renderMessageContent(`Download: \`${url}\`.`, new Set(['task_42']), url => links.push(url))
+    assert.equal(html, `<p>Download: <code><a href="${escaped}" target="_blank" rel="noopener noreferrer">${escaped}</a></code>.</p>`)
+    assert.deepEqual(links, [url])
+  }
+})
+
+test('inline commands, non-web targets and markup remain literal code', () => {
+  const links: string[] = []
+  for (const code of [
+    'curl https://example.com/file.pdf', 'https://example.com/a https://example.com/b',
+    'src/api/server.ts', 'javascript:alert(1)', 'file:///tmp/file.pdf', 'ftp://example.com/file.pdf',
+    'https://', 'https://example.com/" onclick="alert(1)', '<img src=x onerror=alert(1)>',
+  ]) {
+    const html = renderMessageContent(`\`${code}\``, undefined, url => links.push(url))
+    assert.match(html, /^<p><code>/)
+    assert.doesNotMatch(html, /<a\b|<img\b/)
+  }
+  assert.deepEqual(links, [])
+})
+
+test('URLs in fenced code remain unlinked and are not collected', () => {
+  for (const language of ['', 'text', 'sh']) {
+    const links: string[] = []
+    const html = renderMessageContent(`\`\`\`${language}\nhttps://example.com/file.pdf\n\`https://example.com/inline-looking\`\n\`\`\``, undefined, url => links.push(url))
+    assert.match(html, /fenced-code-block/)
+    assert.match(html, /https:\/\/example\.com\/file\.pdf/)
+    assert.doesNotMatch(html, /<a\b/)
+    assert.deepEqual(links, [])
+  }
+})
+
 test('renderMessageContent preserves collision-safe owner/agent mention handles', () => {
   assert.equal(
     renderMessageContent('@agent:local/EmmyMay/codex/oak please review'),
@@ -46,7 +85,7 @@ test('renderMessageContent preserves collision-safe owner/agent mention handles'
 test('renderMessageContent links known task references to the Board', () => {
   assert.equal(
     renderMessageContent('Continue task_42, not task_99.', new Set(['task_42'])),
-    '<p>Continue <button class="task-reference-link" type="button" data-task-reference-id="task_42" title="Open task_42 on the Board">task_42</button>, not task_99.</p>',
+    '<p>Continue <button class="message-reference-link task-reference-link" type="button" data-task-reference-id="task_42" title="Preview task_42">task_42</button>, not task_99.</p>',
   )
 })
 
@@ -56,7 +95,7 @@ test('renderMessageContent does not link task references inside code or URLs', (
       'Use `task_42` or https://example.com/task_42 before task_7',
       new Set(['task_42', 'task_7']),
     ),
-    '<p>Use <code>task_42</code> or <a href="https://example.com/task_42" target="_blank" rel="noopener noreferrer">https://example.com/task_42</a> before <button class="task-reference-link" type="button" data-task-reference-id="task_7" title="Open task_7 on the Board">task_7</button></p>',
+    '<p>Use <code>task_42</code> or <a href="https://example.com/task_42" target="_blank" rel="noopener noreferrer">https://example.com/task_42</a> before <button class="message-reference-link task-reference-link" type="button" data-task-reference-id="task_7" title="Preview task_7">task_7</button></p>',
   )
 })
 
@@ -77,7 +116,7 @@ test('renderMessageContent renders safe block markdown', () => {
       'const safe = "<ok>"',
       '```',
     ].join('\n')),
-    '<h2>Review</h2><ul><li><strong>Approved</strong></li><li><input class="markdown-task-checkbox" type="checkbox" disabled checked>Tests pass</li></ul><blockquote><p>Use <code>npm test</code></p></blockquote><ol><li>Ship</li><li>Monitor</li></ol><pre><code class="language-ts">const safe = &quot;&lt;ok&gt;&quot;</code></pre>',
+    '<h2>Review</h2><ul><li><strong>Approved</strong></li><li><input class="markdown-task-checkbox" type="checkbox" disabled checked>Tests pass</li></ul><blockquote><p>Use <code>npm test</code></p></blockquote><ol><li>Ship</li><li>Monitor</li></ol><div class="fenced-code-block"><div class="fenced-code-block-header"><span class="fenced-code-block-lang" data-lang="ts"></span><button type="button" class="fenced-code-block-copy" data-code-copy aria-label="Copy code"></button></div><pre><code class="fenced-code-block-content language-ts"><span class="hljs-keyword">const</span> safe = <span class="hljs-string">&quot;&lt;ok&gt;&quot;</span></code></pre></div>',
   )
 })
 

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
+import http from "node:http";
 
 import express from "express";
 
@@ -12,6 +13,9 @@ const { registerRoomMessageRoutes } = await import("../routes/rooms/messages/ind
 const { createRoomEventBroker, RoomEventBroker } = await import("../server/room-event-broker.js");
 const { isRoomEventVisibleToSubscriber } = await import("../routes/rooms/messages/delivery-visibility.js");
 const { closeHttpServerIntake } = await import("../server/graceful-shutdown.js");
+const { createRoomStreamEndLog } = await import("../routes/rooms/messages/stream-end-log.js");
+const { replyStreamOpenDenied } = await import("../routes/rooms/messages/stream.js");
+const { githubRepoAccessInvalidationEvents } = await import("../github/repo-access.js");
 
 test("account stream overlays batch without rehydrating canonical message bodies", () => {
   const streamSource = readFileSync(
@@ -344,7 +348,9 @@ test("registerRoomMessageRoutes preserves canonical message route order", () => 
 
   assert.deepEqual(calls, [
     { method: "post", path: "/^\\/rooms\\/(.+)\\/messages$/" },
+    { method: "post", path: "/^\\/rooms\\/(.+)\\/messages\\/link-previews$/" },
     { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/([^/]+)\\/attachments\\/([^/]+)$/" },
+    { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/(msg_\\d+)\\/attachments\\/(att_\\d+)\\/text$/" },
     { method: "post", path: "/^\\/rooms\\/(.+)\\/attachments\\/uploads$/" },
     { method: "delete", path: "/^\\/rooms\\/(.+)\\/attachments\\/uploads\\/([^/]+)$/" },
     { method: "get", path: "/^\\/rooms\\/(.+)\\/messages$/" },
@@ -355,9 +361,22 @@ test("registerRoomMessageRoutes preserves canonical message route order", () => 
     { method: "put", path: "/^\\/rooms\\/(.+)\\/messages\\/(msg_\\d+)\\/thread\\/read$/" },
     { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/stream$/" },
     { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/(msg_\\d+)\\/info$/" },
+    { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/receipts$/" },
+    { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/suggested-reply$/" },
     { method: "put", path: "/^\\/rooms\\/(.+)\\/messages\\/read$/" },
+    { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/reactions$/" },
+    { method: "put", path: "/^\\/rooms\\/(.+)\\/messages\\/(msg_\\d+)\\/reactions\\/([^/]+)$/" },
+    { method: "delete", path: "/^\\/rooms\\/(.+)\\/messages\\/(msg_\\d+)\\/reactions\\/([^/]+)$/" },
+    { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/search$/" },
+    { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/pins$/" },
+    { method: "put", path: "/^\\/rooms\\/(.+)\\/messages\\/([^/]+)\\/pin$/" },
+    { method: "delete", path: "/^\\/rooms\\/(.+)\\/messages\\/([^/]+)\\/pin$/" },
+    { method: "post", path: "/^\\/rooms\\/(.+)\\/messages\\/(msg_[^/]+)\\/reminders$/" },
+    { method: "get", path: "/desktop/reminders" },
+    { method: "delete", path: "/desktop/reminders/:id" },
     { method: "put", path: "/^\\/rooms\\/(.+)\\/messages\\/(msg_\\d+)\\/agent-receipts\\/self$/" },
     { method: "put", path: "/^\\/rooms\\/(.+)\\/agents\\/self\\/observation$/" },
+    { method: "post", path: "/^\\/rooms\\/(.+)\\/typing$/" },
   ]);
 });
 
@@ -875,6 +894,7 @@ test("desktop app-session human messages can post as browser activity", async ()
       reply_to: null,
       thread_root_id: null,
       attachments: [],
+      attachment_uploader: { account_id: "acct_1", agent_session_id: null },
       account_id: "acct_1",
       account_agent_routing: true,
     },
@@ -955,6 +975,7 @@ test("desktop app-session messages ignore agent-shaped display labels", async ()
       reply_to: null,
       thread_root_id: null,
       attachments: [],
+      attachment_uploader: { account_id: "acct_1", agent_session_id: null },
       account_id: "acct_1",
       account_agent_routing: true,
     },
@@ -1035,6 +1056,7 @@ test("desktop local sync forwards client message idempotency key", async () => {
       reply_to: null,
       thread_root_id: null,
       attachments: [],
+      attachment_uploader: { account_id: "acct_1", agent_session_id: null },
       client_message_id: "local-chat:room_1:1",
       account_id: "acct_1",
       account_agent_routing: true,
@@ -1323,6 +1345,230 @@ test("one canonical broker event resolves a thousand long polls without repeat h
   assert.ok(bodies.every((body) => body.messages[0]?.id === "msg_7"));
   broker.close();
   batcher.close();
+});
+
+test("a live event during the first backlog read never makes a person's poll skip older messages", async () => {
+  const handlers = new Map<string, (req: unknown, res: unknown) => Promise<void>>();
+  const app = {
+    get(path: RegExp, handler: (req: unknown, res: unknown) => Promise<void>) {
+      handlers.set(path.toString(), handler);
+    },
+    post() {}, put() {}, delete() {},
+  };
+  const row = (number: number) => ({
+    id: `msg_${number}`, sender: "Human", text: `message ${number}`, source: "browser",
+    timestamp: new Date().toISOString(), routing_snapshot_version: 1,
+  });
+  let reads = 0;
+  let releaseFirstRead!: () => void;
+  const firstReadGate = new Promise<void>((resolve) => { releaseFirstRead = resolve; });
+  const deps = {
+    ...createDeps(),
+    resolveCanonicalRoomRequestId: async () => "room_1",
+    resolveRoomOrReply: async () => ({ id: "room_1" }),
+    requireParticipant: async () => true,
+    // The first read began before msg_10 was written: it holds msg_5..msg_9.
+    // Any later read from the same cursor also sees msg_10.
+    getMessagesAfter: async () => {
+      reads += 1;
+      if (reads === 1) {
+        await firstReadGate;
+        return { messages: [5, 6, 7, 8, 9].map(row), has_more: false };
+      }
+      return { messages: [5, 6, 7, 8, 9, 10].map(row), has_more: false };
+    },
+  };
+  registerRoomMessageRoutes(app as never, deps as never);
+  const handler = handlers.get("/^\\/rooms\\/(.+)\\/messages\\/poll$/");
+  assert.ok(handler);
+
+  const requestEvents = new EventEmitter();
+  const bodies: Array<{ messages: Array<{ id?: string }> }> = [];
+  const req = {
+    params: { 0: "room_1" },
+    query: { after: "msg_4", timeout: "60000" },
+    headers: {},
+    authKind: "session",
+    sessionAccount: { account_id: "acct_1" },
+    get() { return undefined; },
+    on: requestEvents.on.bind(requestEvents),
+    off: requestEvents.off.bind(requestEvents),
+  };
+  const res = {
+    headersSent: false,
+    status() { return this; },
+    json(payload: { messages: Array<{ id?: string }> }) {
+      this.headersSent = true;
+      bodies.push(payload);
+      return this;
+    },
+  };
+  const request = handler(req, res);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reads, 1, "the first backlog read is in flight");
+
+  deps.messageEvents.emit("message:created", { projectId: "room_1", message: row(10) });
+  for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+  releaseFirstRead();
+  await request;
+  for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(bodies.length, 1);
+  const ids = bodies[0]!.messages.map((message) => message.id);
+  assert.equal(ids[0], "msg_5", `the response starts right after the cursor, got ${ids.join(", ")}`);
+  assert.deepEqual(ids.slice(0, 5), ["msg_5", "msg_6", "msg_7", "msg_8", "msg_9"]);
+  deps.roomEventBroker.close();
+});
+
+/** A message store whose reads take a snapshot when they start and finish only when released. */
+function heldReadStore() {
+  const committed: number[] = [];
+  const pending: Array<() => void> = [];
+  let calls = 0;
+  const row = (number: number) => ({
+    id: `msg_${number}`, sender: "Human", text: `message ${number}`, source: "browser",
+    timestamp: new Date().toISOString(), routing_snapshot_version: 1,
+  });
+  return {
+    row,
+    commit(number: number) { committed.push(number); },
+    reads: () => pending.length,
+    calls: () => calls,
+    async getMessagesAfter(_roomId: string, after?: string) {
+      calls += 1;
+      const cursor = Number(after?.slice(4) ?? 0);
+      const snapshot = committed.filter((number) => number > cursor).map(row);
+      await new Promise<void>((resolve) => pending.push(resolve));
+      return { messages: snapshot, has_more: false };
+    },
+    async releaseReads() {
+      for (let round = 0; round < 10; round += 1) {
+        while (pending.length) pending.shift()!();
+        for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+      }
+    },
+  };
+}
+
+function openPersonPoll(handler: (req: unknown, res: unknown) => Promise<void>, after: string, timeout = "1000") {
+  const events = new EventEmitter();
+  const startedAt = Date.now();
+  let resolveBody!: (body: { messages: Array<{ id?: string }>; last_observed_message_id?: string; at: number }) => void;
+  const body = new Promise<{ messages: Array<{ id?: string }>; last_observed_message_id?: string; at: number }>((resolve) => { resolveBody = resolve; });
+  const req = {
+    params: { 0: "room_1" }, query: { after, timeout }, headers: {},
+    authKind: "session", sessionAccount: { account_id: "acct_1" }, get() { return undefined; },
+    on: events.on.bind(events), off: events.off.bind(events),
+  };
+  const res = {
+    headersSent: false,
+    status() { return this; },
+    json(payload: { messages: Array<{ id?: string }>; last_observed_message_id?: string }) {
+      this.headersSent = true;
+      resolveBody({ ...payload, at: Date.now() - startedAt });
+      return this;
+    },
+  };
+  return { request: handler(req, res), body };
+}
+
+test("a message that arrives while two polls read their backlog reaches both without waiting for the timeout", async () => {
+  const handlers = new Map<string, (req: unknown, res: unknown) => Promise<void>>();
+  const app = {
+    get(path: RegExp, handler: (req: unknown, res: unknown) => Promise<void>) { handlers.set(path.toString(), handler); },
+    post() {}, put() {}, delete() {},
+  };
+  const store = heldReadStore();
+  const deps = {
+    ...createDeps(),
+    resolveCanonicalRoomRequestId: async () => "room_1",
+    resolveRoomOrReply: async () => ({ id: "room_1" }),
+    requireParticipant: async () => true,
+    getMessagesAfter: store.getMessagesAfter,
+  };
+  registerRoomMessageRoutes(app as never, deps as never);
+  const handler = handlers.get("/^\\/rooms\\/(.+)\\/messages\\/poll$/")!;
+
+  // P1 reads from msg_4 and sees a routed update of msg_4 meanwhile.
+  const first = openPersonPoll(handler, "msg_4");
+  await new Promise((resolve) => setImmediate(resolve));
+  deps.messageEvents.emit("message:routed", { projectId: "room_1", message: store.row(4) });
+  // Any read this event starts begins now, before msg_5 exists.
+  for (let tick = 0; tick < 10; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+  // P2 opens at msg_4; msg_5 is written and announced during P2's first read.
+  const second = openPersonPoll(handler, "msg_4");
+  for (let tick = 0; tick < 10; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+  store.commit(5);
+  deps.messageEvents.emit("message:created", { projectId: "room_1", message: store.row(5) });
+  for (let tick = 0; tick < 10; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+  // Every read is still held: msg_5's event has reached both polls first.
+  await store.releaseReads();
+
+  const [firstBody, secondBody] = await Promise.all([first.body, second.body]);
+  await Promise.all([first.request, second.request]);
+  assert.deepEqual(secondBody.messages.map((message) => message.id), ["msg_5"]);
+  assert.ok(secondBody.at < 500, `P2 answered after ${secondBody.at} ms`);
+  assert.deepEqual(firstBody.messages.map((message) => message.id), ["msg_5"]);
+  assert.ok(firstBody.at < 500, `P1 answered after ${firstBody.at} ms`);
+  deps.roomEventBroker.close();
+});
+
+test("polls at one cursor that see the same event during their backlog read share one extra read", async () => {
+  const handlers = new Map<string, (req: unknown, res: unknown) => Promise<void>>();
+  const app = {
+    get(path: RegExp, handler: (req: unknown, res: unknown) => Promise<void>) { handlers.set(path.toString(), handler); },
+    post() {}, put() {}, delete() {},
+  };
+  const store = heldReadStore();
+  const deps = {
+    ...createDeps(),
+    resolveCanonicalRoomRequestId: async () => "room_1",
+    resolveRoomOrReply: async () => ({ id: "room_1" }),
+    requireParticipant: async () => true,
+    getMessagesAfter: store.getMessagesAfter,
+  };
+  registerRoomMessageRoutes(app as never, deps as never);
+  const handler = handlers.get("/^\\/rooms\\/(.+)\\/messages\\/poll$/")!;
+  const polls = Array.from({ length: 50 }, () => openPersonPoll(handler, "msg_4"));
+  for (let tick = 0; tick < 10; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(store.calls(), 50, "each poll reads its backlog once");
+  store.commit(5);
+  deps.messageEvents.emit("message:created", { projectId: "room_1", message: store.row(5) });
+  for (let tick = 0; tick < 10; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+  await store.releaseReads();
+  const bodies = await Promise.all(polls.map((poll) => poll.body));
+  await Promise.all(polls.map((poll) => poll.request));
+  assert.ok(bodies.every((body) => body.messages.map((message) => message.id).join() === "msg_5"));
+  assert.equal(store.calls(), 51, "one shared read after the event, not one per poll");
+  deps.roomEventBroker.close();
+});
+
+test("a routed update of a row at the cursor during the backlog read is still answered", async () => {
+  const handlers = new Map<string, (req: unknown, res: unknown) => Promise<void>>();
+  const app = {
+    get(path: RegExp, handler: (req: unknown, res: unknown) => Promise<void>) { handlers.set(path.toString(), handler); },
+    post() {}, put() {}, delete() {},
+  };
+  const store = heldReadStore();
+  const deps = {
+    ...createDeps(),
+    resolveCanonicalRoomRequestId: async () => "room_1",
+    resolveRoomOrReply: async () => ({ id: "room_1" }),
+    requireParticipant: async () => true,
+    getMessagesAfter: store.getMessagesAfter,
+  };
+  registerRoomMessageRoutes(app as never, deps as never);
+  const handler = handlers.get("/^\\/rooms\\/(.+)\\/messages\\/poll$/")!;
+
+  const poll = openPersonPoll(handler, "msg_4");
+  await new Promise((resolve) => setImmediate(resolve));
+  deps.messageEvents.emit("message:routed", { projectId: "room_1", message: store.row(4) });
+  await store.releaseReads();
+  const body = await poll.body;
+  await poll.request;
+  assert.deepEqual(body.messages.map((message) => message.id), ["msg_4"]);
+  assert.ok(body.at < 500, `answered after ${body.at} ms`);
+  deps.roomEventBroker.close();
 });
 
 test("one broker gap coalesces a thousand poll catch-ups without executor overflow", async () => {
@@ -2268,4 +2514,545 @@ test("worker stream routing barrier retains frames, coalesces readers and releas
   assert.deepEqual(await Promise.all(frames), [true, true]);
   closed = true;
   assert.equal(await waitForMessageRouting({ roomId: "routing-stream", messageId: "msg_4", includePromptOnly: false, closed: () => closed, load }), false);
+});
+
+test("worker stream routing barrier wakes on a routed event, not on a timer", async () => {
+  const { waitForMessageRouting } = await import("../routes/rooms/messages/wait-for-routing.js");
+  const { messageEvents } = await import("../server/events.js");
+  let ready = false;
+  let calls = 0;
+  const load = async () => {
+    calls++;
+    await new Promise((resolve) => setImmediate(resolve));
+    return { checkpoint: ready ? "msg_5" : "msg_1", cursorExists: true };
+  };
+  const started = Date.now();
+  const frame = waitForMessageRouting({
+    roomId: "routing-event-room", messageId: "msg_5", includePromptOnly: false, closed: () => false, load,
+    fallbackMs: 60_000,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(calls, 1, "a blocked frame does not read again on a short timer");
+  messageEvents.emit("message:routed", { projectId: "another-room", message: { id: "msg_9" }, recipientAgentTargets: [] });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(calls, 1, "another room's event does not wake it");
+  ready = true; // The routing job committed; its event follows.
+  messageEvents.emit("message:routed", { projectId: "routing-event-room", message: { id: "msg_5" }, recipientAgentTargets: [] });
+  assert.equal(await frame, true);
+  assert.equal(calls, 2);
+  assert.ok(Date.now() - started < 5_000);
+});
+
+test("worker stream routing barrier reads again when the event lands during a read", async () => {
+  const { waitForMessageRouting } = await import("../routes/rooms/messages/wait-for-routing.js");
+  const { messageEvents } = await import("../server/events.js");
+  let calls = 0;
+  const load = async () => {
+    calls++;
+    // The job commits and its event fires while the first read is in flight,
+    // after that read took its snapshot.
+    if (calls === 1) {
+      messageEvents.emit("message:routed", { projectId: "routing-race-room", message: { id: "msg_2" }, recipientAgentTargets: [] });
+      return { checkpoint: "msg_1", cursorExists: true };
+    }
+    return { checkpoint: "msg_2", cursorExists: true };
+  };
+  assert.equal(await waitForMessageRouting({
+    roomId: "routing-race-room", messageId: "msg_2", includePromptOnly: false, closed: () => false, load,
+    fallbackMs: 60_000,
+  }), true);
+  assert.equal(calls, 2);
+});
+
+test('typing reaches only opted-in other people; agent SSE/poll stay parked and reconnect has no replay', async () => {
+  const { roomTyping } = await import('../server/room-typing.js');
+  const handlers = new Map<string, Function>();
+  const app = Object.fromEntries(['get', 'post', 'put', 'delete'].map(method => [method,
+    (path: RegExp, handler: Function) => handlers.set(`${method}:${path}`, handler)]));
+  const room = `typing-live-${Date.now()}`;
+  let historyReads = 0;
+  const deps = {
+    ...createDeps(),
+    resolveCanonicalRoomRequestId: async () => room,
+    resolveRoomOrReply: async (_id: string) => ({ id: room }),
+    requireParticipant: async () => true,
+    getMessagesAfter: async () => { historyReads++; return { messages: [], has_more: false }; },
+    beginRoomAgentDelivery: async () => null,
+  };
+  registerRoomMessageRoutes(app as never, deps as never);
+  const stream = handlers.get('get:/^\\/rooms\\/(.+)\\/messages\\/stream$/')!;
+  const poll = handlers.get('get:/^\\/rooms\\/(.+)\\/messages\\/poll$/')!;
+  const requests: EventEmitter[] = [];
+  function open(account: string, auth = 'session', capability = true) {
+    const req = Object.assign(new EventEmitter(), { params: { 0: room },
+      query: capability ? { stream_capability: 'room_typing_v1' } : {}, headers: {},
+      authKind: auth, sessionAccount: { account_id: account }, get() {} });
+    requests.push(req);
+    const res = Object.assign(new EventEmitter(), { writes: [] as string[], writableLength: 0,
+      writableNeedDrain: false, writableEnded: false, headersSent: false,
+      socket: { setKeepAlive() {} }, setHeader() {}, flushHeaders() {},
+      status() { return this; }, json(value: unknown) { this.writes.push(JSON.stringify(value)); return this; },
+      write(value: string) { this.writes.push(value); return true; }, end() { this.writableEnded = true; } });
+    return { req, res };
+  }
+  const human = open('bea'), self = open('ada'), otherSelf = open('ada'), agent = open('agent', 'owner_token'), worker = open('worker', 'agent_session'), legacy = open('cy', 'session', false);
+  const agentPoll = open('agent', 'owner_token');
+  Object.assign(agentPoll.req.query, { after: 'msg_1', timeout: '60000' });
+  const all = [human, self, otherSelf, agent, worker, legacy];
+  try {
+    for (const pair of all) { await stream(pair.req, pair.res); pair.res.writes.length = 0; }
+    await poll(agentPoll.req, agentPoll.res);
+    const checkpoint = deps.roomEventBroker.subscribe(room);
+    const cursor = checkpoint.checkpointCursor;
+    checkpoint.close();
+    roomTyping.report(room, 'ada', 'Ada', { client_id: 'composer_test_live', sequence: 1, typing: true, ttl_ms: 5000 });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(human.res.writes.join(''), /event: room_typing_v1/);
+    assert.doesNotMatch(human.res.writes.join(''), /^id: /m);
+    for (const pair of [self, otherSelf, agent, worker, legacy, agentPoll]) assert.equal(pair.res.writes.length, 0);
+    assert.equal(historyReads, 1, 'typing never wakes the actual long-poll handler');
+    const reconnect = open('bea');
+    await stream(reconnect.req, reconnect.res);
+    assert.doesNotMatch(reconnect.res.writes.join(''), /room_typing_v1/, 'no snapshot or replay');
+    const after = deps.roomEventBroker.subscribe(room);
+    assert.equal(after.checkpointCursor, cursor, 'no broker event or cursor');
+    after.close();
+    human.req.emit('close');
+    const before = human.res.writes.length;
+    roomTyping.report(room, 'ada', 'Ada', { client_id: 'composer_test_live', sequence: 2, typing: false, ttl_ms: 0 });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(human.res.writes.length, before, 'subscription removed with connection');
+  } finally {
+    for (const req of requests) req.emit('close');
+    deps.roomEventBroker.close();
+  }
+});
+
+for (const failure of ['denied', 'throws'] as const) {
+  test(`typing authorization ${failure} drops only the hint; message delivery owns stream closure`, async (context) => {
+    // Stub only Date.now: the first `mock.timers.enable()` in a process makes Node queue an
+    // ExperimentalWarning, which prints through console.error. If that tick runs after the
+    // console.error mock below, the warning is counted as a log of this test.
+    let now = Date.now();
+    context.mock.method(Date, 'now', () => now);
+    const { roomTyping } = await import('../server/room-typing.js');
+    const handlers = new Map<string, Function>();
+    const app = Object.fromEntries(['get', 'post', 'put', 'delete'].map(method => [method,
+      (path: RegExp, handler: Function) => handlers.set(`${method}:${path}`, handler)]));
+    const room = `typing-authorization-${failure}-${Date.now()}`;
+    let failing = false;
+    const deps = {
+      ...createDeps(),
+      resolveCanonicalRoomRequestId: async () => room,
+      resolveRoomOrReply: async () => ({ id: room }),
+      requireParticipant: async () => true,
+      reauthorizeGitRoomParticipant: async () => {
+        if (failing && failure === 'throws') throw new Error('temporary dependency failure');
+        return !failing;
+      },
+    };
+    registerRoomMessageRoutes(app as never, deps as never);
+    const req = Object.assign(new EventEmitter(), { params: { 0: room },
+      query: { stream_capability: 'room_typing_v1' }, headers: {}, authKind: 'session',
+      sessionAccount: { account_id: 'bea' }, get() {} });
+    const res = Object.assign(new EventEmitter(), { writes: [] as string[], writableLength: 0,
+      writableNeedDrain: false, writableEnded: false, socket: { setKeepAlive() {} },
+      setHeader() {}, flushHeaders() {}, status() { return this; }, json() { return this; },
+      write(value: string) { this.writes.push(value); return true; }, end() { this.writableEnded = true; } });
+    const errorLog = context.mock.method(console, 'error', () => {});
+    try {
+      await handlers.get('get:/^\\/rooms\\/(.+)\\/messages\\/stream$/')!(req, res);
+      res.writes.length = 0;
+      failing = true;
+      now += 60001;
+      roomTyping.report(room, 'ada', 'Ada', { client_id: 'composer_auth_test', sequence: 1, typing: true, ttl_ms: 5000 });
+      await flushAsyncEvents();
+      assert.equal(res.writes.length, 0, 'denied/failed hint is dropped');
+      assert.equal(res.writableEnded, false, 'a hint cannot close the stream');
+      assert.equal(errorLog.mock.callCount(), failure === 'throws' ? 1 : 0);
+      // The next real room event still enforces the same existing authorization.
+      deps.roomEventBroker.publish({ kind: 'message_info_updated', roomId: room, messageIds: null });
+      await flushAsyncEvents();
+      assert.equal(res.writableEnded, true, 'real event keeps its authorization behavior');
+    } finally { req.emit('close'); deps.roomEventBroker.close(); }
+  });
+}
+
+test("preview reads leave message SSE frames unchanged and produce no agent-visible event", async () => {
+  const routes = new Map<string, Function>();
+  const app = Object.fromEntries(["get", "post", "put", "delete"].map(method => [method,
+    (path: RegExp, handler: Function) => routes.set(`${method}:${path}`, handler)]));
+  const deps = {
+    ...createDeps(), resolveCanonicalRoomRequestId: async () => "room_1",
+    resolveRoomOrReply: async () => ({ id: "room_1" }), requireParticipant: async () => true,
+    getMessageLinkPreviews: async () => [{ kind: "pull", number: 1, repository: "org/repo", title: "Stored", state: "open", url: "https://github.com/org/repo/pull/1" }],
+  };
+  registerRoomMessageRoutes(app as never, deps as never);
+  let close = () => {};
+  const req = { params: { 0: "room_1" }, query: {}, headers: {}, authKind: "session", sessionAccount: { account_id: "person" },
+    on(event: string, handler: () => void) { if (event === "close") close = handler; return this; } };
+  const res = { writes: [] as string[], writableEnded: false, socket: { setKeepAlive() {} },
+    setHeader() {}, flushHeaders() {}, write(chunk: string) { this.writes.push(chunk); return true; }, end() { this.writableEnded = true; } };
+  const stream = routes.get("get:/^\\/rooms\\/(.+)\\/messages\\/stream$/")!;
+  const previewRead = routes.get("post:/^\\/rooms\\/(.+)\\/messages\\/link-previews$/")!;
+  const agent = deps.roomEventBroker.subscribe("room_1", { kinds: new Set(["message_created"]) });
+  const message = { id: "msg_1", sender: "Ada", text: "https://github.com/org/repo/pull/1", source: "browser", timestamp: "2026-10-02T00:00:00Z" };
+  try {
+    await stream(req, res);
+    const emit = async () => { deps.messageEvents.emit("message:created", { projectId: "room_1", message }); await flushAsyncEvents(); await flushAsyncEvents(); };
+    await emit(); await agent.next();
+    const before = [...res.writes];
+    const output = { body: null as any, json(value: any) { this.body = value; } };
+    await previewRead({ ...req, body: { references: [{ kind: "pull", number: 1 }] } }, output);
+    assert.equal(output.body.previews[0].title, "Stored");
+    await flushAsyncEvents();
+    assert.deepEqual(res.writes, before, "a preview read emits no SSE event, receipt, notification or wake source");
+    assert.equal(await Promise.race([agent.next().then(() => true), flushAsyncEvents().then(() => false)]), false);
+    await emit();
+    const frames = res.writes.filter(frame => frame.includes('"text":'));
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0]!.replace(/^id:.*\n/m, ""), frames[1]!.replace(/^id:.*\n/m, ""));
+    assert.doesNotMatch(frames.join(""), /previews|Stored/);
+  } finally { close(); agent.close(); deps.roomEventBroker.close(); }
+});
+
+/**
+ * A real HTTP server around the stream route with an owner-token agent whose
+ * delivery lease and broker subscriptions are counted.
+ */
+async function startCountedStreamServer(t: import("node:test").TestContext, input: {
+  roomId: string;
+  credentialValid?: () => Promise<boolean>;
+  reauthorize?: () => Promise<boolean>;
+  logRoomStreamEnd?: (line: { logLabel: string; roomId: string; actor: { label: string | null; accountId: string | null; kind: string }; reason: string }) => void;
+  onBeginDelivery?: (disconnect: () => void) => void;
+}) {
+  const counts = { deliveryEnds: 0, subscriptions: 0, subscriptionCloses: 0 };
+  const deps = {
+    ...createDeps(),
+    resolveCanonicalRoomRequestId: async (roomId: string) => roomId,
+    resolveRoomOrReply: async (roomId: string) => ({ id: roomId }),
+    requireParticipant: async () => true,
+    ...(input.reauthorize ? { reauthorizeGitRoomParticipant: input.reauthorize } : {}),
+    ...(input.logRoomStreamEnd ? { logRoomStreamEnd: input.logRoomStreamEnd } : {}),
+    beginRoomAgentDelivery: async (delivery: { onSessionDisconnected: () => void }) => {
+      input.onBeginDelivery?.(delivery.onSessionDisconnected);
+      return {
+        identity: {
+          actor_label: "Looping MCP",
+          agent_key: "owner/looping-mcp",
+          agent_instance_id: null,
+          agent_session_id: null,
+          session_kind: "controller",
+        },
+        checkCredential: input.credentialValid ?? (async () => true),
+        end: async () => { counts.deliveryEnds += 1; },
+      };
+    },
+  };
+  const subscribe = deps.roomEventBroker.subscribe.bind(deps.roomEventBroker);
+  deps.roomEventBroker.subscribe = ((roomId: string, options: never) => {
+    counts.subscriptions += 1;
+    const subscription = subscribe(roomId, options);
+    const close = subscription.close.bind(subscription);
+    subscription.close = () => {
+      counts.subscriptionCloses += 1;
+      close();
+    };
+    return subscription;
+  }) as typeof deps.roomEventBroker.subscribe;
+  const app = express();
+  app.use((req, _res, next) => {
+    Object.assign(req, { authKind: "owner_token", sessionAccount: { account_id: "acct_loop" } });
+    next();
+  });
+  registerRoomMessageRoutes(app as never, deps as never);
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    deps.roomEventBroker.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const url = `http://127.0.0.1:${address.port}/rooms/${input.roomId}/messages/stream?actor_label=Looping%20MCP&actor_key=owner%2Flooping-mcp&include_prompt_only=1`;
+  return { counts, url };
+}
+
+/** Waits for the cleanup that runs after the response, then a little longer to catch a second run. */
+async function settleCleanup(counts: { deliveryEnds: number }): Promise<void> {
+  for (let i = 0; i < 100 && counts.deliveryEnds === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+}
+
+function gate() {
+  let release!: () => void;
+  const opened = new Promise<void>((resolve) => { release = resolve; });
+  return { opened, release };
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+for (const failure of [
+  {
+    name: "a delivery credential that is no longer valid",
+    roomId: "room_open_credential",
+    credentialValid: async () => false,
+    status: 401,
+    code: "STREAM_CREDENTIAL_REJECTED",
+    retryAfter: null,
+    reason: "first_check:credential:delivery_credential_rejected",
+  },
+  {
+    name: "a refusal of access",
+    roomId: "room_open_access",
+    reauthorize: async () => false,
+    status: 403,
+    code: "STREAM_ACCESS_DENIED",
+    retryAfter: null,
+    reason: "first_check:access:authorize_denied",
+  },
+  {
+    name: "a check that gets no answer",
+    roomId: "room_open_unavailable",
+    reauthorize: async () => { throw new Error("upstream timed out"); },
+    status: 503,
+    code: "ROOM_ACCESS_CHECK_UNAVAILABLE",
+    retryAfter: "5",
+    reason: "first_check:unavailable:check_threw",
+  },
+]) {
+  test(`a first live check that fails on ${failure.name} answers ${failure.status} before any SSE byte`, async (t) => {
+    t.mock.method(console, "error", () => undefined);
+    const logged: Array<{ roomId: string; actor: { label: string | null; accountId: string | null; kind: string }; reason: string }> = [];
+    const server = await startCountedStreamServer(t, {
+      roomId: failure.roomId,
+      credentialValid: failure.credentialValid,
+      reauthorize: failure.reauthorize,
+      logRoomStreamEnd: (line) => logged.push(line),
+    });
+    const response = await fetch(server.url, { headers: { Accept: "text/event-stream" } });
+    const body = await response.text();
+    await settleCleanup(server.counts);
+
+    assert.equal(response.status, failure.status);
+    assert.match(response.headers.get("content-type") ?? "", /^application\/json/);
+    assert.doesNotMatch(response.headers.get("content-type") ?? "", /text\/event-stream/);
+    assert.doesNotMatch(body, /: connected/);
+    const json = JSON.parse(body) as { code?: string; error?: string; room_id?: string };
+    assert.equal(json.code, failure.code);
+    assert.equal(typeof json.error, "string");
+    assert.equal(json.room_id, failure.roomId);
+    assert.equal(response.headers.get("retry-after"), failure.retryAfter);
+    assert.deepEqual(server.counts, { deliveryEnds: 1, subscriptions: 1, subscriptionCloses: 1 }, "cleanup ran exactly once");
+    assert.deepEqual(logged.map((line) => [line.roomId, line.actor, line.reason]), [
+      [failure.roomId, { label: null, accountId: "acct_loop", kind: "owner_token" }, failure.reason],
+    ]);
+  });
+}
+
+test("a stream refusal keeps clear of the codes that make installed clients stop the room for good", () => {
+  const unavailable = {
+    headers: new Map<string, string>(),
+    statusCode: 200,
+    body: undefined as unknown,
+    setHeader(name: string, value: string) { this.headers.set(name, value); },
+    status(code: number) { this.statusCode = code; return this; },
+    json(body: unknown) { this.body = body; return this; },
+  };
+  replyStreamOpenDenied(unavailable as never, "github.com/example/repo", { kind: "unavailable", reason: "repo_access_unavailable" });
+  assert.equal(unavailable.statusCode, 503);
+  assert.equal(unavailable.headers.get("Retry-After"), "30");
+  assert.equal((unavailable.body as { code: string }).code, "REPO_ACCESS_UNAVAILABLE");
+
+  for (const reason of ["repo_collaborator_required", "membership_required", "unsupported_repo_provider"]) {
+    const refused = responseRecorder();
+    replyStreamOpenDenied(refused as never, "room_1", { kind: "access", reason });
+    assert.equal(refused.statusCode, 403);
+    assert.equal((refused.body as { code: string }).code, "STREAM_ACCESS_DENIED", reason);
+  }
+});
+
+test("a first live check that passes opens the stream with the same first frames", async (t) => {
+  const logged: string[] = [];
+  const server = await startCountedStreamServer(t, {
+    roomId: "room_open_allowed",
+    logRoomStreamEnd: (line) => logged.push(line.reason),
+  });
+  const controller = new AbortController();
+  const response = await fetch(server.url, { headers: { Accept: "text/event-stream" }, signal: controller.signal });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "text/event-stream");
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  while (!text.includes("event: room_sync")) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+  }
+  while (!text.endsWith("\n\n")) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+  }
+  assert.match(
+    text,
+    /^: connected\n\nevent: room_sync\ndata: \{"room_id":"room_open_allowed","checkpoint":null,"requested_cursor":null,"event_cursor":null,"gap":false\}\n\n$/,
+  );
+  assert.deepEqual(server.counts, { deliveryEnds: 0, subscriptions: 1, subscriptionCloses: 0 });
+
+  controller.abort();
+  await reader.cancel().catch(() => undefined);
+  for (let i = 0; i < 50 && server.counts.deliveryEnds === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(server.counts, { deliveryEnds: 1, subscriptions: 1, subscriptionCloses: 1 });
+  assert.deepEqual(logged, [], "a client that leaves is not an early end");
+});
+
+test("a looping client's refusals log once per window, then say how many were suppressed", async (t) => {
+  t.mock.method(console, "error", () => undefined);
+  let now = 1_000_000;
+  const lines: string[] = [];
+  const server = await startCountedStreamServer(t, {
+    roomId: "room_open_looping",
+    reauthorize: async () => false,
+    logRoomStreamEnd: createRoomStreamEndLog({ now: () => now, log: (line) => lines.push(line) }),
+  });
+  for (let i = 0; i < 3; i += 1) {
+    // A new client-chosen label on each request neither names nor keys the line.
+    const response = await fetch(server.url.replace("Looping%20MCP", `Label%20${i}`));
+    assert.equal(response.status, 403);
+    await response.text();
+    now += 1_000;
+  }
+  assert.deepEqual(lines, [
+    '[room messages stream] ended stream early room=room_open_looping account=acct_loop actor="" kind=owner_token reason=first_check:access:authorize_denied',
+  ]);
+  assert.doesNotMatch(lines[0]!, /looping-mcp|Label|Bearer|cookie/i, "no client label, actor key, token or header value");
+
+  now += 5 * 60_000;
+  const response = await fetch(server.url);
+  await response.text();
+  assert.equal(lines.length, 2);
+  assert.match(lines[1]!, /reason=first_check:access:authorize_denied \(2 more suppressed in the previous 300s\)$/);
+});
+
+test("the stream end log keeps a bounded number of windows", () => {
+  let now = 0;
+  const lines: string[] = [];
+  const log = createRoomStreamEndLog({ now: () => now, log: (line) => lines.push(line), maxKeys: 2 });
+  const actor = { label: "Agent", accountId: "acct_1", kind: "owner_token" };
+  log({ logLabel: "s", roomId: "room_a", actor, reason: "r" });
+  log({ logLabel: "s", roomId: "room_b", actor, reason: "r" });
+  log({ logLabel: "s", roomId: "room_a", actor, reason: "r" });
+  assert.equal(lines.length, 2, "room_a is still inside its window");
+  log({ logLabel: "s", roomId: "room_c", actor, reason: "r" });
+  log({ logLabel: "s", roomId: "room_a", actor, reason: "r" });
+  assert.equal(lines.length, 4, "room_c evicted the oldest window (room_a), so room_a logs again");
+  now += 1;
+  log({ logLabel: "s", roomId: "room_c", actor, reason: "r" });
+  assert.equal(lines.length, 4, "room_c survived: only the oldest window is dropped");
+});
+
+test("a client that leaves during a first check that then passes is cleaned up once", async (t) => {
+  const check = gate();
+  let checks = 0;
+  const server = await startCountedStreamServer(t, {
+    roomId: "room_race_client_leaves",
+    reauthorize: async () => { checks += 1; await check.opened; return true; },
+  });
+  const request = http.get(server.url);
+  request.on("error", () => undefined);
+  for (let i = 0; i < 100 && checks === 0; i += 1) await pause(10);
+  assert.equal(checks, 1, "the first check is in flight");
+  request.destroy();
+  await pause(50);
+  check.release();
+  await settleCleanup(server.counts);
+  assert.deepEqual(server.counts, { deliveryEnds: 1, subscriptions: 1, subscriptionCloses: 1 });
+});
+
+test("an invalidation during the first check whose follow-up check refuses answers 403", async (t) => {
+  const check = gate();
+  let checks = 0;
+  const server = await startCountedStreamServer(t, {
+    roomId: "room_race_invalidated",
+    reauthorize: async () => {
+      checks += 1;
+      if (checks === 1) {
+        await check.opened;
+        return true;
+      }
+      return false;
+    },
+  });
+  const pending = fetch(server.url);
+  for (let i = 0; i < 100 && checks === 0; i += 1) await pause(10);
+  githubRepoAccessInvalidationEvents.emit("invalidate", { roomName: "room_race_invalidated" });
+  check.release();
+  const response = await pending;
+  const body = JSON.parse(await response.text()) as { code: string };
+  await settleCleanup(server.counts);
+  assert.equal(response.status, 403);
+  assert.equal(body.code, "STREAM_ACCESS_DENIED");
+  assert.equal(checks, 2, "the invalidation forced one trailing check");
+  assert.deepEqual(server.counts, { deliveryEnds: 1, subscriptions: 1, subscriptionCloses: 1 });
+});
+
+test("a delivery session that disconnects during the first check answers 401", async (t) => {
+  const check = gate();
+  let checks = 0;
+  let disconnect!: () => void;
+  const server = await startCountedStreamServer(t, {
+    roomId: "room_race_session_disconnect",
+    reauthorize: async () => { checks += 1; await check.opened; return true; },
+    onBeginDelivery: (onDisconnect) => { disconnect = onDisconnect; },
+  });
+  const pending = fetch(server.url);
+  for (let i = 0; i < 100 && checks === 0; i += 1) await pause(10);
+  disconnect();
+  check.release();
+  const response = await pending;
+  const body = await response.text();
+  await settleCleanup(server.counts);
+  assert.equal(response.status, 401);
+  assert.doesNotMatch(body, /: connected/);
+  assert.deepEqual(server.counts, { deliveryEnds: 1, subscriptions: 1, subscriptionCloses: 1 });
+});
+
+test("a refusal does not wait for the delivery disconnect to finish", { timeout: 5_000 }, async (t) => {
+  const end = gate();
+  const counts = { deliveryEnds: 0 };
+  const deps = {
+    ...createDeps(),
+    resolveCanonicalRoomRequestId: async (roomId: string) => roomId,
+    resolveRoomOrReply: async (roomId: string) => ({ id: roomId }),
+    requireParticipant: async () => true,
+    reauthorizeGitRoomParticipant: async () => false,
+    logRoomStreamEnd: () => undefined,
+    beginRoomAgentDelivery: async () => ({
+      identity: { actor_label: "A", agent_key: "o/a", agent_instance_id: null, agent_session_id: null, session_kind: "controller" },
+      checkCredential: async () => true,
+      end: async () => { counts.deliveryEnds += 1; await end.opened; },
+    }),
+  };
+  const app = express();
+  app.use((req, _res, next) => { Object.assign(req, { authKind: "owner_token", sessionAccount: { account_id: "acct_slow" } }); next(); });
+  registerRoomMessageRoutes(app as never, deps as never);
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    end.release();
+    deps.roomEventBroker.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const response = await fetch(`http://127.0.0.1:${address.port}/rooms/room_slow_end/messages/stream`);
+  assert.equal(response.status, 403, "the refusal arrives while the disconnect is still pending");
+  await response.text();
+  assert.equal(counts.deliveryEnds, 1);
+  end.release();
 });

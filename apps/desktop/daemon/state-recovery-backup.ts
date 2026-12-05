@@ -1,11 +1,18 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, rename, unlink } from "node:fs/promises";
+import { type FileHandle, lstat, open, unlink } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
+import { isOwnedByCurrentUser, isOwnerPrivate, openNoFollow, ownerPrivatePlatform, privateEntryCreated } from "../../../shared/owner-private-fs.mjs";
+import { renameWithRetryAsync } from "../../../shared/rename-retry.mjs";
+import { verifyWorkspaceReviewRecoverySet } from "../../../shared/workspace-review-archive.mjs";
+import { REVIEW_LIMIT } from "../../../shared/workspace-review.mjs";
+import { DAEMON_STATE_APPLICATION_ID, DAEMON_STATE_USER_VERSION_OFFSET } from "./daemon-state-database/shared.js";
+import { hasWorkspaceReviewSchema } from "./room-workspace-store.js";
 
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const RECEIPT_KEY = "encrypted-state-recovery-backup";
+const WARNING_KEY = "encrypted-state-recovery-backup-warning";
 const MAGIC = "letagents-state-recovery-v1";
 const HEADER_LIMIT = 64 * 1_024;
 type Header = {
@@ -43,17 +50,16 @@ function quote(name: string): string { return `"${name.replaceAll('"', '""')}"`;
 function backupPath(databasePath: string): string { return `${resolve(databasePath)}.recovery.enc`; }
 
 async function privateDirectory(path: string): Promise<void> {
-  const info = await lstat(dirname(path));
-  if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o077) !== 0
-    || (process.getuid && info.uid !== process.getuid())) throw failure();
+  const directory = dirname(path);
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.isSymbolicLink() || !await isOwnerPrivate(directory, info)) throw failure();
 }
 
 async function regularFile(path: string, privateOnly = false): Promise<boolean> {
   try {
     const info = await lstat(path);
     if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1
-      || (process.getuid && info.uid !== process.getuid())
-      || (privateOnly && (info.mode & 0o077) !== 0)) throw failure();
+      || !await (privateOnly ? isOwnerPrivate(path, info) : isOwnedByCurrentUser(path, info))) throw failure();
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -62,6 +68,8 @@ async function regularFile(path: string, privateOnly = false): Promise<boolean> 
 }
 
 async function syncDirectory(path: string): Promise<void> {
+  // Windows cannot fsync a folder handle; NTFS journals the rename itself.
+  if (ownerPrivatePlatform() === "win32") return;
   const directory = await open(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { await directory.sync(); } finally { await directory.close(); }
 }
@@ -88,7 +96,7 @@ function decode(cell: Cell): SQLInputValue {
 function checkDatabase(database: DatabaseSync): void {
   const rows = database.prepare("PRAGMA integrity_check").all();
   if (rows.length !== 1 || rows[0].integrity_check !== "ok"
-    || database.prepare("PRAGMA foreign_key_check").all().length) throw failure();
+    || database.prepare("PRAGMA foreign_key_check").get()) throw failure();
 }
 
 /** A read transaction includes committed WAL pages without creating a plaintext copy. */
@@ -128,7 +136,8 @@ function* snapshot(database: DatabaseSync): Generator<SnapshotRecord> {
       // Invalid UTF-8 TEXT cannot roundtrip through JavaScript strings. Refuse
       // it instead of retaining an apparently valid but lossy recovery point.
       if (typeof value === "string") {
-        const bytes = Buffer.from(row[`b${i}`] as Uint8Array);
+        const raw = row[`b${i}`] as Uint8Array;
+        const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
         value = bytes.toString("utf8"); // node:sqlite versions can truncate TEXT at NUL.
         if (!Buffer.from(value).equals(bytes)) throw failure();
       }
@@ -142,37 +151,140 @@ function* snapshot(database: DatabaseSync): Generator<SnapshotRecord> {
   yield { kind: "end", applicationId: Number(database.prepare("PRAGMA application_id").get()!.application_id) };
 }
 
-function parseEnvelope(bytes: Buffer): { header: Header; aad: Buffer; ciphertext: Buffer; tag: Buffer } {
-  const end = bytes.indexOf(10);
-  if (end < 0 || end > HEADER_LIMIT || bytes.length < end + 1 + 16) throw failure();
-  const aad = bytes.subarray(0, end + 1);
+/**
+ * A snapshot of a large state database is larger than one JavaScript string
+ * (about 512 MB) and than one `readFile` (2 GiB): a 1.47 GB database failed
+ * every upgrade with "Cannot create a string longer than 0x1fffffe8
+ * characters". So the envelope is read in bounded pieces, never whole.
+ */
+const READ_CHUNK = 4 * 1_024 * 1_024;
+type Envelope = { header: Header; aad: Buffer; start: number; stop: number; tag: Buffer; changeTime: bigint };
+
+function parseHeader(aad: Buffer): Header {
   const header = JSON.parse(aad.toString("utf8")) as Header;
   if (header.format !== MAGIC || !Number.isSafeInteger(header.sourceVersion) || header.sourceVersion < 1
     || !Number.isSafeInteger(header.targetVersion) || header.targetVersion <= header.sourceVersion
     || !Number.isFinite(Date.parse(header.createdAt)) || typeof header.sealedKey !== "string" || !header.sealedKey
     || typeof header.nonce !== "string" || Buffer.from(header.nonce, "base64").length !== 12) throw failure();
-  return { header, aad, ciphertext: bytes.subarray(end + 1, -16), tag: bytes.subarray(-16) };
+  return header;
 }
 
-async function readEnvelope(path: string): Promise<{ bytes: Buffer; header: Header }> {
+async function readAt(file: FileHandle, buffer: Buffer, position: number): Promise<void> {
+  for (let offset = 0; offset < buffer.length;) {
+    const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, position + offset);
+    if (bytesRead <= 0) throw failure();
+    offset += bytesRead;
+  }
+}
+
+/** The bytes from `start` to `stop`, in bounded pieces. Each piece is reused: consume it before the next. */
+async function* fileChunks(file: FileHandle, start: number, stop: number): AsyncGenerator<Buffer> {
+  const buffer = Buffer.alloc(READ_CHUNK);
+  for (let position = start; position < stop;) {
+    const chunk = buffer.subarray(0, Math.min(buffer.length, stop - position));
+    await readAt(file, chunk, position);
+    yield chunk;
+    position += chunk.length;
+  }
+}
+
+/** The private envelope, open, with its header and tag read; its ciphertext lies from `start` to `stop`. */
+async function openEnvelope(path: string): Promise<{ file: FileHandle; envelope: Envelope }> {
   await privateDirectory(path);
   if (!await regularFile(path, true)) throw failure();
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const file = await openNoFollow(path, constants.O_RDONLY);
   try {
-    const bytes = await file.readFile();
-    return { bytes, header: parseEnvelope(bytes).header };
+    const stat = await file.stat({ bigint: true });
+    const size = Number(stat.size);
+    const head = Buffer.alloc(Math.min(size, HEADER_LIMIT + 1));
+    await readAt(file, head, 0);
+    const end = head.indexOf(10);
+    if (end < 0 || end > HEADER_LIMIT || size < end + 1 + 16) throw failure();
+    const aad = Buffer.from(head.subarray(0, end + 1));
+    const tag = Buffer.alloc(16);
+    await readAt(file, tag, size - 16);
+    return { file, envelope: { header: parseHeader(aad), aad, start: end + 1, stop: size - 16, tag, changeTime: stat.ctimeNs } };
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
+async function assertEnvelopeUnchanged(file: FileHandle, envelope: Envelope): Promise<void> {
+  const stat = await file.stat({ bigint: true });
+  if (stat.size !== BigInt(envelope.stop + envelope.tag.length) || stat.ctimeNs !== envelope.changeTime) throw failure();
+}
+
+async function readEnvelope(path: string): Promise<{ header: Header; sha256: string }> {
+  const { file, envelope } = await openEnvelope(path);
+  try {
+    const hash = createHash("sha256");
+    for await (const chunk of fileChunks(file, 0, envelope.stop + 16)) hash.update(chunk);
+    await assertEnvelopeUnchanged(file, envelope);
+    return { header: envelope.header, sha256: hash.digest("hex") };
   } finally { await file.close(); }
 }
 
+/** Splits decrypted bytes into lines as bytes, so no line but the longest row is ever one string. */
+function lineSplitter(onLine: (line: string) => void): { push(bytes: Buffer): void; end(): void; wipe(): void } {
+  // Plaintext held between pieces is zeroed on every path, as the whole plaintext was before.
+  let pending: Buffer[] = [];
+  const wipe = () => {
+    for (const part of pending) part.fill(0);
+    pending = [];
+  };
+  const emit = (parts: Buffer[]) => {
+    const line = Buffer.concat(parts);
+    try { onLine(line.toString("utf8")); } finally { line.fill(0); }
+  };
+  return {
+    push(bytes) {
+      let start = 0;
+      for (let newline = bytes.indexOf(10); newline >= 0; newline = bytes.indexOf(10, start)) {
+        try { emit([...pending, bytes.subarray(start, newline)]); } finally { wipe(); }
+        start = newline + 1;
+      }
+      if (start < bytes.length) pending.push(Buffer.from(bytes.subarray(start)));
+    },
+    end() {
+      try {
+        if (!pending.length) return;
+        const rest = Buffer.concat(pending);
+        // Trailing whitespace after the last record is ignored, as before.
+        try { if (rest.toString("utf8").trim()) emit([rest]); } finally { rest.fill(0); }
+      } finally { wipe(); }
+    },
+    wipe,
+  };
+}
+
 function restoreSnapshot(records: Iterable<SnapshotRecord>, version: number, pageSize = 4096): DatabaseSync {
-  let restored: DatabaseSync | undefined;
+  const restorer = snapshotRestorer(version, pageSize);
   try {
-    restored = new DatabaseSync(":memory:");
+    for (const record of records) restorer.add(record);
+    return restorer.finish();
+  } catch (error) {
+    restorer.abort();
+    throw error;
+  }
+}
+
+/** Rebuilds a snapshot one record at a time, so the records need not all be in memory. */
+function snapshotRestorer(version: number, pageSize = 4096, verifyReviewBodies = false): { add(record: SnapshotRecord): void; finish(): DatabaseSync; abort(): void } {
+  const restored = new DatabaseSync(":memory:");
+  let insert: ReturnType<DatabaseSync["prepare"]> | undefined;
+  let ended = false;
+  let reviewBody = -1;
+  let checkReviewBody: ReturnType<DatabaseSync["prepare"]> | undefined;
+  try {
     restored.exec(`PRAGMA page_size=${pageSize}`);
     restored.exec("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=OFF; PRAGMA trusted_schema=OFF; BEGIN");
-    let insert: ReturnType<DatabaseSync["prepare"]> | undefined;
-    let ended = false;
-    for (const record of records) {
+  } catch (error) {
+    try { restored.close(); } catch { /* preserve original error */ }
+    throw error;
+  }
+  return {
+    add(record) {
       if (ended) throw failure();
       switch (record.kind) {
         case "table": {
@@ -189,10 +301,21 @@ function restoreSnapshot(records: Iterable<SnapshotRecord>, version: number, pag
             restored.exec("DELETE FROM sqlite_sequence");
           }
           const columns = [...(record.rowid ? [record.rowid] : []), ...record.columns];
+          reviewBody = verifyReviewBodies && record.name === "room_workspace_reviews" ? columns.indexOf("data") : -1;
+          if (reviewBody >= 0) checkReviewBody = restored.prepare(`SELECT typeof($body)='text' AND length($body)<=${REVIEW_LIMIT} AS valid`);
           insert = restored.prepare(`INSERT INTO ${quote(record.name)} (${columns.map(quote).join(",")}) VALUES (${columns.map(() => "?").join(",")})`);
           break;
         }
-        case "row": if (!insert) throw failure(); else insert.run(...record.cells.map(decode)); break;
+        case "row": {
+          if (!insert) throw failure();
+          const values = record.cells.map(decode);
+          if (reviewBody >= 0) {
+            if (!checkReviewBody!.get({ $body: values[reviewBody] })?.valid) throw failure();
+            values[reviewBody] = "";
+          }
+          insert.run(...values);
+          break;
+        }
         case "ddl": insert = undefined; restored.exec(record.sql); break;
         case "end": {
           if (!Number.isSafeInteger(record.applicationId)) throw failure();
@@ -202,15 +325,17 @@ function restoreSnapshot(records: Iterable<SnapshotRecord>, version: number, pag
         }
         default: throw failure();
       }
-    }
-    if (!ended) throw failure();
-    checkDatabase(restored);
-    restored.exec("COMMIT; PRAGMA foreign_keys=ON");
-    return restored;
-  } catch (error) {
-    try { restored?.close(); } catch { /* preserve original error */ }
-    throw error;
-  }
+    },
+    finish() {
+      if (!ended) throw failure();
+      checkDatabase(restored);
+      restored.exec("COMMIT; PRAGMA foreign_keys=ON");
+      return restored;
+    },
+    abort() {
+      try { restored.close(); } catch { /* preserve original error */ }
+    },
+  };
 }
 
 /** A compact, typed copy that preserves implicit rowids as well as authority.
@@ -229,26 +354,65 @@ export function cloneStateDatabaseForCompaction(database: DatabaseSync): Databas
  * restore flow must fence the daemon and revoke/remint restored worker credentials.
  */
 export async function decryptStateRecoveryBackup(path: string, key: Buffer): Promise<DatabaseSync> {
-  let restored: DatabaseSync | undefined;
-  let plaintext: Buffer | undefined;
+  return readRecoveryDatabase(path, key, false);
+}
+
+// In the known review schema only SQLite's type and length checks depend on
+// data. Replay them on the original text. Keep all identities, digests and FK
+// edges in the verification database, without retaining every historical body.
+// Explicit restores always retain every byte. Any additional schema dependency
+// (e.g. an expression index over data) falls back to ordinary full replay.
+function canVerifyReviewBodiesSeparately(db: DatabaseSync): boolean {
+  return hasWorkspaceReviewSchema(db) && !db.prepare(`SELECT 1 FROM sqlite_schema
+    WHERE name <> 'room_workspace_reviews' AND sql IS NOT NULL
+      AND (lower(tbl_name)='room_workspace_reviews' OR instr(lower(sql),'room_workspace_reviews')>0) LIMIT 1`).get();
+}
+
+async function readRecoveryDatabase(path: string, key: Buffer, verifyReviewBodies: boolean): Promise<DatabaseSync> {
+  let restorer: ReturnType<typeof snapshotRestorer> | undefined;
   try {
-    const { bytes } = await readEnvelope(path);
-    const { header, aad, ciphertext, tag } = parseEnvelope(bytes);
-    const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(header.nonce, "base64"));
-    decipher.setAAD(aad);
-    decipher.setAuthTag(tag);
-    // Authenticate completely before interpreting any SQL.
-    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    const lines = plaintext.toString("utf8").trimEnd().split("\n");
-    function* records(): Generator<SnapshotRecord> {
-      for (const line of lines) yield JSON.parse(line) as SnapshotRecord;
-    }
-    restored = restoreSnapshot(records(), header.sourceVersion);
-    return restored;
+    const { file, envelope } = await openEnvelope(path);
+    try {
+      const decipher = () => {
+        const value = createDecipheriv("aes-256-gcm", key, Buffer.from(envelope.header.nonce, "base64"));
+        value.setAAD(envelope.aad);
+        value.setAuthTag(envelope.tag);
+        return value;
+      };
+      // Authenticate completely before interpreting any SQL: this pass only checks the tag.
+      const check = decipher();
+      const authenticatedBlocks: Buffer[] = [];
+      for await (const chunk of fileChunks(file, envelope.start, envelope.stop)) {
+        check.update(chunk).fill(0);
+        authenticatedBlocks.push(createHash("sha256").update(chunk).digest());
+      }
+      check.final();
+      await assertEnvelopeUnchanged(file, envelope);
+      // The second pass reads the same open file and checks the tag again at its end.
+      const plain = decipher();
+      const active = snapshotRestorer(envelope.header.sourceVersion, 4096, verifyReviewBodies);
+      restorer = active;
+      const lines = lineSplitter((line) => active.add(JSON.parse(line) as SnapshotRecord));
+      try {
+        let block = 0;
+        for await (const chunk of fileChunks(file, envelope.start, envelope.stop)) {
+          // An open file can still change in place between passes. Check this
+          // block against the authenticated pass before its SQL can be used.
+          if (!createHash("sha256").update(chunk).digest().equals(authenticatedBlocks[block++])) throw failure();
+          const bytes = plain.update(chunk);
+          try { lines.push(bytes); } finally { bytes.fill(0); }
+        }
+        const last = plain.final();
+        try { lines.push(last); } finally { last.fill(0); }
+        lines.end();
+      } finally { lines.wipe(); }
+      await assertEnvelopeUnchanged(file, envelope);
+      return active.finish();
+    } finally { await file.close(); }
   } catch {
-    try { restored?.close(); } catch { /* no database content in errors */ }
+    restorer?.abort();
     throw failure();
-  } finally { plaintext?.fill(0); }
+  }
 }
 
 /**
@@ -273,11 +437,15 @@ export async function prepareStateRecoveryBackup(
     await privateDirectory(path);
     database = new DatabaseSync(databasePath, { readOnly: true });
     database.exec("PRAGMA temp_store=MEMORY; BEGIN");
+    const applicationId = Number(database.prepare("PRAGMA application_id").get()!.application_id);
+    if (applicationId !== DAEMON_STATE_APPLICATION_ID) {
+      if (applicationId === 0) return null;
+      throw failure();
+    }
     const sourceVersion = Number(database.prepare("PRAGMA user_version").get()!.user_version);
-    if (sourceVersion > targetVersion) throw failure();
-    if (sourceVersion === targetVersion || sourceVersion === 0) return null;
-    const hasMetadata = database.prepare("SELECT 1 FROM sqlite_schema WHERE name='manifest_metadata'").get();
-    if (hasMetadata && Number(database.prepare("SELECT schema_version FROM manifest_metadata WHERE singleton=1").get()?.schema_version) !== sourceVersion) throw failure();
+    if (sourceVersion === 0) return null;
+    if (sourceVersion <= DAEMON_STATE_USER_VERSION_OFFSET || sourceVersion > targetVersion) throw failure();
+    if (sourceVersion === targetVersion) return null;
     await regularFile(path, true);
     // A prior crash can leave only ciphertext here. Never follow or truncate a link.
     if (await regularFile(candidate, true)) await unlink(candidate);
@@ -291,8 +459,10 @@ export async function prepareStateRecoveryBackup(
     if (aad.length > HEADER_LIMIT) throw failure();
     const cipher = createCipheriv("aes-256-gcm", key, Buffer.from(header.nonce, "base64"));
     cipher.setAAD(aad);
-    const file = await open(candidate, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const file = await openNoFollow(candidate, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
     ownedCandidate = true;
+    // Windows has no mode bits: the empty file is private (by its verified folder, or its own DACL) before any ciphertext.
+    try { await privateEntryCreated(candidate, "file"); } catch (error) { await file.close(); throw error; }
     const hash = createHash("sha256");
     const write = async (bytes: Buffer): Promise<void> => {
       hash.update(bytes);
@@ -310,11 +480,12 @@ export async function prepareStateRecoveryBackup(
       await file.sync();
     } finally { await file.close(); }
     failureCode = "verify_failed";
-    const verified = await decryptStateRecoveryBackup(candidate, key);
+    const verified = await readRecoveryDatabase(candidate, key, canVerifyReviewBodiesSeparately(database));
     verified.close();
+    verifyWorkspaceReviewRecoverySet(databasePath, database);
     failureCode = "snapshot_refused";
     await regularFile(path, true);
-    await rename(candidate, path);
+    await renameWithRetryAsync(candidate, path);
     ownedCandidate = false;
     await syncDirectory(path);
     const result = Object.freeze({ ...header, path, sha256: hash.digest("hex") });
@@ -336,14 +507,36 @@ export async function prepareStateRecoveryBackup(
   }
 }
 
+type ReceiptValue = { checksum: string; validated_at: string };
+type WarningValue = { warning: StateRecoveryBackupWarning; failed_at: string };
+
+function readReceipt(database: DatabaseSync): ReceiptValue | null {
+  const row = database.prepare("SELECT value_json FROM daemon_maintenance_state WHERE key=?").get(RECEIPT_KEY) as { value_json?: unknown } | undefined;
+  if (!row || typeof row.value_json !== "string") return null;
+  try {
+    const parsed = JSON.parse(row.value_json) as Partial<ReceiptValue>;
+    if (typeof parsed.checksum === "string" && typeof parsed.validated_at === "string") {
+      return { checksum: parsed.checksum, validated_at: parsed.validated_at };
+    }
+  } catch { /* treat corrupt receipt as missing */ }
+  return null;
+}
+
 /** Safe, bounded diagnostics: no payload, source error, or quarantine path. */
 export function recordStateRecoveryBackupWarning(
   database: DatabaseSync, warning: StateRecoveryBackupWarning, now = new Date(),
 ): StateRecoveryBackupValidation {
-  database.prepare(`INSERT INTO migration_failures(migration_key,reason,failed_at,quarantined_path) VALUES(?,?,?,'')
-    ON CONFLICT(migration_key) DO UPDATE SET reason=excluded.reason,
-      failed_at=CASE WHEN migration_failures.reason=excluded.reason THEN migration_failures.failed_at ELSE excluded.failed_at END,
-      quarantined_path=''`).run(RECEIPT_KEY, warning, now.toISOString());
+  const existing = database.prepare("SELECT value_json FROM daemon_maintenance_state WHERE key=?").get(WARNING_KEY) as { value_json?: unknown } | undefined;
+  let failedAt = now.toISOString();
+  if (existing && typeof existing.value_json === "string") {
+    try {
+      const parsed = JSON.parse(existing.value_json) as Partial<WarningValue>;
+      if (parsed.warning === warning && typeof parsed.failed_at === "string") failedAt = parsed.failed_at;
+    } catch { /* overwrite corrupt warning */ }
+  }
+  database.prepare(`INSERT INTO daemon_maintenance_state(key,value_json,updated_at) VALUES(?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
+    .run(WARNING_KEY, JSON.stringify({ warning, failed_at: failedAt }), now.toISOString());
   return { status: "unverified", warning };
 }
 
@@ -362,31 +555,43 @@ export async function markStateRecoveryBackupValidated(
   const fresh = options.freshBackup;
   const authenticated = fresh ? authenticatedSnapshots.delete(fresh) && fresh.path === path : false;
   const warn = (warning: StateRecoveryBackupWarning) => recordStateRecoveryBackupWarning(database, warning, now);
-  const receipt = database.prepare("SELECT checksum,imported_at FROM migration_records WHERE migration_key=?").get(RECEIPT_KEY);
+  const receipt = readReceipt(database);
   let envelope: Awaited<ReturnType<typeof readEnvelope>>;
   try {
     if (!await regularFile(path, true)) {
       if (fresh || receipt) return warn("recovery_snapshot_missing");
-      database.prepare("DELETE FROM migration_failures WHERE migration_key=?").run(RECEIPT_KEY);
+      database.prepare("DELETE FROM daemon_maintenance_state WHERE key=?").run(WARNING_KEY);
       return { status: "absent" };
     }
     envelope = await readEnvelope(path);
   } catch { return warn("recovery_snapshot_unreadable"); }
-  const { bytes, header } = envelope;
+  const { sha256: checksum, header } = envelope;
   if (Number(database.prepare("PRAGMA user_version").get()!.user_version) !== header.targetVersion) return warn("recovery_snapshot_schema_mismatch");
-  const checksum = createHash("sha256").update(bytes).digest("hex");
   const matchesReceipt = receipt?.checksum === checksum;
-  if (!matchesReceipt || !Number.isFinite(Date.parse(String(receipt?.imported_at)))) {
+  if (!matchesReceipt || !Number.isFinite(Date.parse(String(receipt?.validated_at)))) {
     if (!authenticated || fresh!.sha256 !== checksum || fresh!.targetVersion !== header.targetVersion) {
       return warn(!receipt ? "recovery_snapshot_receipt_missing" : matchesReceipt
         ? "recovery_snapshot_receipt_invalid" : "recovery_snapshot_changed");
     }
-    database.prepare(`INSERT INTO migration_records(migration_key,checksum,imported_at) VALUES(?,?,?)
-      ON CONFLICT(migration_key) DO UPDATE SET checksum=excluded.checksum,imported_at=excluded.imported_at`)
-      .run(RECEIPT_KEY, checksum, now.toISOString());
+    const validatedAt = now.toISOString();
+    database.prepare(`INSERT INTO daemon_maintenance_state(key,value_json,updated_at) VALUES(?,?,?)
+      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
+      .run(RECEIPT_KEY, JSON.stringify({ checksum, validated_at: validatedAt }), validatedAt);
   }
-  database.prepare("DELETE FROM migration_failures WHERE migration_key=?").run(RECEIPT_KEY);
+  database.prepare("DELETE FROM daemon_maintenance_state WHERE key=?").run(WARNING_KEY);
   return { status: "validated" };
+}
+
+/**
+ * True when a recovery backup is on disk and no valid receipt records it as
+ * validated, for example after an upgrade whose first start failed or ended
+ * before validation. The caller then reads the whole state again before it
+ * validates. A path that is not a private regular file also counts.
+ */
+export async function stateRecoveryBackupAwaitsValidation(databasePath: string, database: DatabaseSync): Promise<boolean> {
+  try { if (!await regularFile(backupPath(databasePath), true)) return false; } catch { return true; }
+  const receipt = readReceipt(database);
+  return !receipt || !Number.isFinite(Date.parse(receipt.validated_at));
 }
 
 export async function cleanupStateRecoveryBackup(
@@ -400,24 +605,22 @@ export async function cleanupStateRecoveryBackup(
     if (hadCandidate) { await unlink(candidate); await syncDirectory(candidate); }
     if (!await regularFile(path, true)) {
       if (options.clear) {
-        database.prepare("DELETE FROM migration_records WHERE migration_key=?").run(RECEIPT_KEY);
-        database.prepare("DELETE FROM migration_failures WHERE migration_key=?").run(RECEIPT_KEY);
+        database.prepare("DELETE FROM daemon_maintenance_state WHERE key IN (?,?)").run(RECEIPT_KEY, WARNING_KEY);
       }
       return hadCandidate;
     }
     if (!options.clear) {
-      const { bytes } = await readEnvelope(path);
-      const receipt = database.prepare("SELECT checksum, imported_at FROM migration_records WHERE migration_key=?").get(RECEIPT_KEY);
-      if (!receipt || receipt.checksum !== createHash("sha256").update(bytes).digest("hex")) return false;
-      const validatedAt = Date.parse(String(receipt.imported_at));
+      const receipt = readReceipt(database);
+      if (!receipt) return false;
+      const validatedAt = Date.parse(receipt.validated_at);
       const now = (options.now ?? new Date()).getTime();
       if (!Number.isFinite(now)) throw failure();
       if (!Number.isFinite(validatedAt) || now - validatedAt < RETENTION_MS) return false;
+      if (receipt.checksum !== (await readEnvelope(path)).sha256) return false;
     }
     await unlink(path);
     await syncDirectory(path);
-    database.prepare("DELETE FROM migration_records WHERE migration_key=?").run(RECEIPT_KEY);
-    database.prepare("DELETE FROM migration_failures WHERE migration_key=?").run(RECEIPT_KEY);
+    database.prepare("DELETE FROM daemon_maintenance_state WHERE key IN (?,?)").run(RECEIPT_KEY, WARNING_KEY);
     return true;
   } catch { throw failure(); }
 }

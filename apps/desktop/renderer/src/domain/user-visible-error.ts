@@ -1,5 +1,5 @@
-const ELECTRON_INVOKE_PREFIX = /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i;
-const DESKTOP_API_ERROR_PREFIX = /^DesktopApiError:\s*/i;
+import { desktopIpcErrorText } from "../../../electron/ipc-error.js";
+
 const AUTHORIZATION_HEADER = /\bauthorization\s*([:=])\s*(?:"[^"]*"|'[^']*'|(?:bearer\s+)?[^\s,;]+)/gi;
 const BEARER_CREDENTIAL = /\bbearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const AUTH_SCHEME_CREDENTIAL = /\b(bearer|basic)\s+[A-Za-z0-9._~+/-]{8,}={0,2}/gi;
@@ -11,6 +11,15 @@ const DEFAULT_IGNORABLE = /\p{Default_Ignorable_Code_Point}/gu;
 // eslint-disable-next-line no-control-regex
 const C0_C1_CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
 
+/**
+ * The error's own text without transport prefixes, for matching against known
+ * messages. Not for display: show `safeUserVisibleErrorDetail` instead.
+ */
+export function errorTextForMatching(error: unknown): string {
+  if (error instanceof Error) return desktopIpcErrorText(error.message);
+  return typeof error === "string" ? desktopIpcErrorText(error) : "";
+}
+
 /** Project an arbitrary provider/daemon error into bounded, credential-safe UI copy. */
 export function safeUserVisibleErrorDetail(error: unknown, fallback: string): string {
   const raw = error instanceof Error
@@ -18,11 +27,10 @@ export function safeUserVisibleErrorDetail(error: unknown, fallback: string): st
     : typeof error === "string"
       ? error
       : "";
-  const detail = raw
+  const detail = desktopIpcErrorText(raw
     .replace(DEFAULT_IGNORABLE, "")
     .replace(C0_C1_CONTROL, " ")
-    .replace(ELECTRON_INVOKE_PREFIX, "")
-    .replace(DESKTOP_API_ERROR_PREFIX, "")
+    .trim())
     .replace(AUTHORIZATION_HEADER, (_match, separator: string) => `Authorization${separator}[redacted]`)
     .replace(AUTH_SCHEME_CREDENTIAL, (_match, scheme: string) => `${scheme} [redacted]`)
     .replace(BEARER_CREDENTIAL, "Bearer [redacted]")

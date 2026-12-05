@@ -6,175 +6,39 @@
     :data-selection-active="selectionActive"
     data-testid="desktop-sidebar"
     @keydown.esc="handleSidebarEscape"
+    @wheel.passive="endStartupReveal"
+    @pointerdown="endStartupReveal"
+    @keydown="endStartupReveal"
     @dragover="clearSidebarDropTarget"
     @drop.prevent="cancelSidebarDrag"
   >
     <p id="sidebar-room-reorder-instructions" class="sr-only">
-      Drag rooms to reorder them. Press Option plus Up or Down Arrow to move the focused room.
+      Drag rooms to reorder them. Press {{ reorderModifierLabel }} plus Up or Down Arrow to move the focused room.
     </p>
     <p class="sr-only" role="status" aria-live="polite">{{ reorderAnnouncement }}</p>
-    <div class="sidebar-topbar" :data-selection-active="selectionActive">
-      <template v-if="selectionActive">
-        <div class="sidebar-selection-summary" aria-live="polite">
-          <ListChecks aria-hidden="true" />
-          <strong>{{ selectedEntryIds.length }}</strong>
-          <span>{{ selectedEntryIds.length === 1 ? "room selected" : "rooms selected" }}</span>
-        </div>
-        <button
-          class="sidebar-topbar-action"
-          type="button"
-          aria-label="Finish selecting rooms"
-          title="Finish selecting rooms"
-          data-testid="sidebar-selection-close"
-          :disabled="Boolean(batchActionBusy)"
-          @click="$emit('cancel-selection')"
-        >
-          <X aria-hidden="true" />
-        </button>
-      </template>
-      <template v-else>
-      <button
-        class="sidebar-collapse-button"
-        type="button"
-        aria-label="Hide sidebar"
-        title="Hide sidebar"
-        data-testid="sidebar-cycle-button"
-        @click="$emit('cycle-sidebar')"
-      >
-        <svg class="sidebar-toggle-icon" viewBox="0 0 20 20" aria-hidden="true">
-          <path d="M4.5 3.5h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1Z" />
-          <path d="M12.5 3.5v13" />
-          <path d="m7.5 7.5 2.5 2.5-2.5 2.5" />
-        </svg>
-      </button>
+    <div class="sidebar-topbar">
+      <span class="sidebar-wordmark">letagents.</span>
       <div class="sidebar-topbar-actions">
-        <button
-          class="sidebar-zen-toggle"
-          type="button"
-          :aria-pressed="zenMode"
-          :disabled="!zenMode && !activeProject"
-          :title="zenMode ? 'Exit Zen Mode' : 'Turn on Zen Mode'"
-          data-testid="sidebar-zen-toggle"
-          @click="toggleZenMode"
-        >
-          <Focus aria-hidden="true" /><span>{{ zenMode ? 'Exit Zen' : 'Zen Mode' }}</span>
+        <HistoryArrows />
+        <button class="sidebar-search-button" type="button" aria-label="Find a room" aria-haspopup="dialog"
+          :aria-expanded="switcherOpen" :title="`Find a room (${switchShortcutLabel})`"
+          :aria-keyshortcuts="switchAriaKeyShortcuts" data-testid="sidebar-search-button" @click="openRoomSwitcher">
+          <Search aria-hidden="true" />
         </button>
-        <button
-          class="sidebar-topbar-action"
-          type="button"
-          aria-label="Select rooms"
-          title="Select rooms"
-          data-testid="sidebar-select-rooms-button"
-          @click="startSelection()"
-        >
-          <ListChecks aria-hidden="true" />
+        <button class="sidebar-topbar-action sidebar-inbox-button" type="button" data-testid="sidebar-inbox"
+          :data-active="activeEntry.type === 'inbox'" :aria-label="inboxUnreadCount ? `Inbox, ${inboxUnreadCount} unread items` : 'Inbox'"
+          title="Inbox" @click="$emit('open-needs-you')">
+          <Inbox aria-hidden="true" />
+          <span v-if="inboxUnreadCount" class="sidebar-inbox-count">{{ inboxUnreadCount > 99 ? '99+' : inboxUnreadCount }}</span>
         </button>
-        <button
-          ref="searchButton"
-          class="sidebar-search-button"
-          type="button"
-          :data-active="searchOpen"
-          :aria-expanded="zenMode ? switcherOpen : searchOpen"
-          :aria-controls="zenMode ? undefined : 'sidebar-room-search'"
-          :aria-label="searchOpen ? 'Close room search' : 'Search rooms'"
-          :title="searchOpen ? 'Close room search' : 'Search rooms'"
-          data-testid="sidebar-search-button"
-          @click="zenMode ? openRoomSwitcher() : toggleSearch()"
-        >
-          <X v-if="searchOpen" aria-hidden="true" />
-          <Search v-else aria-hidden="true" />
-        </button>
+        <button class="sidebar-collapse-button" type="button" aria-label="Hide sidebar" title="Hide sidebar"
+          data-testid="sidebar-cycle-button" @click="$emit('cycle-sidebar')"><PanelLeftClose aria-hidden="true" /></button>
       </div>
-      </template>
     </div>
 
-    <section
-      v-if="searchOpen"
-      id="sidebar-room-search"
-      class="sidebar-room-search"
-      data-testid="sidebar-room-search"
-    >
-        <label class="sidebar-search-field">
-          <Search aria-hidden="true" />
-          <input
-            ref="searchInput"
-            v-model="searchQuery"
-            type="search"
-            placeholder="Search rooms"
-            autocomplete="off"
-            spellcheck="false"
-            role="combobox"
-            aria-label="Search rooms"
-            aria-autocomplete="list"
-            :aria-controls="searchResults.length ? 'sidebar-room-search-results' : undefined"
-            :aria-expanded="Boolean(searchResults.length)"
-            :aria-activedescendant="activeSearchResultId"
-            data-testid="sidebar-room-search-input"
-            @keydown="handleSearchKeydown"
-          />
-        </label>
-
-        <div class="sidebar-search-summary" aria-live="polite">
-          <span>Rooms</span>
-          <span v-if="searchQuery.trim()">{{ searchResults.length }}</span>
-        </div>
-
-        <div
-          v-if="searchQuery.trim() && searchResults.length"
-          id="sidebar-room-search-results"
-          class="sidebar-search-results"
-          role="listbox"
-        >
-          <button
-            v-for="(result, index) in searchResults"
-            :id="searchResultId(result.entry.id)"
-            :key="result.entry.id"
-            class="sidebar-search-result"
-            type="button"
-            role="option"
-            tabindex="-1"
-            :aria-selected="index === activeSearchIndex"
-            :data-active="index === activeSearchIndex"
-            :data-testid="`sidebar-search-result-${result.entry.id}`"
-            @pointerenter="activeSearchIndex = index"
-            @click="selectSearchResult(result.entry)"
-          >
-            <span class="sidebar-search-result-icon" aria-hidden="true">
-              <GitBranch v-if="result.entry.kind === 'branch'" />
-              <MessageSquare v-else-if="result.entry.kind === 'focus'" />
-              <House v-else />
-            </span>
-            <span class="sidebar-search-result-copy">
-              <strong>{{ result.entry.title }}</strong>
-              <small>{{ result.context }}</small>
-            </span>
-            <span v-if="result.entry.hasUnread" class="room-unread-dot" aria-label="Unread messages"></span>
-          </button>
-        </div>
-        <p v-else-if="searchQuery.trim()" class="sidebar-search-empty">
-          No rooms match “{{ searchQuery.trim() }}”
-        </p>
-        <p v-else class="sidebar-search-empty">Search by room, branch, or task.</p>
-    </section>
-
-    <div v-else class="sidebar-navigation" @contextmenu.prevent="openBackgroundContextMenu">
+    <div class="sidebar-navigation" @contextmenu.prevent="openBackgroundContextMenu">
       <div class="sidebar-actions">
         <button
-          v-if="selectionActive"
-          class="sidebar-selection-scope"
-          type="button"
-          :disabled="!visibleSelectableEntries.length || Boolean(batchActionBusy)"
-          data-testid="sidebar-select-visible"
-          @click="toggleVisibleSelection"
-        >
-          <span class="sidebar-selection-scope-icon" :data-selected="allVisibleSelected" aria-hidden="true">
-            <Check v-if="allVisibleSelected" />
-          </span>
-          <span>{{ allVisibleSelected ? "Clear visible" : "Select visible" }}</span>
-          <small>{{ visibleSelectableEntries.length }}</small>
-        </button>
-        <button
-          v-else
           class="sidebar-cta"
           type="button"
           data-testid="sidebar-new-room"
@@ -185,41 +49,15 @@
           </span>
           <span>New room</span>
         </button>
-        <button
-          v-if="!selectionActive && zenMode"
-          class="sidebar-cta sidebar-switch-cta"
-          type="button"
-          aria-haspopup="dialog"
-          data-testid="sidebar-switch-rooms"
-          @click="openRoomSwitcher"
-        >
-          <span class="cta-plus" aria-hidden="true"><ArrowLeftRight /></span>
-          <span>Switch rooms</span>
-          <kbd aria-hidden="true">{{ switchShortcutLabel }}</kbd>
+        <button class="sidebar-cta sidebar-nav-link" type="button" :data-active="activeEntry.type === 'my-work'" data-testid="sidebar-my-work" @click="$emit('open-my-work')">
+          <span class="cta-plus" aria-hidden="true"><ListTodo /></span><span>My work</span>
         </button>
-        <button
-          v-else-if="!selectionActive"
-          class="sidebar-cta sidebar-rent-cta"
-          type="button"
-          :data-active="activeEntry.type === 'marketplace'"
-          data-testid="sidebar-rent"
-          @click="$emit('open-rent')"
-        >
-          <span class="cta-plus sidebar-rent-icon" aria-hidden="true"><Handshake /></span>
-          <span>Rent</span>
-          <span v-if="rentalRequestCount" class="sidebar-rent-count" :aria-label="`${rentalRequestCount} rental requests`">
-            {{ rentalRequestCount > 99 ? '99+' : rentalRequestCount }}
-          </span>
-        </button>
-        <button v-if="!selectionActive" class="sidebar-cta sidebar-rent-cta" type="button" :data-active="activeEntry.type === 'messages'" data-testid="sidebar-messages" @click="$emit('open-messages')">
-          <span class="cta-plus" aria-hidden="true"><MessageSquare /></span><span>Messages</span><span v-if="messagesUnread" class="sidebar-rent-count" :aria-label="`${messagesUnread} unread messages`">{{ messagesUnread > 99 ? '99+' : messagesUnread }}</span>
-        </button>
-        <button v-if="!selectionActive" class="sidebar-cta sidebar-rent-cta" type="button" :data-active="activeEntry.type === 'inbox'" data-testid="sidebar-inbox" @click="$emit('open-needs-you')">
-          <span class="cta-plus" aria-hidden="true"><Inbox /></span><span>Inbox</span><span v-if="needsYouCount" class="sidebar-rent-count" :aria-label="`${needsYouCount} items need your attention`">{{ needsYouCount > 99 ? '99+' : needsYouCount }}</span>
+        <button class="sidebar-cta sidebar-nav-link" type="button" :data-active="activeEntry.type === 'messages'" data-testid="sidebar-messages" @click="$emit('open-messages')">
+          <span class="cta-plus" aria-hidden="true"><MessageSquare /></span><span>Messages</span><span v-if="messagesUnread" class="sidebar-nav-count" :aria-label="`${messagesUnread} unread messages`">{{ messagesUnread > 99 ? '99+' : messagesUnread }}</span>
         </button>
       </div>
 
-      <div class="sidebar-room-sections">
+      <div class="sidebar-room-sections" ref="roomSectionsElement" :data-dock-edge="activeRoomDock.edge.value ?? undefined">
       <section v-if="pinnedProjectEntries.length" class="sidebar-pinned-section" data-testid="sidebar-section-pinned">
         <button
           class="sidebar-section-header pinned-section-header"
@@ -232,19 +70,19 @@
         >
           <span class="sidebar-heading">Pinned</span>
           <span class="sidebar-section-meta">
-            <span class="section-count">{{ pinnedProjectEntries.length }}</span>
             <span class="sidebar-section-arrow" :data-collapsed="pinnedCollapsed" aria-hidden="true">
               <ChevronRight />
             </span>
           </span>
         </button>
         <Transition name="sidebar-pinned-reveal">
-          <TransitionGroup
+          <SidebarRoomOrderList
             v-if="!pinnedCollapsed"
             id="sidebar-pinned-rooms"
             name="sidebar-room-order"
             tag="div"
             class="pinned-list"
+            :row-layout="projectRowLayout"
           >
           <article
             v-for="project in pinnedProjectEntries"
@@ -259,6 +97,7 @@
                 class="pinned-room"
                 :aria-current="isSelectableRoom(project.parent) && activeEntry.id === project.parent.id ? 'page' : undefined"
                 :data-active="isSelectableRoom(project.parent) && activeEntry.id === project.parent.id"
+                :data-holds-active="activeProject?.id === project.id"
                 :data-unread="project.parent.hasUnread"
                 :data-selected="isEntrySelected(project.parent)"
                 :data-sidebar-entry-id="project.parent.id"
@@ -268,6 +107,7 @@
                 :draggable="parentReorderEnabled"
                 type="button"
                 :data-testid="`pinned-room-${project.parent.id}`"
+                :title="sidebarProjectDetails(project)"
                 @click="handleProjectActivation($event, project)"
                 @contextmenu.prevent.stop="openRoomContextMenu($event, project.parent, project.id)"
                 @dragstart="startParentDrag($event, project)"
@@ -285,19 +125,15 @@
                   <Check v-if="isEntrySelected(project.parent)" />
                 </span>
                 <span v-else class="pin-mark" aria-hidden="true">
-                  <Pin />
+                  <FolderOpen v-if="activeProject?.id === project.id" /><Folder v-else />
                 </span>
                 <span class="pinned-main">
                   <span class="room-title-line">
                     <span class="pinned-title">{{ project.roomName }}</span>
-                    <span
-                      v-if="project.parent.hasUnread"
-                      class="room-unread-dot"
-                      aria-label="Unread messages"
-                      title="Unread messages"
-                    ></span>
+                    <RoomMutedIcon :room-identifier="project.parent.roomIdentifier" />
+                    <SidebarRoomActivity :activity="sidebarGroupActivity(project, projectIsCollapsed(project.id))" />
+                    <RoomUnreadBadge v-bind="projectUnreadBadge(project)" />
                   </span>
-                  <span class="pinned-meta">{{ projectSubtitle(project) }}</span>
                 </span>
               </button>
               <button
@@ -317,13 +153,26 @@
             </div>
 
             <Transition name="sidebar-reveal">
-              <TransitionGroup
-                v-if="!projectIsCollapsed(project.id) && projectChildRooms(project).length"
+              <SidebarRoomOrderList
+                v-if="!projectIsCollapsed(project.id) && (projectChildRooms(project).length || focusRoomDraftFor(project))"
                 :id="projectChildListId(project.id)"
                 name="sidebar-room-order"
                 tag="div"
                 class="project-room-list"
+                :instant-leave="Boolean(focusRoomDraftFor(project))"
+                :fade-enter="focusRoomDraft.closedProjectId.value === project.id"
               >
+                <SidebarFocusRoomDraft
+                  v-if="focusRoomDraftFor(project)"
+                  :key="`focus-room-draft:${project.id}:${focusRoomDraftFor(project)!.sequence}`"
+                  :draft="focusRoomDraftFor(project)!"
+                  :parent-title="project.roomName"
+                  data-instant-leave="true"
+                  @update:name="focusRoomDraft.setName"
+                  @submit="focusRoomDraft.submit"
+                  @cancel="focusRoomDraft.cancel"
+                  @escape="escapeFocusRoomDraft"
+                />
                 <SidebarChildRoom
                   v-for="childRoom in visibleProjectChildRooms(project)"
                   :key="childRoom.id"
@@ -355,11 +204,12 @@
                 >
                   <ChevronRight aria-hidden="true" />
                   <span>{{ projectRoomOverflowLabel(project) }}</span>
+                  <RoomUnreadBadge v-bind="projectOverflowUnreadBadge(project)" />
                 </button>
-              </TransitionGroup>
+              </SidebarRoomOrderList>
             </Transition>
           </article>
-          </TransitionGroup>
+          </SidebarRoomOrderList>
         </Transition>
       </section>
 
@@ -368,7 +218,31 @@
           :data-empty="!roomProjectEntries.length"
           data-testid="sidebar-section-rooms"
         >
-      <div v-if="zenMode" class="sidebar-zen-heading"><span>Your room</span><span><Focus aria-hidden="true" />Zen on</span></div>
+      <div v-if="zenMode" class="sidebar-zen-heading"><span>This project</span></div>
+      <div v-else-if="companyMenuShown && company" class="sidebar-company-header" data-testid="sidebar-rooms-heading">
+        <button
+          class="sidebar-company-collapse"
+          type="button"
+          :aria-expanded="!roomsCollapsed"
+          :aria-label="roomsCollapsed ? 'Show rooms' : 'Hide rooms'"
+          :title="roomsCollapsed ? 'Show rooms' : 'Hide rooms'"
+          :data-collapsed="roomsCollapsed"
+          data-testid="sidebar-rooms-collapse"
+          @click="$emit('toggle-rooms-collapsed')"
+        >
+          <span class="sidebar-section-arrow" :data-collapsed="roomsCollapsed" aria-hidden="true">
+            <ChevronRight />
+          </span>
+        </button>
+        <CompanyScopeMenu
+          :state="company"
+          :room-count="totalRoomCount"
+          @choose="$emit('choose-company', $event)"
+          @refresh="$emit('refresh-companies')"
+          @open-github="$emit('open-company-github', $event)"
+          @copy-link="$emit('copy-company-link')"
+        />
+      </div>
       <button
         v-else
         class="sidebar-section-header"
@@ -380,18 +254,18 @@
       >
         <span class="sidebar-heading">Rooms</span>
         <span class="sidebar-section-meta">
-          <span class="section-count">{{ totalRoomCount }}</span>
           <span class="sidebar-section-arrow" :data-collapsed="roomsCollapsed" aria-hidden="true">
             <ChevronRight />
           </span>
         </span>
       </button>
       <Transition name="sidebar-reveal">
-        <TransitionGroup
+        <SidebarRoomOrderList
           v-if="zenMode || !roomsCollapsed"
           name="sidebar-room-order"
           tag="div"
           class="project-list"
+          :row-layout="projectRowLayout"
         >
           <article
             v-for="project in roomProjectEntries"
@@ -406,6 +280,7 @@
                 class="project-row"
                 :aria-current="isSelectableRoom(project.parent) && activeEntry.id === project.parent.id ? 'page' : undefined"
                 :data-active="isSelectableRoom(project.parent) && activeEntry.id === project.parent.id"
+                :data-holds-active="activeProject?.id === project.id"
                 :data-unread="project.parent.hasUnread"
                 :data-selected="isEntrySelected(project.parent)"
                 :data-sidebar-entry-id="project.parent.id"
@@ -415,6 +290,7 @@
                 :draggable="parentReorderEnabled"
                 type="button"
                 :data-testid="`room-parent-${project.parent.id}`"
+                :title="sidebarProjectDetails(project)"
                 @click="handleProjectActivation($event, project)"
                 @contextmenu.prevent.stop="openRoomContextMenu($event, project.parent, project.id)"
                 @dragstart="startParentDrag($event, project)"
@@ -433,21 +309,15 @@
                     <Check v-if="isEntrySelected(project.parent)" />
                   </span>
                   <span v-else class="project-icon" aria-hidden="true">
-                    <House />
+                    <FolderOpen v-if="activeProject?.id === project.id" /><Folder v-else />
                   </span>
                   <span class="project-copy">
                     <span class="room-title-line">
                       <span class="project-name">{{ project.roomName }}</span>
-                      <span
-                        v-if="project.parent.hasUnread"
-                        class="room-unread-dot"
-                        aria-label="Unread messages"
-                        title="Unread messages"
-                      ></span>
+                      <RoomMutedIcon :room-identifier="project.parent.roomIdentifier" />
+                      <SidebarRoomActivity :activity="sidebarGroupActivity(project, projectIsCollapsed(project.id))" />
+                      <RoomUnreadBadge v-bind="projectUnreadBadge(project)" />
                     </span>
-                    <small>
-                      {{ projectSubtitle(project) }}
-                    </small>
                   </span>
                 </span>
               </button>
@@ -468,13 +338,26 @@
             </div>
 
             <Transition name="sidebar-reveal">
-              <TransitionGroup
-                v-if="!projectIsCollapsed(project.id) && projectChildRooms(project).length"
+              <SidebarRoomOrderList
+                v-if="!projectIsCollapsed(project.id) && (projectChildRooms(project).length || focusRoomDraftFor(project))"
                 :id="projectChildListId(project.id)"
                 name="sidebar-room-order"
                 tag="div"
                 class="project-room-list"
+                :instant-leave="Boolean(focusRoomDraftFor(project))"
+                :fade-enter="focusRoomDraft.closedProjectId.value === project.id"
               >
+                <SidebarFocusRoomDraft
+                  v-if="focusRoomDraftFor(project)"
+                  :key="`focus-room-draft:${project.id}:${focusRoomDraftFor(project)!.sequence}`"
+                  :draft="focusRoomDraftFor(project)!"
+                  :parent-title="project.roomName"
+                  data-instant-leave="true"
+                  @update:name="focusRoomDraft.setName"
+                  @submit="focusRoomDraft.submit"
+                  @cancel="focusRoomDraft.cancel"
+                  @escape="escapeFocusRoomDraft"
+                />
                 <SidebarChildRoom
                   v-for="childRoom in visibleProjectChildRooms(project)"
                   :key="childRoom.id"
@@ -506,18 +389,61 @@
                 >
                   <ChevronRight aria-hidden="true" />
                   <span>{{ projectRoomOverflowLabel(project) }}</span>
+                  <RoomUnreadBadge v-bind="projectOverflowUnreadBadge(project)" />
                 </button>
-              </TransitionGroup>
+              </SidebarRoomOrderList>
             </Transition>
           </article>
           <p v-if="!roomProjectEntries.length" class="room-empty">No other rooms</p>
-        </TransitionGroup>
+        </SidebarRoomOrderList>
       </Transition>
         </section>
+        <button v-if="!selectionActive" class="sidebar-browse" type="button" @click="openRoomSwitcher">
+          Browse all rooms <ChevronRight aria-hidden="true" />
+        </button>
       </div>
+      <SidebarActiveRoomDock
+        :edge="activeRoomDock.edge.value"
+        :top="activeRoomDock.listTop.value"
+        :title="activeRoomDockTitle.title"
+        :parent-title="activeRoomDockTitle.parentTitle"
+        :kind="activeRoomDockTitle.kind"
+        @reveal="activeRoomDock.reveal"
+      />
     </div>
 
     <div v-if="selectionActive" class="sidebar-footer sidebar-selection-footer">
+      <div class="sidebar-selection-heading">
+        <div class="sidebar-selection-summary" aria-live="polite">
+          <ListChecks aria-hidden="true" />
+          <strong>{{ selectedEntryIds.length }}</strong>
+          <span>selected</span>
+        </div>
+        <button
+          class="sidebar-topbar-action"
+          type="button"
+          aria-label="Finish selecting rooms"
+          title="Finish selecting rooms"
+          data-testid="sidebar-selection-close"
+          :disabled="Boolean(batchActionBusy)"
+          @click="$emit('cancel-selection')"
+        >
+          <X aria-hidden="true" />
+        </button>
+      </div>
+      <button
+        class="sidebar-selection-scope"
+        type="button"
+        :disabled="!visibleSelectableEntries.length || Boolean(batchActionBusy)"
+        data-testid="sidebar-select-visible"
+        @click="toggleVisibleSelection"
+      >
+        <span class="sidebar-selection-scope-icon" :data-selected="allVisibleSelected" aria-hidden="true">
+          <Check v-if="allVisibleSelected" />
+        </span>
+        <span>{{ allVisibleSelected ? "Clear visible" : "Select visible" }}</span>
+        <small>{{ visibleSelectableEntries.length }}</small>
+      </button>
       <div class="sidebar-selection-toolbar" role="toolbar" aria-label="Selected room actions">
         <button
           type="button"
@@ -567,36 +493,40 @@
       </div>
     </div>
     <div v-else class="sidebar-footer">
-      <button
+      <div class="sidebar-footer-controls">
+        <button class="sidebar-zen-toggle" type="button" :aria-pressed="zenMode" :disabled="!zenMode && !activeProject"
+          data-testid="sidebar-zen-toggle" @click="toggleZenMode">
+          <Focus aria-hidden="true" /><span>Focus this project</span><span class="sidebar-focus-switch" aria-hidden="true" />
+        </button>
+        <button class="sidebar-topbar-action" type="button" aria-label="Select rooms" title="Select rooms"
+          data-testid="sidebar-select-rooms-button" @click="startSelection()"><ListChecks aria-hidden="true" /></button>
+      </div>
+      <SidebarUpdateRow
         v-if="updatePresentation.active"
-        class="sidebar-row sidebar-settings-row sidebar-update-row"
-        :data-update-state="updatePresentation.state"
-        type="button"
-        data-testid="sidebar-update-status"
-        @click="handleSettingsRowClick"
-      >
-        <span class="system-icon" aria-hidden="true">
-          <Download v-if="updatePresentation.state === 'downloading'" />
-          <CircleCheck v-else-if="updatePresentation.state === 'ready'" />
-          <RefreshCw v-else-if="updatePresentation.state === 'installing'" />
-          <TriangleAlert v-else-if="updatePresentation.state === 'error'" />
-        </span>
-        <span class="system-copy">
-          <span>{{ updatePresentation.title }}</span>
-          <small>{{ updatePresentation.detail }}</small>
-        </span>
-        <span
-          v-if="updatePresentation.state === 'downloading'"
-          class="sidebar-update-progress"
-          role="progressbar"
-          :aria-label="updatePresentation.title"
-          aria-valuemin="0"
-          aria-valuemax="100"
-          :aria-valuenow="updatePresentation.percent ?? undefined"
+        :status="updateStatus"
+        @open="handleSettingsRowClick"
+        @install="$emit('install-update')"
+      />
+      <div v-else-if="whatsNew" :key="whatsNew.version" class="sidebar-whats-new" data-testid="sidebar-whats-new">
+        <button
+          class="sidebar-row sidebar-settings-row sidebar-whats-new-row"
+          type="button"
+          @click="$emit('open-whats-new')"
         >
-          <span :style="{ width: `${updatePresentation.percent ?? 14}%` }"></span>
-        </span>
-      </button>
+          <span class="system-icon" aria-hidden="true"><WhatsNewMark /></span>
+          <span class="system-copy">
+            <span>What's new</span>
+            <small>{{ whatsNew.headline }}</small>
+          </span>
+        </button>
+        <button
+          class="sidebar-whats-new-dismiss"
+          type="button"
+          aria-label="Dismiss What's new"
+          title="Dismiss"
+          @click="$emit('dismiss-whats-new')"
+        ><X aria-hidden="true" /></button>
+      </div>
       <SidebarAccountMenu
         :auth-status="authStatus"
         :busy="authBusy"
@@ -627,49 +557,57 @@
     <SidebarRoomSwitcher
       :open="switcherOpen"
       :projects="projectEntries"
-      :active-project-id="zenProject?.id || null"
+      :active-project-id="zenMode ? zenProject?.id || null : null"
       :active-entry-id="activeEntry.id"
+      :zen-mode="zenMode"
       @close="switcherOpen = false"
       @select="selectSwitchedRoom"
     />
 </template>
 
 <script setup lang="ts">
+import HistoryArrows from "../controls/HistoryArrows.vue";
+import RoomUnreadBadge from "./RoomUnreadBadge.vue";
 import {
   Archive,
-  ArrowLeftRight,
   Focus,
+  Folder,
+  FolderOpen,
+  GitBranch,
+  PanelLeftClose,
   Check,
   CheckCircle2,
-  CircleCheck,
   ChevronRight,
   Copy,
-  Download,
+  Dot,
   ExternalLink,
-  GitBranch,
-  Handshake,
   Inbox,
   House,
   ListChecks,
+  ListTodo,
   MessageSquare,
+  MessageSquarePlus,
   Pencil,
   Pin,
   PinOff,
   Plus,
-  RefreshCw,
   Search,
-  TriangleAlert,
+  Trash2,
   X,
 } from "@lucide/vue";
-import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch, type Component } from "vue";
-import { copyTextToClipboard } from "../../../domain/clipboard";
+import {
+  computed, defineComponent, getCurrentInstance, getTransitionRawChildren, h, nextTick, onMounted, onBeforeUnmount, onUpdated, ref,
+  resolveTransitionHooks, setTransitionHooks, useTransitionState, watch, type BaseTransitionProps, type Component, type PropType, type VNode,
+} from "vue";
+import { copyTextToClipboard } from "../../../../../../../shared/ui/clipboard";
+import { normalizeRoomIdentifier, sidebarRoomIsLocalOnly } from "../../../domain/sidebar-rooms";
+import { isMacPlatform } from "../../../domain/room-switcher-shortcut";
 import { desktopUpdateSidebarPresentation } from "../../../domain/desktop-update-status";
 import { buildLetAgentsFocusRoomUrl, buildLetAgentsRoomCopyValue } from "../../../domain/room-urls";
 import {
-  SIDEBAR_PROJECT_ROOM_PREVIEW_LIMIT,
+  sidebarProjectRoomSlots,
   previewSidebarProjectRooms,
 } from "../../../domain/sidebar-project-room-preview";
-import { searchSidebarRooms } from "../../../domain/sidebar-room-search";
 import {
   isSidebarRoomReorderEnabled,
   orderedSidebarChildRooms,
@@ -691,18 +629,177 @@ import {
   type SidebarRoomMenuActionId,
 } from "../../../domain/sidebar-context-menu";
 import DesktopContextMenu, { type DesktopContextMenuItem } from "../controls/DesktopContextMenu.vue";
+import RoomMutedIcon from "./RoomMutedIcon.vue";
+import { roomNotificationPreferences, roomNotificationState, roomNotificationsMuted } from "../../../composables/useRoomNotificationPreferences";
+import { roomNotificationMenuItems, roomNotificationMenuChange } from "../../../domain/room-notification-menu";
 import { sidebarProjectForEntry } from "../../../domain/sidebar-zen-mode";
+import {
+  canOpenRoomSwitcher,
+  getRoomSwitcherAriaKeyShortcuts,
+  getRoomSwitcherShortcutLabel,
+} from "../../../domain/room-switcher-shortcut";
+import {
+  coordinateRoomSwitcherFocus,
+  focusSwitchedRoomOnceRendered,
+} from "../../../domain/room-switcher-focus";
 import SidebarRoomSwitcher from "./SidebarRoomSwitcher.vue";
 import SidebarChildRoom from "./SidebarChildRoom.vue";
+import SidebarFocusRoomDraft from "./SidebarFocusRoomDraft.vue";
+import {
+  useSidebarFocusRoomDraft,
+  type SidebarFocusRoomCreated,
+  type SidebarFocusRoomDraft as SidebarFocusRoomDraftState,
+} from "../../../composables/useSidebarFocusRoomDraft";
+import { useDesktopActionToasts } from "../../../composables/useDesktopActionToasts";
+import SidebarRoomActivity from "./SidebarRoomActivity.vue";
+import SidebarActiveRoomDock from "./SidebarActiveRoomDock.vue";
+import { useSidebarActiveRoomDock } from "../../../composables/useSidebarActiveRoomDock";
+import { sidebarRowFullyVisible } from "../../../domain/sidebar-active-dock";
+import { describeSidebarUnreadTotal, sidebarGroupActivity, sidebarGroupUnread, sidebarProjectDetails, sidebarRoomTitle, sidebarUnreadTotal, type SidebarUnreadTotal } from "../../../domain/sidebar-room-display";
+import CompanyScopeMenu from "./CompanyScopeMenu.vue";
+import type { DesktopOrganizationGitHubPage } from "../../../../../electron/ipc-types/organizations.js";
+import type { FirstRunCompanyStepState } from "../setup/types";
 import SidebarAccountMenu from "./SidebarAccountMenu.vue";
+import WhatsNewMark from "../whats-new/WhatsNewMark.vue";
+import SidebarUpdateRow from "./SidebarUpdateRow.vue";
+import "../whats-new/whats-new.css";
 import type { ProjectGroup, SidebarEntry, SystemEntry, RoomEntry } from "../types";
 import { desktopIpc } from "../../../ipc/index.js";
 import type { DesktopAuthStatus, DesktopUpdateStatus } from "../../../../../electron/ipc-types";
 
+/*
+ * A room list with TransitionGroup's move transition, without its cost on
+ * every update. TransitionGroup reads the position of every row
+ * (getBoundingClientRect) in each render and again after it, and it renders
+ * on every room switch and unread change: that forced layout once per list,
+ * in the middle of the update. This list reads positions only in an update
+ * in which its row keys, or a row's `rowLayout` (which child rooms a project
+ * shows), changed, and then plays the same `<name>-move` transition. A
+ * removed row stays two frames, as it does in TransitionGroup without leave
+ * styles, so the rows below it do not slide.
+ */
+const roomOrderMoveDone = new WeakMap<HTMLElement, () => void>();
+const SidebarRoomOrderList = defineComponent({
+  name: "SidebarRoomOrderList",
+  props: {
+    name: { type: String, required: true },
+    tag: { type: String, default: "div" },
+    rowLayout: { type: Function as PropType<(key: string) => string>, default: null },
+    /** A row that leaves goes at once: the list's name field took its place. */
+    instantLeave: { type: Boolean, default: false },
+    /** A row that comes back fades in: the name field that held its place just closed. */
+    fadeEnter: { type: Boolean, default: false },
+  },
+  setup(listProps, { slots }) {
+    const instance = getCurrentInstance()!;
+    const state = useTransitionState();
+    const hooks: BaseTransitionProps<Element> = {
+      // The typed focus-room row fades itself out, or the real row takes its place in the same render.
+      onLeave: (element, done) => listProps.instantLeave || (element as HTMLElement).dataset?.instantLeave
+        ? done()
+        : requestAnimationFrame(() => requestAnimationFrame(done)),
+      onEnter: (element, done) => {
+        if (!listProps.fadeEnter || typeof element.animate !== "function"
+          || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+          done();
+          return;
+        }
+        element.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" })
+          .finished.then(done, done);
+      },
+    };
+    let children: VNode[] = [];
+    let order: string | null = null;
+    let positions: Map<HTMLElement, DOMRect> | null = null;
+    onUpdated(() => {
+      const before = positions;
+      positions = null;
+      if (before) playRoomOrderMove(before, `${listProps.name}-move`);
+    });
+    return () => {
+      const next = getTransitionRawChildren(slots.default?.() ?? []);
+      for (const child of next) {
+        if (child.key != null) setTransitionHooks(child, resolveTransitionHooks(child, hooks, state, instance));
+      }
+      const nextOrder = next.map((child) => `${String(child.key)}:${listProps.rowLayout?.(String(child.key)) ?? ""}`).join("\n");
+      if (order !== null && nextOrder !== order) {
+        positions = new Map();
+        for (const child of children) {
+          const element = child.el as HTMLElement | null;
+          if (element && typeof element.getBoundingClientRect === "function") positions.set(element, element.getBoundingClientRect());
+        }
+      }
+      order = nextOrder;
+      children = next;
+      return h(listProps.tag, null, next);
+    };
+  },
+});
+
+/** True when `moveClass` gives the row a transition of its transform (Vue's hasCSSTransform, on a hidden copy). */
+function hasMoveTransition(element: HTMLElement, moveClass: string): boolean {
+  const container = element.parentNode;
+  if (!container) return false;
+  const copy = element.cloneNode() as HTMLElement;
+  copy.classList.remove(moveClass);
+  copy.classList.add(moveClass);
+  copy.style.display = "none";
+  container.appendChild(copy);
+  // A computed style is live: read it while the copy is attached (a detached copy reads "").
+  const style = window.getComputedStyle(copy);
+  const properties = (style.transitionProperty || "").split(", ");
+  const durations = (style.transitionDuration || "").split(", ");
+  const delays = (style.transitionDelay || "").split(", ");
+  container.removeChild(copy);
+  const seconds = (value: string | undefined) => Number.parseFloat(value || "0") * (value?.trim().endsWith("ms") ? 0.001 : 1) || 0;
+  return properties.some((property, index) => /^(transform|all)$/.test(property.trim())
+    && seconds(durations[index % durations.length]) + seconds(delays[index % delays.length]) > 0);
+}
+
+/** Slides each row that moved from its old place to its new one (TransitionGroup's move). */
+function playRoomOrderMove(before: Map<HTMLElement, DOMRect>, moveClass: string): void {
+  for (const element of before.keys()) roomOrderMoveDone.get(element)?.();
+  // As TransitionGroup does: no move without a CSS transform transition (reduced motion has `transition: none`).
+  const first = [...before.keys()].find((element) => element.isConnected);
+  if (!first || !hasMoveTransition(first, moveClass)) return;
+  const moved: HTMLElement[] = [];
+  for (const [element, old] of before) {
+    if (!element.isConnected) continue;
+    const rect = element.getBoundingClientRect();
+    const dx = old.left - rect.left;
+    const dy = old.top - rect.top;
+    if (!dx && !dy) continue;
+    let scaleX = element.offsetWidth ? rect.width / element.offsetWidth : 1;
+    let scaleY = element.offsetHeight ? rect.height / element.offsetHeight : 1;
+    if (!Number.isFinite(scaleX) || !scaleX || Math.abs(scaleX - 1) < 0.01) scaleX = 1;
+    if (!Number.isFinite(scaleY) || !scaleY || Math.abs(scaleY - 1) < 0.01) scaleY = 1;
+    element.style.transform = `translate(${dx / scaleX}px,${dy / scaleY}px)`;
+    element.style.transitionDuration = "0s";
+    moved.push(element);
+  }
+  if (!moved.length) return;
+  void document.body.offsetHeight;
+  for (const element of moved) {
+    element.classList.add(moveClass);
+    element.style.transform = element.style.transitionDuration = "";
+    const done = (event?: TransitionEvent) => {
+      if (event && (event.target !== element || !event.propertyName.endsWith("transform"))) return;
+      element.removeEventListener("transitionend", done);
+      roomOrderMoveDone.delete(element);
+      element.classList.remove(moveClass);
+    };
+    roomOrderMoveDone.set(element, done);
+    element.addEventListener("transitionend", done);
+  }
+}
+
 const props = defineProps<{
+  /** The person's companies; the Rooms heading becomes a company filter when there is one to show. */
+  company?: FirstRunCompanyStepState | null;
   activeEntry: SidebarEntry;
   primaryRoom: RoomEntry;
   projectEntries: ProjectGroup[];
+  revealRequest?: { entryId: string; sequence: number } | null;
   settingsEntry: SystemEntry;
   pinnedCollapsed: boolean;
   roomsCollapsed: boolean;
@@ -711,27 +808,41 @@ const props = defineProps<{
   selectedEntryIds: string[];
   batchActionBusy: SidebarRoomBatchActionId | null;
   rentalRequestCount?: number;
-  needsYouCount?: number;
+  inboxUnreadCount?: number;
   messagesUnread?: number;
   updateStatus: DesktopUpdateStatus | null;
   authStatus: DesktopAuthStatus | null;
   authBusy: boolean;
+  /** After an update: the version this app now runs and its headline, until opened or dismissed. */
+  whatsNew?: { version: string; headline: string } | null;
 }>();
 
 const emit = defineEmits<{
+  "choose-company": [id: string | null];
+  "refresh-companies": [];
+  "open-company-github": [page: DesktopOrganizationGitHubPage];
+  "copy-company-link": [];
   "cycle-sidebar": [];
   "new-room": [];
   "open-rent": [];
   "open-needs-you": [];
   "open-messages": [];
+  "open-my-work": [];
   "open-updates": [];
+  "open-whats-new": [];
+  "install-update": [];
+  "dismiss-whats-new": [];
   "open-settings": [];
   "connect-account": [];
   "sign-out": [];
   "archive-room": [entry: RoomEntry];
+  "delete-room": [entry: RoomEntry];
   "archive-focus-room": [entry: RoomEntry];
   "conclude-focus-room": [entry: RoomEntry];
+  /** A focus room was made from the sidebar: list it first under its main room, and open it unless `open` is false. */
+  "focus-room-created": [created: SidebarFocusRoomCreated];
   "mark-room-read": [entry: RoomEntry];
+  "mark-room-unread": [entry: RoomEntry];
   "pin-room": [entry: RoomEntry];
   "rename-room": [entry: RoomEntry];
   "start-selection": [entry?: RoomEntry];
@@ -763,9 +874,12 @@ type SidebarDropTarget =
   | { kind: "parent"; projectId: string; placement: SidebarRoomDropPlacement }
   | { kind: "child"; projectId: string; entryId: string; placement: SidebarRoomDropPlacement };
 
+const reorderModifierLabel = isMacPlatform() ? "Option" : "Alt";
 const roomContextMenu = ref<RoomContextMenu | null>(null);
 const backgroundContextMenu = ref<{ x: number; y: number } | null>(null);
 const sidebarElement = ref<HTMLElement | null>(null);
+/** The scrolled list of pinned rooms and rooms. */
+const roomSectionsElement = ref<HTMLElement | null>(null);
 const zenMode = ref(false);
 const zenProjectId = ref<string | null>(null);
 const zenCollapsedProjects = ref<Record<string, boolean>>({});
@@ -777,7 +891,8 @@ const zenProject = computed(() => activeProject.value
 const displayedProjects = computed(() => zenMode.value
   ? zenProject.value ? [zenProject.value] : []
   : props.projectEntries);
-const switchShortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
+const switchShortcutLabel = getRoomSwitcherShortcutLabel();
+const switchAriaKeyShortcuts = getRoomSwitcherAriaKeyShortcuts();
 
 watch(activeProject, (project, previous) => {
   if (!project || project.id === previous?.id) return;
@@ -797,6 +912,24 @@ watch(zenProject, (project) => {
 function projectIsCollapsed(projectId: string): boolean {
   return Boolean(zenMode.value ? zenCollapsedProjects.value[projectId] : props.collapsedProjects[projectId]);
 }
+
+/** Collapsed, the parent row totals the group; expanded, it shows only its own room. */
+function projectUnreadBadge(project: ProjectGroup): UnreadBadgeProps {
+  return unreadBadgeProps(sidebarGroupUnread(project, projectIsCollapsed(project.id), roomNotificationsMuted));
+}
+
+/** Rooms behind "Show N more" keep their unread messages visible on that button. */
+function projectOverflowUnreadBadge(project: ProjectGroup): UnreadBadgeProps {
+  const visible = new Set(visibleProjectChildRooms(project).map((room) => room.id));
+  const hidden = projectChildRooms(project).filter((room) => !visible.has(room.id));
+  return unreadBadgeProps(sidebarUnreadTotal(hidden, { isMuted: roomNotificationsMuted }));
+}
+
+type UnreadBadgeProps = { count: number; mentionCount: number; markedUnread: boolean; label: string | undefined };
+
+function unreadBadgeProps(unread: SidebarUnreadTotal): UnreadBadgeProps {
+  return { count: unread.count, mentionCount: unread.mentionCount, markedUnread: unread.markedUnread, label: describeSidebarUnreadTotal(unread) || undefined };
+}
 function toggleProject(projectId: string): void {
   if (zenMode.value) zenCollapsedProjects.value[projectId] = !projectIsCollapsed(projectId);
   else emit("toggle-project", projectId);
@@ -804,7 +937,6 @@ function toggleProject(projectId: string): void {
 function toggleZenMode(): void {
   if (props.batchActionBusy || props.selectionActive) return;
   if (!zenMode.value && !activeProject.value) return;
-  resetSearch();
   cancelSidebarDrag();
   closeRoomContextMenu();
   closeBackgroundContextMenu();
@@ -817,21 +949,38 @@ function toggleZenMode(): void {
   }
 }
 function openRoomSwitcher(): void {
-  if (props.batchActionBusy || props.selectionActive) return;
+  if (props.batchActionBusy) return;
+  if (props.selectionActive) emit("cancel-selection");
+  cancelPendingSwitcherFocus?.();
+  cancelPendingSwitcherFocus = null;
   closeRoomContextMenu();
   closeBackgroundContextMenu();
   switcherOpen.value = true;
 }
+let cancelPendingSwitcherFocus: (() => void) | null = null;
+
 function selectSwitchedRoom(entry: RoomEntry): void {
   switcherOpen.value = false;
+  cancelPendingSwitcherFocus?.();
   emit("select-entry", entry);
+  cancelPendingSwitcherFocus = coordinateRoomSwitcherFocus({
+    currentRoomId: () => props.activeEntry.id,
+    chosenRoomId: entry.id,
+    startFocus: (isCurrent, onComplete) => focusSwitchedRoomOnceRendered({ isCurrent, onComplete }),
+    watchRoomId: (onChange) => watch(
+      () => props.activeEntry.id,
+      (newId) => { onChange(newId); },
+      { flush: "sync" },
+    ),
+    nextTick,
+  });
 }
 function handleRoomSwitcherShortcut(event: KeyboardEvent): void {
-  const sidebar = sidebarElement.value;
-  if (!zenMode.value || !sidebar || sidebar.closest("[inert]") || !sidebar.getClientRects().length) return;
-  if (event.defaultPrevented || event.altKey || event.shiftKey || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return;
-  // A different dialog owns its keyboard input. Never open a second modal over it.
-  if (!switcherOpen.value && document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+  if (!canOpenRoomSwitcher({
+    event,
+    hasOpenModal: () => Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
+    isSwitcherOpen: switcherOpen.value,
+  })) return;
   event.preventDefault();
   openRoomSwitcher();
 }
@@ -852,6 +1001,7 @@ function revealFocusedNavigationItem(): void {
 }
 onMounted(() => {
   window.addEventListener("keydown", handleRoomSwitcherShortcut);
+  requestActiveEntryReveal(props.activeEntry.id);
   navigationHeightQuery = window.matchMedia("(max-height: 640px)");
   navigationHeightQuery.addEventListener("change", revealFocusedNavigationItem);
 });
@@ -859,13 +1009,9 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleRoomSwitcherShortcut);
   navigationHeightQuery?.removeEventListener("change", revealFocusedNavigationItem);
   cancelAnimationFrame(navigationFocusFrame);
+  cancelPendingSwitcherFocus?.();
 });
 
-const searchButton = ref<HTMLButtonElement | null>(null);
-const searchInput = ref<HTMLInputElement | null>(null);
-const searchOpen = ref(false);
-const searchQuery = ref("");
-const activeSearchIndex = ref(0);
 const expandedProjectRoomLists = ref<Record<string, boolean>>({});
 const lastSelectionAnchorId = ref<string | null>(null);
 const dragState = ref<SidebarDragState | null>(null);
@@ -885,11 +1031,6 @@ const roomReorderEnabled = computed(() => isSidebarRoomReorderEnabled(
 const parentReorderEnabled = computed(() => roomReorderEnabled.value && !zenMode.value);
 const pinnedProjectEntries = computed(() => zenMode.value ? [] : props.projectEntries.filter((project) => project.parent.pinned));
 const roomProjectEntries = computed(() => zenMode.value ? displayedProjects.value : props.projectEntries.filter((project) => !project.parent.pinned));
-const searchResults = computed(() => searchSidebarRooms(props.projectEntries, searchQuery.value));
-const activeSearchResultId = computed(() => {
-  const entry = searchResults.value[activeSearchIndex.value]?.entry;
-  return entry ? searchResultId(entry.id) : undefined;
-});
 const selectedEntryIdSet = computed(() => new Set(props.selectedEntryIds));
 const selectedEntries = computed(() => displayedProjects.value
   .flatMap((project) => [project.parent, ...projectChildRooms(project)])
@@ -927,21 +1068,21 @@ const pinResolution = computed(() => batchResolution("pin"));
 const concludeResolution = computed(() => batchResolution("conclude"));
 const hideResolution = computed(() => batchResolution("hide"));
 
-watch(searchResults, (results) => {
-  activeSearchIndex.value = Math.min(activeSearchIndex.value, Math.max(0, results.length - 1));
-});
-
-watch(searchQuery, () => {
-  activeSearchIndex.value = 0;
-});
-
 watch(() => props.selectionActive, (selectionActive) => {
   if (selectionActive) {
-    resetSearch();
     cancelSidebarDrag();
+    if (focusRoomDraft.draft.value?.status === "editing") focusRoomDraft.discard();
   }
   else lastSelectionAnchorId.value = null;
 });
+
+/** People with a company, an invitation, a blocked organization, or a missing GitHub permission get the company filter. */
+const companyMenuShown = computed(() => Boolean(props.company && (
+  props.company.organizations.length
+  || props.company.invitations.length
+  || props.company.ssoRequired.length
+  || props.company.status === "github_access_required"
+)));
 
 const totalRoomCount = computed(() =>
   roomProjectEntries.value.reduce((total, project) => total + 1 + projectChildRooms(project).length, 0)
@@ -949,8 +1090,10 @@ const totalRoomCount = computed(() =>
 
 const roomMenuIcons: Record<SidebarRoomMenuActionId, Component> = {
   "open-room": House,
+  "new-focus-room": MessageSquarePlus,
   "select-room": ListChecks,
   "mark-room-read": Check,
+  "mark-room-unread": Dot,
   "pin-room": Pin,
   "rename-room": Pencil,
   "copy-room-url": Copy,
@@ -960,9 +1103,13 @@ const roomMenuIcons: Record<SidebarRoomMenuActionId, Component> = {
   "conclude-focus-room": CheckCircle2,
   "archive-focus-room": Archive,
   "archive-room": Archive,
+  "delete-room": Trash2,
 };
 
 function roomMenuGroupsFor(entry: RoomEntry, projectId: string | null): DesktopContextMenuItem[][] {
+  const notificationState = roomNotificationState(entry.roomIdentifier || "");
+  const localOnly = sidebarRoomIsLocalOnly(entry);
+  const unavailable = localOnly ? "Notification settings require a cloud room." : !props.authStatus?.authenticated ? "Sign in to manage your notifications." : "";
   const project = projectId
     ? props.projectEntries.find((candidate) => candidate.id === projectId && projectChildRooms(candidate).length)
     : null;
@@ -972,9 +1119,15 @@ function roomMenuGroupsFor(entry: RoomEntry, projectId: string | null): DesktopC
     hasProjectChildren: Boolean(project),
     projectCollapsed: Boolean(project && projectIsCollapsed(project.id)),
     canManageRooms: props.authStatus?.authenticated === true,
+    notificationItems: [
+      ...(unavailable ? [{ id: "notification-unavailable", label: unavailable, disabled: true }] : []),
+      ...roomNotificationMenuItems(notificationState.preference, Boolean(unavailable) || notificationState.busy || notificationState.loading),
+      ...(notificationState.error && !unavailable ? [{ id: "notification-retry", label: "Could not load or save. Retry" }] : []),
+    ],
   }).map((group) => group.map((item) => ({
     ...item,
-    icon: item.id === "pin-room" && entry.pinned ? PinOff : roomMenuIcons[item.id],
+    icon: item.id === "pin-room" && entry.pinned ? PinOff : item.id === "notifications" ? undefined : roomMenuIcons[item.id],
+    children: item.children?.map((child) => ({ ...child, icon: child.checked ? Check : undefined })),
   })));
 }
 
@@ -1003,6 +1156,10 @@ const backgroundContextMenuItemGroups = computed<DesktopContextMenuItem[][]>(() 
 );
 
 function openRoomContextMenu(event: MouseEvent, entry: RoomEntry, projectId: string | null = null): void {
+  // Right-click does not reliably focus a row. Keep it as the return target
+  // when the menu opens a confirmation dialog and the person cancels.
+  if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus({ preventScroll: true });
+  if (entry.roomIdentifier) void roomNotificationPreferences.refresh(entry.roomIdentifier);
   backgroundContextMenu.value = null;
   roomContextMenu.value = roomMenuGroupsFor(entry, projectId).length
     ? { entry, projectId, x: event.clientX, y: event.clientY }
@@ -1036,10 +1193,21 @@ function closeBackgroundContextMenu(): void {
 function handleRoomContextMenuSelect(item: DesktopContextMenuItem): void {
   const menu = roomContextMenu.value;
   if (!menu) return;
+  if (item.id === "notification-retry" && menu.entry.roomIdentifier) {
+    void roomNotificationPreferences.refresh(menu.entry.roomIdentifier);
+    return;
+  }
+  const preferenceChange = roomNotificationMenuChange(item.id);
+  if (preferenceChange && menu.entry.roomIdentifier) {
+    void roomNotificationPreferences.update(menu.entry.roomIdentifier, preferenceChange);
+    return;
+  }
   const actions: Record<SidebarRoomMenuActionId, () => void> = {
     "open-room": () => emit("select-entry", menu.entry),
+    "new-focus-room": () => startFocusRoomDraft(menu.entry, menu.projectId),
     "select-room": () => startSelection(menu.entry),
     "mark-room-read": () => emit("mark-room-read", menu.entry),
+    "mark-room-unread": () => emit("mark-room-unread", menu.entry),
     "pin-room": () => emit("pin-room", menu.entry),
     "rename-room": () => emit("rename-room", menu.entry),
     "copy-room-url": () =>
@@ -1055,6 +1223,7 @@ function handleRoomContextMenuSelect(item: DesktopContextMenuItem): void {
     "conclude-focus-room": () => emit("conclude-focus-room", menu.entry),
     "archive-focus-room": () => emit("archive-focus-room", menu.entry),
     "archive-room": () => emit("archive-room", menu.entry),
+    "delete-room": () => emit("delete-room", menu.entry),
   };
   actions[item.id as SidebarRoomMenuActionId]?.();
 }
@@ -1080,20 +1249,6 @@ async function copyText(value: string | null): Promise<void> {
   await copyTextToClipboard(value);
 }
 
-function projectSubtitle(project: ProjectGroup): string {
-  const branchCount = project.branchRooms.length;
-  const focusCount = project.focusRooms.length;
-  if (project.parent.gitRoom && branchCount) {
-    const branchLabel = `${branchCount} ${branchCount === 1 ? "branch" : "branches"}`;
-    const focusLabel = focusCount ? ` · ${focusCount} focus ${focusCount === 1 ? "room" : "rooms"}` : "";
-    return `${project.parent.meta} · ${branchLabel}${focusLabel}`;
-  }
-  if (focusCount) {
-    return `${focusCount} focus ${focusCount === 1 ? "room" : "rooms"}`;
-  }
-  return project.parent.meta;
-}
-
 function projectChildRooms(project: ProjectGroup | null | undefined): RoomEntry[] {
   return orderedSidebarChildRooms(project);
 }
@@ -1103,11 +1258,26 @@ function visibleProjectChildRooms(project: ProjectGroup): RoomEntry[] {
     rooms: projectChildRooms(project),
     activeEntryId: props.activeEntry.id,
     expanded: projectRoomListExpanded(project.id),
+    // The name field holds the place its room will take, so the swap moves no row.
+    limit: projectRoomSlots(project).limit,
   });
 }
 
+const projectGroupsById = computed(() => new Map([...pinnedProjectEntries.value, ...roomProjectEntries.value].map((project) => [project.id, project])));
+
+/** What sets a project row's height: its shown child rooms. A change moves the rows below it. */
+function projectRowLayout(projectId: string): string {
+  const project = projectGroupsById.value.get(projectId);
+  if (!project || projectIsCollapsed(projectId)) return "";
+  return `${visibleProjectChildRooms(project).length}${hasProjectRoomOverflow(project) ? "+" : ""}${focusRoomDraftFor(project) ? "d" : ""}`;
+}
+
+function projectRoomSlots(project: ProjectGroup): { limit: number; overflow: boolean } {
+  return sidebarProjectRoomSlots(projectChildRooms(project).length, focusRoomDraftFor(project) ? 1 : 0);
+}
+
 function hasProjectRoomOverflow(project: ProjectGroup): boolean {
-  return projectChildRooms(project).length > SIDEBAR_PROJECT_ROOM_PREVIEW_LIMIT;
+  return projectRoomSlots(project).overflow;
 }
 
 function projectRoomListExpanded(projectId: string): boolean {
@@ -1129,6 +1299,88 @@ function projectRoomOverflowLabel(project: ProjectGroup): string {
 
 function projectChildListId(projectId: string): string {
   return `sidebar-project-children-${encodeURIComponent(projectId)}`;
+}
+
+// "New focus room" opens a name field as the main room's first child row.
+const { pushActionToast } = useDesktopActionToasts();
+const focusRoomDraft = useSidebarFocusRoomDraft({
+  create: (parentRoomIdentifier, name) => desktopIpc.room.createAdHocFocusRoom(parentRoomIdentifier, name),
+  onCreated: (created) => emit("focus-room-created", created),
+  onLostFailure: (name, detail) => pushActionToast(`Focus room “${name}” was not created. ${detail}`, "error"),
+  reducedMotion: () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
+});
+
+function startFocusRoomDraft(entry: RoomEntry, projectId: string | null): void {
+  if (!projectId || !entry.roomIdentifier || props.selectionActive) return;
+  revealSearchResult(entry);
+  focusRoomDraft.start(projectId, entry);
+}
+
+function projectListsRoom(project: ProjectGroup, roomIdentifier: string): boolean {
+  const identifier = normalizeRoomIdentifier(roomIdentifier);
+  return projectChildRooms(project).some((room) => normalizeRoomIdentifier(room.roomIdentifier) === identifier);
+}
+
+/** The project's name field, until the room list holds the room it made. */
+function focusRoomDraftFor(project: ProjectGroup): SidebarFocusRoomDraftState | null {
+  const draft = focusRoomDraft.draft.value;
+  if (!draft || draft.projectId !== project.id) return null;
+  return draft.createdRoomIdentifier && projectListsRoom(project, draft.createdRoomIdentifier) ? null : draft;
+}
+
+watch(() => {
+  const draft = focusRoomDraft.draft.value;
+  if (!draft) return null;
+  const project = props.projectEntries.find((candidate) => candidate.id === draft.projectId);
+  if (!project) return "gone";
+  return draft.createdRoomIdentifier && projectListsRoom(project, draft.createdRoomIdentifier) ? "listed" : null;
+}, (state) => {
+  if (state === "listed") finishListedFocusRoomDraft();
+  else if (state === "gone") focusRoomDraft.discard();
+});
+watch(() => props.authStatus?.authenticated, (authenticated) => {
+  if (!authenticated) focusRoomDraft.discard();
+});
+
+// The real row takes the field's place. If the field still had the caret, the
+// new room's row takes it, so keyboard and screen reader users land on the room.
+function finishListedFocusRoomDraft(): void {
+  const draft = focusRoomDraft.draft.value;
+  const field = sidebarElement.value?.querySelector('[data-testid="sidebar-focus-room-draft"]');
+  const fieldHadFocus = Boolean(field && document.activeElement && field.contains(document.activeElement));
+  focusRoomDraft.finish();
+  const identifier = draft?.createdRoomIdentifier;
+  if (!fieldHadFocus || !identifier) return;
+  void nextTick(() => {
+    const project = props.projectEntries.find((candidate) => candidate.id === draft.projectId);
+    const normalized = normalizeRoomIdentifier(identifier);
+    const room = project && projectChildRooms(project).find((candidate) => normalizeRoomIdentifier(candidate.roomIdentifier) === normalized);
+    if (room) sidebarRow(room.id)?.focus({ preventScroll: true });
+  });
+}
+
+// The field went another way (the room list never brought the room, the room
+// left the sidebar) while it had the caret: its main room's row takes it, so
+// focus does not fall to the page. Paths that already moved focus are left alone.
+watch(() => focusRoomDraft.draft.value, (next, previous) => {
+  if (!previous || next) return;
+  const field = sidebarElement.value?.querySelector('[data-testid="sidebar-focus-room-draft"]');
+  if (!field || !document.activeElement || !field.contains(document.activeElement)) return;
+  const parentId = previous.parent.id;
+  void nextTick(() => {
+    // A main room with no other rooms closes its child list with a short leave
+    // animation, so the old field can still hold focus here: that counts as free.
+    const active = document.activeElement;
+    if (active && active !== document.body && !field.contains(active)) return;
+    sidebarRow(parentId)?.focus({ preventScroll: true });
+  });
+});
+
+// Escape: the field closes and its main room's row takes focus back. The field
+// may already be gone (reduced motion), so the row comes from cancel itself.
+function escapeFocusRoomDraft(): void {
+  const parent = focusRoomDraft.cancel();
+  if (parent) sidebarRow(parent.id)?.focus({ preventScroll: true });
 }
 
 function startParentDrag(event: DragEvent, project: ProjectGroup): void {
@@ -1435,7 +1687,6 @@ function batchActionLabel(label: string, targetCount: number): string {
 }
 
 function startSelection(entry?: RoomEntry): void {
-  resetSearch();
   if (entry && !isSidebarRoomSelectable(entry)) return;
   lastSelectionAnchorId.value = entry?.id || null;
   emit("start-selection", entry);
@@ -1501,60 +1752,6 @@ function handleSidebarEscape(): void {
   if (props.selectionActive && !props.batchActionBusy) emit("cancel-selection");
 }
 
-function toggleSearch(): void {
-  if (searchOpen.value) closeSearch();
-  else openSearch();
-}
-
-function openSearch(): void {
-  searchOpen.value = true;
-  activeSearchIndex.value = 0;
-  void nextTick(() => searchInput.value?.focus());
-}
-
-function closeSearch(): void {
-  resetSearch();
-  void nextTick(() => searchButton.value?.focus());
-}
-
-function resetSearch(): void {
-  searchOpen.value = false;
-  searchQuery.value = "";
-  activeSearchIndex.value = 0;
-}
-
-function handleSearchKeydown(event: KeyboardEvent): void {
-  if (event.key === "Escape") {
-    event.preventDefault();
-    closeSearch();
-    return;
-  }
-  if (!searchResults.value.length) return;
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-    event.preventDefault();
-    const offset = event.key === "ArrowDown" ? 1 : -1;
-    activeSearchIndex.value = (
-      activeSearchIndex.value + offset + searchResults.value.length
-    ) % searchResults.value.length;
-    void nextTick(() => {
-      const resultId = activeSearchResultId.value;
-      if (resultId) document.getElementById(resultId)?.scrollIntoView({ block: "nearest" });
-    });
-    return;
-  }
-  if (event.key === "Enter") {
-    event.preventDefault();
-    const result = searchResults.value[activeSearchIndex.value];
-    if (result) selectSearchResult(result.entry);
-  }
-}
-
-function selectSearchResult(entry: RoomEntry): void {
-  revealSearchResult(entry);
-  emit("select-entry", entry);
-  closeSearch();
-}
-
 function revealSearchResult(entry: RoomEntry): void {
   const project = props.projectEntries.find((candidate) =>
     candidate.parent.id === entry.id
@@ -1570,8 +1767,106 @@ function revealSearchResult(entry: RoomEntry): void {
   if (projectIsCollapsed(project.id)) emit("toggle-project", project.id);
 }
 
-function searchResultId(entryId: string): string {
-  return `sidebar-room-search-result-${encodeURIComponent(entryId)}`;
+// Opening a room from anywhere (the switcher, Inbox, a mention, a
+// notification) brings its row into view, opening its collapsed group if the
+// row is inside one. A row already on screen, such as one just clicked, does
+// not move the list, and a background refresh keeps the same id, so it does
+// nothing either.
+let pendingActiveReveal: string | null = null;
+function sidebarRow(entryId: string): HTMLElement | null {
+  return Array.from(sidebarElement.value?.querySelectorAll<HTMLElement>("[data-sidebar-entry-id]") || [])
+    .find((element) => element.dataset.sidebarEntryId === entryId && element.getClientRects().length > 0) ?? null;
 }
+function requestActiveEntryReveal(entryId: string | null | undefined): void {
+  pendingActiveReveal = props.activeEntry.type === "room" && entryId ? entryId : null;
+  void revealActiveEntry();
+}
+async function revealActiveEntry(): Promise<void> {
+  const entryId = pendingActiveReveal;
+  if (!entryId || !sidebarElement.value) return;
+  let row = sidebarRow(entryId);
+  if (!row) {
+    const entry = props.projectEntries.flatMap((project) => [project.parent, ...projectChildRooms(project)])
+      .find((candidate) => candidate.id === entryId);
+    // The room list may not have it yet; the next list change tries again.
+    if (!entry) return;
+    revealSearchResult(entry);
+    await nextTick();
+    if (pendingActiveReveal !== entryId) return;
+    row = sidebarRow(entryId);
+    if (!row) return;
+  }
+  pendingActiveReveal = null;
+  revealRow(row);
+}
+/** A row already fully on screen stays put; a hidden one comes to the middle of the list. */
+function revealRow(row: HTMLElement): void {
+  const list = roomSectionsElement.value;
+  if (list && sidebarRowFullyVisible(row.getBoundingClientRect(), list.getBoundingClientRect())) return;
+  row.scrollIntoView({ block: list ? "center" : "nearest", inline: "nearest", behavior: "instant" });
+}
+watch(() => props.activeEntry.id, (entryId) => requestActiveEntryReveal(entryId), { flush: "post" });
+watch(() => props.projectEntries, () => {
+  if (pendingActiveReveal) void revealActiveEntry();
+  else if (Date.now() < startupRevealUntil) requestActiveEntryReveal(props.activeEntry.id);
+}, { flush: "post" });
+// At start the room list arrives in steps (the open room first, the rest
+// later), so the first reveal can find the open room on screen and then lose
+// it under the rooms that arrive after it. Until the person touches the
+// sidebar, each new list brings the open room back into view; a row already
+// on screen stays put.
+let startupRevealUntil = Date.now() + 15_000;
+function endStartupReveal(): void {
+  startupRevealUntil = 0;
+}
+
+// New room navigation reveals the promoted project.
+watch(() => props.revealRequest, async (request, _previous, onCleanup) => {
+  if (!request) return;
+  let cancelled = false;
+  onCleanup(() => { cancelled = true; });
+  const entry = props.projectEntries.flatMap((project) => [project.parent, ...projectChildRooms(project)])
+    .find((candidate) => candidate.id === request.entryId);
+  if (!entry) return;
+  revealSearchResult(entry);
+  await nextTick();
+  if (cancelled || props.activeEntry.id !== request.entryId) return;
+  const row = Array.from(sidebarElement.value?.querySelectorAll<HTMLElement>("[data-sidebar-entry-id]") || [])
+    .find((element) => element.dataset.sidebarEntryId === request.entryId);
+  if (row) revealRow(row);
+}, { flush: "post" });
+
+// "You are here" dock: while the open room's row is scrolled out of the list,
+// a copy of it waits at the edge it left by. A child room hidden in a
+// collapsed group is stood in for by its project's row.
+const activeRoomDock = useSidebarActiveRoomDock({
+  list: roomSectionsElement,
+  activeRow: () => {
+    if (props.activeEntry.type !== "room") return null;
+    // A row inside a closing group or section is about to go: its project's
+    // row stands in, unless that row is closing too.
+    const row = sidebarRow(props.activeEntry.id);
+    if (row && !isClosingSidebarRow(row)) return row;
+    const projectRow = activeProject.value ? sidebarRow(activeProject.value.parent.id) : null;
+    return projectRow && !isClosingSidebarRow(projectRow) ? projectRow : null;
+  },
+  // A drag scrolls the list near its edges, where the dock would sit.
+  enabled: () => props.activeEntry.type === "room" && !props.selectionActive && !dragState.value,
+  sources: [
+    () => props.activeEntry.id, () => props.projectEntries, () => props.pinnedCollapsed, () => props.roomsCollapsed,
+    () => props.collapsedProjects, () => props.selectionActive, zenMode, expandedProjectRoomLists,
+    () => Boolean(activeProject.value && projectIsCollapsed(activeProject.value.id)), () => Boolean(dragState.value),
+  ],
+});
+function isClosingSidebarRow(row: HTMLElement): boolean {
+  return Boolean(row.closest(".sidebar-reveal-leave-active, .sidebar-pinned-reveal-leave-active"));
+}
+const activeRoomDockTitle = computed<{ title: string; parentTitle: string | null; kind: RoomEntry["kind"] }>(() => {
+  const entry = props.activeEntry;
+  if (entry.type !== "room") return { title: "", parentTitle: null, kind: "parent" };
+  const project = activeProject.value;
+  if (!project || project.parent.id === entry.id) return { title: project?.roomName ?? entry.title, parentTitle: null, kind: "parent" };
+  return { title: sidebarRoomTitle(entry), parentTitle: project.roomName, kind: entry.kind };
+});
 
 </script>

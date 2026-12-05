@@ -11,9 +11,10 @@ import type { DesktopMcpWizardStep, FirstRunWizardStage } from "../components/de
 import type { RoomEntry, SidebarEntry } from "../components/desktop/types";
 import { setupEntry } from "../domain/desktop-navigation";
 import { defaultMcpTargetSelection, fallbackMcpInstallState } from "../domain/mcp-install";
-import { rootPathLabel, type RecentRootRoomKind } from "../domain/sidebar-rooms";
-import { preserveRoomRepoStatistics } from "../domain/repo-status";
+import type { RecentRootRoomKind } from "../domain/sidebar-rooms";
 import { desktopIpc } from "../ipc/index.js";
+import { isMembershipRefusal } from "../components/desktop/content/auth-onboarding";
+import { safeUserVisibleErrorDetail } from "../domain/user-visible-error";
 
 const defaultMcpInstallRevealDelayMs = 160;
 
@@ -22,6 +23,11 @@ interface OpenRoomOptions {
   kind?: RecentRootRoomKind | null;
   rootPath?: string | null;
   meta?: string | null;
+}
+
+export interface FirstRunWorkspaceReveal {
+  dismissModal?: () => void;
+  animateArrival?: () => Promise<void> | undefined;
 }
 
 interface DesktopSetupOnboardingOptions {
@@ -45,7 +51,7 @@ interface DesktopSetupOnboardingOptions {
 
 export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions) {
   const firstRunRoomSelected = ref(false);
-  const firstRunInviteCode = ref<string | null>(null);
+  const firstRunFinished = ref(false);
   const initialBootstrapPending = ref(true);
 
   const showFirstRunGate = computed(() => {
@@ -155,10 +161,9 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
     options.mcpInstallFeedback.value = null;
     options.authFeedback.value = null;
     options.setupLoadError.value = null;
-    options.firstRunStage.value = "mcp";
+    options.firstRunStage.value = "github";
     options.mcpWizardStep.value = "choose";
     firstRunRoomSelected.value = false;
-    firstRunInviteCode.value = null;
   }
 
   function goBackMcpOnboarding(): void {
@@ -166,57 +171,15 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
     options.mcpWizardStep.value = "choose";
   }
 
-  async function pickRepoRoom(): Promise<boolean> {
-    options.loading.value = true;
-    options.mcpInstallFeedback.value = null;
-    options.authFeedback.value = "Opening the repo picker...";
-    options.setupLoadError.value = null;
-    try {
-      if (!desktopIpc.repos?.pickRoom) {
-        throw new Error("Restart LetAgents Desktop so the repo picker can open.");
-      }
-      const result = await desktopIpc.repos.pickRoom();
-      if (result.canceled) return false;
-      if (result.error || !result.snapshot) {
-        options.authFeedback.value = result.error || "LetAgents could not open a room from that folder.";
-        return false;
-      }
-      const repoPathLabel = rootPathLabel(result.repoPath);
-      const folderLabel = repoPathLabel || result.repoPath || "Selected project folder";
-      if (!canSelectFirstRunRoom(result.snapshot.access.status)) {
-        options.authFeedback.value = roomAccessFeedback(result.snapshot);
-        return false;
-      }
-      options.repoStatus.value = preserveRoomRepoStatistics(options.repoStatus.value, result.repoStatus);
-      options.openRoomSnapshot(result.snapshot, {
-        displayName: folderLabel,
-        kind: "project",
-        rootPath: result.repoPath,
-        meta: result.repoStatus?.branch || repoPathLabel || result.source || null,
-      });
-      firstRunInviteCode.value = null;
-      options.authFeedback.value = result.warning
-        || (result.snapshot.access.status === "auth_required" ? roomAccessFeedback(result.snapshot) : null);
-      firstRunRoomSelected.value = true;
-      return true;
-    } catch (error) {
-      options.authFeedback.value = error instanceof Error ? error.message : "LetAgents could not open the repo picker.";
-      return false;
-    } finally {
-      options.loading.value = false;
-    }
-  }
-
-  async function joinRoomCode(roomCode: string): Promise<void> {
+  async function joinRoomCode(roomCode: string): Promise<DesktopRoomSnapshot | undefined> {
     const roomIdentifier = roomCode.trim();
-    if (!roomIdentifier) return;
+    if (!roomIdentifier || options.loading.value) return;
 
     options.loading.value = true;
     options.mcpInstallFeedback.value = null;
     options.authFeedback.value = null;
     options.setupLoadError.value = null;
     firstRunRoomSelected.value = false;
-    firstRunInviteCode.value = null;
     try {
       if (!desktopIpc.room?.getSnapshot) {
         throw new Error("Restart LetAgents Desktop so the room can be joined.");
@@ -228,55 +191,19 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
       }
       options.repoStatus.value = null;
       options.openRoomSnapshot(snapshot, {
+        // A members-only refusal has no room info, but it names the room.
+        ...(snapshot.room ? {} : snapshot.access.displayName ? { displayName: snapshot.access.displayName } : {}),
         kind: "room",
         rootPath: null,
         meta: snapshot.room?.code || "Joined room",
       });
-      options.authFeedback.value = snapshot.access.status === "auth_required"
+      options.authFeedback.value = roomNeedsAccessStep(snapshot.access.status)
         ? roomAccessFeedback(snapshot)
         : null;
       firstRunRoomSelected.value = true;
+      return snapshot;
     } catch (error) {
-      options.authFeedback.value = error instanceof Error ? error.message : "LetAgents could not join that room.";
-    } finally {
-      options.loading.value = false;
-    }
-  }
-
-  async function createFirstRunInviteRoom(): Promise<void> {
-    if (options.loading.value) return;
-
-    options.loading.value = true;
-    options.mcpInstallFeedback.value = null;
-    options.authFeedback.value = null;
-    options.setupLoadError.value = null;
-    firstRunRoomSelected.value = false;
-    firstRunInviteCode.value = null;
-    try {
-      if (!desktopIpc.room?.createInviteRoom) {
-        throw new Error("Restart LetAgents Desktop so a room can be created.");
-      }
-      const result = await desktopIpc.room.createInviteRoom();
-      if (!canSelectFirstRunRoom(result.snapshot.access.status)) {
-        options.authFeedback.value = roomAccessFeedback(result.snapshot);
-        return;
-      }
-      const roomName = result.snapshot.room?.displayName
-        || result.snapshot.room?.name
-        || result.code;
-      options.repoStatus.value = null;
-      options.openRoomSnapshot(result.snapshot, {
-        displayName: roomName,
-        kind: "room",
-        rootPath: null,
-        meta: result.code,
-      });
-      firstRunInviteCode.value = result.code;
-      firstRunRoomSelected.value = true;
-    } catch (error) {
-      options.authFeedback.value = error instanceof Error
-        ? error.message
-        : "LetAgents could not create a room.";
+      options.authFeedback.value = safeUserVisibleErrorDetail(error, "LetAgents could not join that room.");
     } finally {
       options.loading.value = false;
     }
@@ -288,13 +215,22 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
     options.setupLoadError.value = null;
 
     if (options.firstRunStage.value === "room") {
+      options.firstRunStage.value = "theme";
+      return;
+    }
+
+    if (options.firstRunStage.value === "theme") {
+      options.firstRunStage.value = "organization";
+      return;
+    }
+
+    if (options.firstRunStage.value === "organization") {
       options.firstRunStage.value = "github";
       return;
     }
 
     if (options.firstRunStage.value === "github") {
-      options.firstRunStage.value = "mcp";
-      options.mcpWizardStep.value = "done";
+      options.firstRunStage.value = "welcome";
       return;
     }
 
@@ -332,9 +268,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
           } catch (error) {
             failedAttempts.set(
               targetId,
-              error instanceof Error
-                ? error.message
-                : "The app's MCP settings could not be updated.",
+              safeUserVisibleErrorDetail(error, "The app's MCP settings could not be updated."),
             );
           }
 
@@ -391,9 +325,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
       }
       options.mcpWizardStep.value = "done";
     } catch (error) {
-      options.mcpInstallFeedback.value = error instanceof Error
-        ? error.message
-        : "LetAgents could not update these apps' MCP settings.";
+      options.mcpInstallFeedback.value = safeUserVisibleErrorDetail(error, "LetAgents could not update these apps' MCP settings.");
       // IPC/runtime failures should not leave the UI showing stale pre-install
       // state when one or more config writes may already have succeeded.
       try {
@@ -420,10 +352,15 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
     options.firstRunStage.value = "room";
   }
 
-  async function finishFirstRunOnboarding(): Promise<void> {
-    const roomIdentifier = firstRunRoomSelected.value
+  async function finishFirstRunOnboarding(openedRoom?: DesktopRoomSnapshot, reveal?: FirstRunWorkspaceReveal): Promise<void> {
+    if (options.mcpInstallBusy.value) return;
+    if (!options.authStatus.value?.authenticated) {
+      options.firstRunStage.value = "github";
+      return;
+    }
+    const roomIdentifier = openedRoom?.roomIdentifier ?? (firstRunRoomSelected.value
       ? options.pinnedRoom.value.roomIdentifier
-      : null;
+      : null);
 
     options.mcpInstallBusy.value = true;
     options.mcpInstallFeedback.value = null;
@@ -436,20 +373,41 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
         if (!desktopIpc.room?.getSnapshot) {
           throw new Error("Restart LetAgents Desktop so the selected room can be verified.");
         }
-        const snapshot = await desktopIpc.room.getSnapshot(roomIdentifier);
-        if (snapshot.access.status !== "ready") {
-          firstRunRoomSelected.value = snapshot.access.status === "auth_required";
+        const snapshot = openedRoom ?? await desktopIpc.room.getSnapshot(roomIdentifier);
+        // A members-only room finishes setup like an open one: the main window
+        // then shows its card, where the person asks to join.
+        if (snapshot.access.status !== "ready" && !isMembershipRefusal(snapshot.access.status)) {
+          firstRunRoomSelected.value = roomNeedsAccessStep(snapshot.access.status);
           options.openRoomSnapshot(snapshot, firstRunRoomOpenOptions(snapshot, options));
           options.authFeedback.value = roomAccessFeedback(snapshot);
           return;
         }
-        options.openRoomSnapshot(snapshot, firstRunRoomOpenOptions(snapshot, options));
+        if (!openedRoom) options.openRoomSnapshot(snapshot, firstRunRoomOpenOptions(snapshot, options));
+        options.authFeedback.value = null;
       }
-      options.mcpInstallState.value = await desktopIpc.setup.completeMcpOnboarding();
-      await options.refresh();
+      const completed = await desktopIpc.setup.completeMcpOnboarding();
       options.activeEntry.value = options.pinnedRoom.value;
+      options.mcpInstallState.value = completed;
+      firstRunFinished.value = true;
+      // The creation dialog fades away over chat as the workspace mounts.
+      reveal?.dismissModal?.();
+      await nextTick();
+      if (reveal?.dismissModal) {
+        // Chat already has the newly opened room. Refresh account and room metadata in the background.
+        void options.refresh().catch(() => undefined);
+      } else {
+        // Populate the workspace while the picker watches for its actual sidebar row.
+        const metadataReady = options.refresh();
+        const arrival = reveal?.animateArrival?.();
+        try {
+          await Promise.all([metadataReady, arrival]);
+        } finally {
+          // A failed refresh can still leave a valid landing in the cached sidebar.
+          await arrival?.catch(() => undefined);
+        }
+      }
     } catch (error) {
-      options.authFeedback.value = error instanceof Error ? error.message : "Could not close setup.";
+      options.authFeedback.value = safeUserVisibleErrorDetail(error, "Could not close setup.");
     } finally {
       options.mcpInstallBusy.value = false;
     }
@@ -460,9 +418,8 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
     completeMcpOnboarding,
     continueMcpOnboarding,
     continueToRoomConfirmation,
-    createFirstRunInviteRoom,
     finishFirstRunOnboarding,
-    firstRunInviteCode,
+    firstRunFinished,
     firstRunRoomSelected,
     firstRunFeedback,
     goBackFirstRun,
@@ -470,7 +427,6 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
     installSelectedMcpTargets,
     joinRoomCode,
     loadFirstRunSetup,
-    pickRepoRoom,
     selectAllMcpTargets,
     selectMcpTarget,
     setupApiAvailable,
@@ -495,7 +451,15 @@ async function waitForMcpInstallReveal(delayMs: number): Promise<void> {
 }
 
 function canSelectFirstRunRoom(status: DesktopRoomAccess["status"]): boolean {
-  return status === "ready" || status === "auth_required";
+  return status === "ready" || roomNeedsAccessStep(status);
+}
+
+/**
+ * A room the person can still get into from its card: sign in to GitHub, or,
+ * for a members-only room, ask to join (or ask a repository admin).
+ */
+function roomNeedsAccessStep(status: DesktopRoomAccess["status"]): boolean {
+  return status === "auth_required" || isMembershipRefusal(status);
 }
 
 function roomAccessFeedback(snapshot: DesktopRoomSnapshot): string {
@@ -511,7 +475,7 @@ function firstRunRoomOpenOptions(
 ): OpenRoomOptions {
   const rootPath = options.repoStatus.value?.rootPath || null;
   return {
-    displayName: snapshot.room?.displayName || options.pinnedRoom.value.title,
+    displayName: snapshot.room?.displayName || snapshot.access.displayName || options.pinnedRoom.value.title,
     kind: rootPath ? "project" : "room",
     rootPath,
     meta: options.repoStatus.value?.branch || snapshot.room?.code || options.pinnedRoom.value.meta || null,

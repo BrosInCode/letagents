@@ -1,3 +1,4 @@
+import { normalizeAgentAvatar } from "../../../../../../shared/agent-avatar.mjs";
 import type {
   DesktopActivityEntry,
   DesktopAgentPresence,
@@ -41,12 +42,14 @@ export function mapSnapshotData(data: RoomSnapshotData) {
     participantHiddenCount: Number(data.participantsData.hidden_count || 0),
     presence: mapPresence(data.presenceData),
     reasoningSessions: mapReasoningSessions(data.reasoningData),
+    liveActivitySessions: mapReasoningSessions(data.liveActivityData).filter((session) => session.kind === "live"),
     recentActivity: mapRecentActivity(data.activityHistoryData),
     roomArtifacts: mapRoomArtifacts(data.roomArtifactsData),
     boardSettings: mapBoardSettings(data.boardSettingsData),
     messages: mapMessages(data.messagesData),
     githubEvents: mapGitHubEvents(data.githubEventsData),
     sourceStates: data.sourceStates,
+    ...(data.unloadedSources?.length ? { unloadedSources: data.unloadedSources } : {}),
   };
 }
 
@@ -166,6 +169,7 @@ function mapTasks(
 export function mapParticipants(data: ParticipantsResponse): DesktopParticipantSummary[] {
   return (data.participants || []).map((participant) => ({
     participantKey: participant.participant_key,
+    ...(normalizeAgentAvatar(participant.avatar) ? { avatar: normalizeAgentAvatar(participant.avatar) } : {}),
     kind: participant.kind,
     displayName: participant.display_name,
     actorLabel: participant.actor_label || null,
@@ -184,6 +188,7 @@ export function mapParticipants(data: ParticipantsResponse): DesktopParticipantS
 
 export function mapPresence(data: PresenceResponse): DesktopAgentPresence[] {
   return (data.presence || []).map((entry) => ({
+    ...(entry.avatar ? { avatar: normalizeAgentAvatar(entry.avatar) } : {}),
     roomId: entry.room_id,
     actorLabel: entry.actor_label,
     agentKey: entry.agent_key || null,
@@ -251,7 +256,9 @@ export function mapRecentActivity(data: ActivityHistoryResponse): DesktopActivit
     participantDisplayName: entry.participant.display_name,
     participantKind: entry.participant.kind,
     participantActorLabel: entry.participant.actor_label || null,
+    participantAgentKey: entry.participant.agent_key || null,
     participantOwnerLabel: entry.participant.owner_label || null,
+    participantGithubLogin: entry.participant.github_login || null,
     participantIdeLabel: entry.participant.ide_label || null,
     repoBranch: entry.participant.repo_branch || null,
     activityState: entry.participant.activity_state || null,

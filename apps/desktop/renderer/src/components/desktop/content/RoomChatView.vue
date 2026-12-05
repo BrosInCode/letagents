@@ -9,31 +9,42 @@
     @drop.prevent="handleAttachmentDrop"
   >
     <div
-      ref="threadLayoutElement"
       class="room-chat-layout"
       :data-thread-open="Boolean(activeThreadParent)"
-      :data-thread-overlay="threadPaneOverlay"
-      :data-thread-resizing="isResizingThreadPane"
-      :style="threadLayoutStyle"
     >
       <div class="room-chat-main">
         <div v-if="isDraggingAttachment" class="room-attachment-drop-overlay" data-testid="room-attachment-drop-overlay">
           <span>Drop files to attach</span>
         </div>
 
+        <PinnedMessages :key="roomIdentifier ?? ''" :pins="messagePins.state.value.pins" :loading="messagePins.state.value.loading"
+          :error="messagePins.state.value.error" @refresh="messagePins.refresh" @reveal="jumpToMessage" />
         <RoomMessageViewport
           ref="messageViewport"
-          v-bind="{ roomAgentWork, roomAgentWorkStatus }" @open-workspace="emit('open-agent-detail', workspaceAgentTarget($event, participants))"
+          :room-label="roomLabel"
+          :viewer-name="viewerName"
+          @open-tour="emit('open-tour')"
+          v-bind="{ roomAgentWork, roomAgentWorkStatus }" @open-workspace="emit('open-agent-detail', $event)"
+          @open-add-agent="emit('open-add-agent')"
           :active-search-message-id="activeTimelineMessageId"
           :active-thread-parent-id="activeThreadParentId"
+          :reading-thread-parent-id="readingThreadLatest ? activeThreadParentId : null"
           :has-older-messages="hasOlderMessages"
           :active="active"
           :loading-older-messages="loadingOlderMessages"
           :older-messages-error="olderMessagesError"
-          :messages="messagesWithThreadOverrides"
+          :messages="timelineMessagesWithThreadRoot"
           :thread-messages="threadMessagesWithThreadOverrides"
           :message-namespace="messageNamespace"
           :local-agent-work="localAgentWork"
+          :typing-names="typingNames"
+          :activity-notice="roomActivity.notice.value"
+          :steer-offer="steerOffer"
+          :steer-disabled="sending"
+          @activity-hold="(held) => held ? roomActivity.pause() : roomActivity.resume()"
+          @activity-calm-action="runCalmAction"
+          @steer="steerComposerDraft"
+          @open-event-preview="openEventPreview"
           :delivery-receipts-by-message="deliveryReceiptsByMessage"
           :delivery-recovery-available="deliveryRecoveryAvailable"
           :continuation-repair-available="continuationRepairAvailable"
@@ -43,7 +54,7 @@
           :room-delivery-skip-keys="roomDeliverySkipKeys"
           :participants="participants"
           :presence="presence"
-          :supervisor-entries="roomSupervisorEntries"
+          :supervisor-entries="timelineSupervisorEntries"
           @reveal-message="requestMessageReveal"
           :has-filtered-room-activity="hasFilteredRoomActivity"
           :room-identifier="roomIdentifier"
@@ -51,13 +62,15 @@
           :room-loading="roomLoading"
           :search-query="searchQuery"
           :task-reference-ids="taskReferenceIds"
-          :initial-scroll-top="initialScrollTop"
+          :initial-scroll-position="initialScrollPosition"
           @load-older="emit('load-older')"
           @open-agent="openAgentModal"
+          @open-person="(target, position) => emit('open-person', target, position)"
+          @post-agent-answer-now="(agentId, sourceMessageId) => emit('post-agent-answer-now', agentId, sourceMessageId)"
           @open-image="openImageViewer"
-          @open-thread="openThread"
+          @open-thread="toggleThread"
+          @reveal-thread="revealThread"
           @quote-reply="quoteReply"
-          @message-info="openMessageInfo"
           @quote-selection="quoteSelectedText"
           @open-github-event="emit('open-github-event', $event)"
           @open-task="emit('open-task', $event)"
@@ -65,8 +78,67 @@
           @restore-conversation="(agentId, sourceMessageId) => emit('restore-conversation', agentId, sourceMessageId)"
           @skip-delivery="(agentId, sourceMessageId) => emit('skip-delivery', agentId, sourceMessageId)"
           @scroll-position="emit('scroll-position', $event)"
-        />
+        >
+          <template #thread>
+            <RoomThreadPanel
+              v-bind="{ roomAgentWork, roomAgentWorkStatus }"
+              v-if="activeThreadPanelParent"
+              :parent="activeThreadPanelParent"
+              :active="active"
+              @read-message="(id) => markThreadRead(activeThreadPanelParent!.id, id)"
+              @reading-latest="readingThreadLatest = $event"
+              :message-namespace="messageNamespace"
+              :initial-thread-summary="activeThreadInitialSummary"
+              :initial-scroll-top="threadScrollPositions.get(`${messageNamespace}|${activeThreadPanelParent.id}`)"
+              @scroll-position="(id, top, namespace) => threadScrollPositions.set(`${namespace}|${id}`, top)"
+              :replies="activeThreadReplies"
+              :participants="participants"
+              :room-identifier="roomIdentifier"
+              :sending="sending"
+              :send-error="sendError"
+              :attaching="threadAttaching"
+              :attachment-drafts="threadAttachmentDrafts"
+              :attachment-error="attachmentProblemText(threadAttachmentProblem)"
+              :pending-attachment-drafts="threadPendingAttachmentDrafts"
+              :has-older-replies="activeThreadHasOlder"
+              :loading-older-replies="loadingOlderThreadReplies"
+              :loading-replies="loadingThreadId === activeThreadPanelParent.id"
+              :reveal-message-id="threadRevealTargetId"
+              :search-query="searchQuery"
+              :active-search-message-id="activeSearchMessageId"
+              :task-reference-ids="taskReferenceIds"
+              :delivery-receipts-by-message="deliveryReceiptsByMessage"
+              :delivery-recovery-available="deliveryRecoveryAvailable"
+              :continuation-repair-available="continuationRepairAvailable"
+              :room-delivery-skip-available="roomDeliverySkipAvailable"
+              :delivery-retry-keys="deliveryRetryKeys"
+              :continuation-repair-keys="continuationRepairKeys"
+              :room-delivery-skip-keys="roomDeliverySkipKeys"
+              :presence="presence"
+              :supervisor-entries="roomSupervisorEntries"
+              @retry-delivery="(agentId, sourceMessageId) => emit('retry-delivery', agentId, sourceMessageId)"
+              @restore-conversation="(agentId, sourceMessageId) => emit('restore-conversation', agentId, sourceMessageId)"
+              @skip-delivery="(agentId, sourceMessageId) => emit('skip-delivery', agentId, sourceMessageId)"
+              @close="closeThread"
+              @open-image="openImageViewer"
+              @open-agent="openAgentModal"
+              @open-person="(target, position) => emit('open-person', target, position)"
+              @open-github-event="emit('open-github-event', $event)"
+              @open-task="emit('open-task', $event)"
+              @jump-message="jumpToMessage"
+              @load-older-replies="loadOlderThreadReplies"
+              @retry-replies="loadThread(activeThreadPanelParent.id)"
+              @pick-attachments="pickThreadAttachments"
+              @remove-attachment="removeThreadAttachment"
+              @stage-dropped-attachments="stageThreadDroppedAttachments"
+              @send-thread-message="sendThreadMessage"
+            />
+          </template>
+        </RoomMessageViewport>
 
+        <!-- The room's requests of you, above the composer: a join request, then the agent asks. -->
+        <slot name="above-composer" />
+        <RoomAskBar v-if="!roomLoading" :room-identifier="roomIdentifier" />
 
         <div
           v-if="roomLoading"
@@ -88,180 +160,133 @@
         <RoomComposer
           v-else
           ref="roomComposer"
+          :active="active"
           :attaching="attaching"
           :attachment-drafts="attachmentDrafts"
-          :attachment-error="attachmentError"
-          :event-previews="composerEventPreviews"
           :message-namespace="messageNamespace"
           :participants="participants"
-          :permission-approvals="permissionApprovals"
-          :permission-error="permissionError"
           :pending-attachment-drafts="pendingAttachmentDrafts"
           :reply-to="replyTarget"
-          :resolving-permission-ids="resolvingPermissionIds"
           :room-identifier="roomIdentifier"
+          :room-label="roomLabel"
+          :latest-message-id="latestRoomMessageId"
           :room-loading="roomLoading"
           :send-error="sendError"
           :sending="sending"
+          :correctable-agents="correctableAgents"
+          :invite-bot="inviteBot"
           @clear-reply="clearReplyTarget"
           @open-add-agent="emit('open-add-agent')"
-          @open-permission-detail="emit('open-permission-detail', $event)"
+          @open-ask-agent="emit('open-ask-agent')"
           @pick-attachments="pickAttachments"
+          @stage-attachments="stageDroppedAttachments"
           @remove-attachment="removeAttachment"
-          @open-event-preview="openEventPreview"
-          @dismiss-event-preview="emit('dismiss-event-preview', $event)"
-          @resolve-permission="(approval, behavior) => emit('resolve-permission', approval, behavior)"
+          @stop-agent-turn="(agentId, approvalId) => emit('stop-agent-turn', agentId, approvalId)"
+          @approval-notice="roomActivity.calm"
           @send-message="handleComposerSend"
+          @steer-turn="(intent, complete) => emit('steer-turn', intent, complete)"
         />
 
-        <DesktopImageViewerModal
+        <ImageViewer
           v-if="activeImageId && roomImages.length"
           :images="roomImages"
           :active-image-id="activeImageId"
-          @close="activeImageId = null"
-          @next="shiftImage(1)"
-          @previous="shiftImage(-1)"
+          @close="closeImageViewer"
+          @next="showNextImage"
+          @previous="showPreviousImage"
         />
       </div>
 
-      <button
-        v-if="activeThreadParent"
-        class="room-thread-backdrop"
-        type="button"
-        aria-label="Close thread"
-        @click="closeThread"
-      ></button>
 
-      <div
-        v-if="activeThreadParent"
-        class="room-thread-resize-handle"
-        role="separator"
-        tabindex="0"
-        aria-label="Resize thread pane"
-        aria-orientation="vertical"
-        :aria-valuemin="threadPaneMinWidth"
-        :aria-valuemax="maxThreadPaneWidth()"
-        :aria-valuenow="threadPaneWidth"
-        :data-resizing="isResizingThreadPane"
-        title="Drag to resize thread pane"
-        @pointerdown="startThreadPaneResize"
-        @keydown.left.prevent="adjustThreadPaneWidth(threadResizeStep)"
-        @keydown.right.prevent="adjustThreadPaneWidth(-threadResizeStep)"
-        @keydown.home.prevent="setThreadPaneWidth(threadPaneMinWidth)"
-        @keydown.end.prevent="setThreadPaneWidth(maxThreadPaneWidth())"
-        @dblclick="resetThreadPaneWidth"
-      ></div>
-
-      <RoomThreadPanel
-        v-bind="{ roomAgentWork, roomAgentWorkStatus }"
-        v-if="activeThreadPanelParent"
-        @message-info="openMessageInfo"
-        :parent="activeThreadPanelParent"
-        :message-namespace="messageNamespace"
-        :initial-thread-summary="activeThreadInitialSummary"
-        :replies="activeThreadReplies"
-        :participants="participants"
-        :room-identifier="roomIdentifier"
-        :sending="sending"
-        :send-error="sendError"
-        :attaching="threadAttaching"
-        :attachment-drafts="threadAttachmentDrafts"
-        :attachment-error="threadAttachmentError"
-        :pending-attachment-drafts="threadPendingAttachmentDrafts"
-        :has-older-replies="activeThreadHasOlder"
-        :loading-older-replies="loadingOlderThreadReplies"
-        :reveal-message-id="threadRevealTargetId"
-        :search-query="searchQuery"
-        :active-search-message-id="activeSearchMessageId"
-        :task-reference-ids="taskReferenceIds"
-        :delivery-receipts-by-message="deliveryReceiptsByMessage"
-        :delivery-recovery-available="deliveryRecoveryAvailable"
-        :continuation-repair-available="continuationRepairAvailable"
-        :room-delivery-skip-available="roomDeliverySkipAvailable"
-        :delivery-retry-keys="deliveryRetryKeys"
-        :continuation-repair-keys="continuationRepairKeys"
-        :room-delivery-skip-keys="roomDeliverySkipKeys"
-        :presence="presence"
-        :supervisor-entries="roomSupervisorEntries"
-        @retry-delivery="(agentId, sourceMessageId) => emit('retry-delivery', agentId, sourceMessageId)"
-        @restore-conversation="(agentId, sourceMessageId) => emit('restore-conversation', agentId, sourceMessageId)"
-        @skip-delivery="(agentId, sourceMessageId) => emit('skip-delivery', agentId, sourceMessageId)"
-        @close="closeThread"
-        @open-image="openImageViewer"
-        @open-agent="openAgentModal"
-        @open-github-event="emit('open-github-event', $event)"
-        @open-task="emit('open-task', $event)"
-        @jump-message="jumpToMessage"
-        @load-older-replies="loadOlderThreadReplies"
-        @pick-attachments="pickThreadAttachments"
-        @remove-attachment="removeThreadAttachment"
-        @stage-dropped-attachments="stageThreadDroppedAttachments"
-        @send-thread-message="sendThreadMessage"
-      />
     </div>
 
-    <RoomMessageInfoSurface
-      :open="messageInfoTargetId !== null"
+    <RoomMessageReceiptPopover
       :room-identifier="roomIdentifier ?? ''"
-      :message-id="messageInfoTargetId ?? ''"
-      :invoker-context="messageInfoInvokerContext"
+      :participants="participants"
       :supervisor-entries="roomSupervisorEntries"
-      @close="messageInfoTargetId = null"
+      :mention-for="receiptMentionFor"
+      :message-link="receiptMessageLink"
       @scroll-to-message="revealMessageFromInfo"
       @inspect-agent="emit('open-agent-detail', $event)"
+      @ask="askFromReceipt"
     />
   </section>
 </template>
 
 <script setup lang="ts">
-import { workspaceAgentTarget } from "../../../domain/room-contributions";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRef, watch } from "vue";
-import type { CSSProperties } from "vue";
+import type { RoomGif } from "../../../../../../../shared/room-expressions.mjs";
+
+import type { ChatScrollPosition } from "../../../domain/chat-scroll";
+import { provideRoomMessageMotion } from "../../../../../../../shared/ui/useRoomMessageMotion";
+import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, provide, ref, shallowReactive, shallowRef, toRef, watch } from "vue";
+import { useDesktopActionToasts } from "../../../composables/useDesktopActionToasts";
+import { useStableIdSet } from "../../../composables/useStableIdSet";
+import PinnedMessages from "../../../../../../../shared/ui/PinnedMessages.vue";
+import { provideRoomMessagePins, useRoomMessagePins } from "../../../composables/useRoomMessagePins";
+import { provideRoomMessageReactions, useMessageViewer, useRoomMessageReactions } from "../../../composables/useRoomMessageReactions";
+import { claudeLimitNotice } from "../../../domain/claude-usage-limit";
+import { savedModelLabel } from "../../../domain/claude-model-labels";
+import { latestFailedAgentMessage } from "../../../domain/room-message-receipts";
+import { agentScheduledRetry } from "../../../domain/scheduled-retry";
+import { provideRoomMessageReceipts, useRoomMessageReceipts, type RoomMessageModelRecoveryAction } from "../../../composables/useRoomMessageReceipts";
+import { buildLetAgentsMessageUrl, isLocalRoomIdentifier } from "../../../domain/room-urls";
 import type {
   DesktopAgentPresence,
-  DesktopManagedAgentPermissionDecisionBehavior,
   DesktopParticipantSummary,
   DesktopReasoningSession,
   DesktopRoomMessage,
+  DesktopRoomSnapshot,
+  DesktopRoomAgentDeliveryAttention,
   DesktopRoomAgentWork,
   DesktopRoomMessageThreadSummary,
   DesktopSupervisorManifestEntry,
   DesktopTaskSummary,
 } from "../../../../../electron/ipc-types";
-import DesktopImageViewerModal from "./DesktopImageViewerModal.vue";
+import ImageViewer from "../../../../../../../shared/ui/image-viewer/ImageViewer.vue";
 import {
   normalizeManagedAgentRoomIdentifier,
-  type ManagedAgentPermissionApproval,
   type ManagedAgentWorkIndicator,
 } from "../../../domain/managed-agents";
 import type { AgentModalTarget } from "./desktop-chat-message/types";
+import type { PersonTarget } from "../../../domain/person-target";
+import type { PersonMenuPosition } from "../../../domain/person-context-menu";
+import type { AgentCorrectionTarget, ComposerSteerIntent } from "../../../domain/agent-inspector";
 import {
   isGitHubRoomMessage,
-  isLowSignalGitHubCheckMessage,
 } from "./desktop-chat-message/github-event";
 import { useDesktopMessageDraft } from "../../../domain/desktop-message-drafts";
+import { useRoomActivity } from "../../../composables/useRoomActivity";
 import RoomComposer from "./room-chat/RoomComposer.vue";
-import type { ComposerEventPreview } from "./room-chat/RoomComposerEventChips.vue";
-import RoomMessageInfoSurface from "./room-chat/RoomMessageInfoSurface.vue";
+import { composerAgentLaunchKey } from "./room-chat/composer-agent-launch";
+import RoomAskBar from "./asks/RoomAskBar.vue";
+import type { RoomInviteBotContext } from "./room-chat/RoomInviteBotPanel.vue";
+import type { ComposerEventPreview } from "./room-chat/composer-event-preview";
+import { stableSteerOffer, type ActivitySteerOffer } from "./room-chat/room-activity";
+import { supervisorEntriesIgnoringActivity } from "../../../domain/supervisor-entries-resource";
+import RoomMessageReceiptPopover from "./room-chat/RoomMessageReceiptPopover.vue";
 import RoomMessageViewport from "./room-chat/RoomMessageViewport.vue";
 import RoomThreadPanel from "./room-chat/RoomThreadPanel.vue";
-import {
-  maxThreadPaneWidthForContainer,
-  shouldOverlayThreadPane,
-  threadPaneDefaultWidth,
-  threadPaneHardMaxWidth,
-  threadPaneMinWidth,
-} from "./room-chat/thread-layout";
 import {
   resolveThreadParent,
   threadParentId,
   threadReplies,
 } from "./room-chat/thread-utils";
 import { useAgentReasoningLauncher } from "./room-chat/useAgentReasoningLauncher";
+import { useRoomTypingNames } from "../../../composables/useRoomTyping";
 import { useRoomAttachments } from "./room-chat/useRoomAttachments";
+import { attachmentProblemNotice, attachmentProblemText } from "./room-chat/attachment-problems";
+import type { CalmNoticeActionKey } from "./room-chat/room-activity";
 import { useRoomImages } from "./room-chat/useRoomImages";
 import { desktopIpc } from "../../../ipc/index.js";
 import { roomMessageRevealDestination } from "../../../domain/room-message-reveal";
+import { attentionResponseAgentNames, attentionResponseAgentNamesKey } from "../../../domain/attention-response";
+import { buildRoomMentionDirectory, roomMentionDirectoryKey } from "../../../domain/room-mention-links";
+import { roomThreadOpenKey, roomThreadReplyKey } from "../../../composables/roomThreadReply";
+import { desktopMessageOutbox, reconcileDesktopMessageOutbox } from "../../../domain/message-outbox";
+import type { DesktopOutgoingMessageAttachment } from "../../../../../electron/ipc-types";
+
+import { deleteRoomContentKey } from "./room-chat/content-deletion";
+import { safeUserVisibleErrorDetail, errorTextForMatching } from "../../../domain/user-visible-error";
 
 const props = defineProps<{
   active: boolean;
@@ -269,7 +294,7 @@ const props = defineProps<{
   threadMessages: DesktopRoomMessage[];
   messageNamespace: string;
   localAgentWork: ManagedAgentWorkIndicator[];
-  deliveryReceiptsByMessage: Record<string, Array<{ agentId: string; agentName: string; state: string; blockedByMessageId: string | null; error: string | null; failureCode: string | null; terminalReason: string | null; attemptCount: number; providerTurnId: string | null }> >;
+  deliveryReceiptsByMessage: Record<string, Array<{ agentId: string; agentName: string; state: string; blockedByMessageId: string | null; error: string | null; failureCode: string | null; terminalReason: string | null; attemptCount: number; providerTurnId: string | null; retry?: DesktopRoomAgentDeliveryAttention["retry"] | null }> >;
   deliveryRecoveryAvailable?: boolean;
   continuationRepairAvailable?: boolean;
   roomDeliverySkipAvailable?: boolean;
@@ -277,11 +302,11 @@ const props = defineProps<{
   continuationRepairKeys?: ReadonlySet<string>;
   roomDeliverySkipKeys?: ReadonlySet<string>;
   revealedMessageId?: string | null;
-  permissionApprovals: ManagedAgentPermissionApproval[];
-  permissionError: string | null;
   composerEventPreviews: ComposerEventPreview[];
   hasFilteredRoomActivity: boolean;
   roomIdentifier: string | null;
+  roomLabel?: string | null;
+  viewerName?: string | null;
   githubEventsVisible: boolean;
   githubEventsAvailable: boolean;
   roomLoading: boolean;
@@ -293,39 +318,61 @@ const props = defineProps<{
   participants: DesktopParticipantSummary[];
   presence: DesktopAgentPresence[];
   supervisorEntries?: DesktopSupervisorManifestEntry[];
+  correctableAgents?: AgentCorrectionTarget[];
   roomAgentWork?: DesktopRoomAgentWork[];
   roomAgentWorkStatus?: string;
   roomAgentWorkTruncated?: boolean;
-  resolvingPermissionIds: Record<string, DesktopManagedAgentPermissionDecisionBehavior>;
   reasoningSessions: DesktopReasoningSession[];
   tasks: DesktopTaskSummary[];
   searchQuery: string;
   activeSearchMessageId: string | null;
-  initialScrollTop?: number | null;
+  initialScrollPosition?: ChatScrollPosition | null;
+  /** "Invite a bot" in the composer's "+" menu; absent for a room kept on this computer. */
+  inviteBot?: RoomInviteBotContext | null;
 }>();
+
+const { pushActionToast } = useDesktopActionToasts();
+const typingNames = useRoomTypingNames(computed(() => props.roomIdentifier ?? ""));
+const messagePins = useRoomMessagePins(computed(() => props.roomIdentifier ?? ""),
+  (message) => pushActionToast(message, "error", 6_000));
+provideRoomMessagePins(messagePins);
+const messageReceipts = useRoomMessageReceipts(computed(() => props.roomIdentifier ?? ""), computed(() => props.messageNamespace ?? ""));
+provideRoomMessageReceipts({ ...messageReceipts, modelRecoveryFor });
+provideRoomMessageReactions(useRoomMessageReactions(
+  computed(() => props.roomIdentifier ?? ""),
+  (message) => pushActionToast(message, "error", 6_000),
+));
 
 /*
  * Keep provider resolution anchored to the room currently being rendered.
  * The manifest is the authoritative local record even when older message and
  * participant snapshots contain only the generic "Supervisor worker" label.
  */
-const roomSupervisorEntries = computed(() => {
+const roomSupervisorEntries = computed<DesktopSupervisorManifestEntry[]>((previous) => {
   const roomIdentifier = normalizeManagedAgentRoomIdentifier(props.roomIdentifier);
-  return (props.supervisorEntries ?? []).filter((entry) =>
+  const next = (props.supervisorEntries ?? []).filter((entry) =>
     normalizeManagedAgentRoomIdentifier(entry.roomId) === roomIdentifier
   );
+  return previous?.length === next.length && next.every((entry, index) => entry === previous[index]) ? previous : next;
 });
+// The timeline's copy changes only when something it renders changes.
+const timelineSupervisorEntries = computed<DesktopSupervisorManifestEntry[]>((previous) =>
+  supervisorEntriesIgnoringActivity(previous, roomSupervisorEntries.value));
 
 const emit = defineEmits<{
-  "send-message": [text: string, replyTo: string | null, attachments: Array<{ upload_id: string }>, threadRootId: string | null, complete: (sent: boolean) => void];
+  "send-message": [text: string, replyTo: string | null, attachments: DesktopOutgoingMessageAttachment[], threadRootId: string | null, complete: (sent: boolean) => void, gif?: RoomGif | null];
   "load-older": [];
+  "content-deleted": [roomIdentifier: string];
   "discard-attachment": [uploadId: string];
   "open-reasoning": [sessionId: string];
   "open-agent-reasoning-fallback": [target: AgentModalTarget];
   "open-agent-detail": [target: AgentModalTarget];
+  "open-person": [target: PersonTarget, position: PersonMenuPosition];
+  "steer-turn": [intent: ComposerSteerIntent, complete: (error: string | null) => void];
   "open-add-agent": [];
-  "open-permission-detail": [approval: ManagedAgentPermissionApproval];
-  "scroll-position": [scrollTop: number];
+  "open-tour": [];
+  "open-ask-agent": [];
+  "scroll-position": [scrollTop: ChatScrollPosition];
   "open-github-event": [url: string];
   "open-events": [];
   "open-task": [taskId: string];
@@ -335,51 +382,107 @@ const emit = defineEmits<{
   "reveal-message": [messageId: string];
   "message-reveal-unavailable": [messageId: string];
   "dismiss-event-preview": [messageId: string];
-  "resolve-permission": [
-    approval: ManagedAgentPermissionApproval,
-    behavior: DesktopManagedAgentPermissionDecisionBehavior,
-  ];
   "thread-read": [threadRootId: string, summary: DesktopRoomMessageThreadSummary];
+  "stop-agent-turn": [agentId: string, approvalId: string];
+  "post-agent-answer-now": [agentId: string, sourceMessageId: string | null];
 }>();
 
-const threadLayoutAnimationMs = 250;
-const taskReferenceIds = computed<ReadonlySet<string>>(() =>
-  new Set(props.tasks.map((task) => task.id))
-);
-const threadResizeStep = 24;
+
+const threadLayoutAnimationMs = 260;
+const readingThreadLatest = ref(false);
+const threadScrollPositions = new Map<string, number>();
+const taskReferenceIds = useStableIdSet(() => props.tasks.map((task) => task.id));
 const activeThreadParentId = ref<string | null>(null);
 const threadRevealTargetId = ref<string | null>(null);
 const { quote: replyTarget } = useDesktopMessageDraft(() => props.messageNamespace);
+provideRoomMessageMotion(() => props.messageNamespace);
+
 const messageViewport = ref<InstanceType<typeof RoomMessageViewport> | null>(null);
 const roomComposer = ref<InstanceType<typeof RoomComposer> | null>(null);
-const threadLayoutElement = ref<HTMLElement | null>(null);
-const threadLayoutWidth = ref(0);
+// The line above the composer: joins and leaves, GitHub updates, live work,
+// typing, and the Steer offer for a draft that names an agent mid-turn.
+const roomActivity = useRoomActivity({
+  presence: () => props.presence,
+  scope: () => props.roomIdentifier,
+  ready: () => !props.roomLoading,
+  eventPreviews: () => props.composerEventPreviews,
+  drafting: () => roomComposer.value?.drafting ?? false,
+});
+// The same object while the target is the same, so typing more of the draft
+// does not redraw the message list.
+const steerOffer = computed<ActivitySteerOffer | null>((previous) =>
+  stableSteerOffer(previous, roomComposer.value?.steerActivityTarget));
+function steerComposerDraft(): void {
+  roomComposer.value?.steer(roomActivity.confirmSteer);
+}
 const threadReturnFocusElement = ref<HTMLElement | null>(null);
 const transientHighlightMessageId = ref<string | null>(null);
-const threadPaneWidth = ref(threadPaneDefaultWidth);
-const isResizingThreadPane = ref(false);
 const fetchedThreadRootId = ref<string | null>(null);
 const fetchedThreadRoot = ref<DesktopRoomMessage | null>(null);
 const fetchedThreadReplies = ref<DesktopRoomMessage[]>([]);
 const fetchedThreadHasOlder = ref(false);
 const loadingOlderThreadReplies = ref(false);
+const loadingThreadId = ref<string | null>(null);
+let threadRequestRevision = 0;
 const threadSummaryOverrides = ref(new Map<string, DesktopRoomMessageThreadSummary>());
 const openedThreadSummaries = ref(new Map<string, DesktopRoomMessageThreadSummary>());
 const lastMarkedThreadReadKey = ref<string | null>(null);
 let transientHighlightTimeout: number | null = null;
-let threadPaneResizeState: { startX: number; startWidth: number; cursor: string; userSelect: string } | null = null;
-let threadLayoutResizeObserver: ResizeObserver | null = null;
+// Messages name agents by room display name, never by their routing handle.
+provide(attentionResponseAgentNamesKey, computed(() =>
+  attentionResponseAgentNames([...props.participants, ...props.presence])
+));
+// @mentions in messages open the participant they name.
+const mentionDirectory = computed(() => buildRoomMentionDirectory(props.participants, props.presence));
+provide(roomMentionDirectoryKey, mentionDirectory);
+// A demo's "Send to thread" posts through the thread composer's own path.
+provide(roomThreadReplyKey, (threadRootId, text, attachments) =>
+  new Promise<boolean>((resolve) => sendThreadMessage(text, threadRootId, null, attachments, resolve)));
+// Its "Open thread" shows the reply it just sent.
+provide(roomThreadOpenKey, (threadRootId) => openThread(threadRootId));
+const deletingContent = ref(false);
+provide(deleteRoomContentKey, async (input) => {
+  if (!props.roomIdentifier || deletingContent.value) return;
+  const description = input.kind === "thread" ? "this entire thread, including all replies and attachments" : input.kind === "attachment" ? "this attachment from the sent message" : "this message and its attachments";
+  if (!window.confirm(`Permanently delete ${description}? This cannot be undone.`)) return;
+  deletingContent.value = true;
+  try {
+    await desktopIpc.room.deleteContent(props.roomIdentifier, input);
+    clearReplyTarget();
+    threadSummaryOverrides.value.clear();
+    openedThreadSummaries.value.clear();
+    if (input.kind === "thread" || input.id === activeThreadParentId.value) closeThread();
+    fetchedThreadRoot.value = null;
+    fetchedThreadReplies.value = [];
+    emit("content-deleted", props.roomIdentifier);
+    if (activeThreadParentId.value) await loadThread(activeThreadParentId.value);
+  } catch (error) {
+    window.alert(safeUserVisibleErrorDetail(error, "Content could not be deleted."));
+  } finally { deletingContent.value = false; }
+});
+
 const messagesWithThreadOverrides = computed(() => applyThreadSummaryOverrides(props.messages));
+// The newest saved message: when it changes the composer asks again for a suggested reply.
+const latestRoomMessageId = computed(() => {
+  for (let index = props.messages.length - 1; index >= 0; index -= 1) {
+    const id = props.messages[index]?.id;
+    if (typeof id === "string" && /^msg_\d+$/.test(id)) return id;
+  }
+  return null;
+});
 const threadMessagesWithThreadOverrides = computed(() => applyThreadSummaryOverrides(props.threadMessages));
-const threadLayoutStyle = computed<CSSProperties>(() => ({
-  "--room-thread-pane-width": `${threadPaneWidth.value}px`,
-}));
-const threadPaneOverlay = computed(() => shouldOverlayThreadPane(threadLayoutWidth.value));
 const activeThreadParent = computed(() =>
   fetchedThreadRootId.value === activeThreadParentId.value && fetchedThreadRoot.value
     ? applyThreadSummaryOverride(fetchedThreadRoot.value)
     : resolveThreadParent(threadMessagesWithThreadOverrides.value, activeThreadParentId.value)
 );
+// Search and pinned-message reveals may fetch a root outside the loaded room page.
+const timelineMessagesWithThreadRoot = computed(() => {
+  const root = activeThreadParent.value;
+  return root && !messagesWithThreadOverrides.value.some(message => message.id === root.id)
+    ? mergeThreadMessages(messagesWithThreadOverrides.value, [root])
+    : messagesWithThreadOverrides.value;
+});
 const activeThreadPanelParent = computed(() => activeThreadParent.value);
 const activeThreadInitialSummary = computed(() =>
   activeThreadPanelParent.value
@@ -409,13 +512,18 @@ const {
   activeImageId,
   roomImages,
   openImageViewer,
-  shiftImage,
+  closeImageViewer,
+  showNextImage,
+  showPreviousImage,
 } = useRoomImages(threadImageMessages);
+// The room view stays alive behind Settings and Inbox; an open viewer would
+// keep the page scroll locked there.
+onDeactivated(closeImageViewer);
 
 const {
   attaching,
   attachmentDrafts,
-  attachmentError,
+  attachmentProblem,
   handleAttachmentDragEnter,
   handleAttachmentDragLeave,
   handleAttachmentDragOver,
@@ -424,15 +532,26 @@ const {
   pendingAttachmentDrafts,
   pickAttachments,
   removeAttachment,
+  retryAttachments,
+  stageDroppedAttachments,
 } = useRoomAttachments({
   roomIdentifier: toRef(props, "roomIdentifier"),
   discardAttachment: (uploadId) => emit("discard-attachment", uploadId),
 });
 
+// A file that did not attach gets one calm line above the composer, never raw error text.
+watch(attachmentProblem, (problem) => {
+  if (problem) roomActivity.calm(attachmentProblemNotice(problem));
+});
+function runCalmAction(key: CalmNoticeActionKey): void {
+  if (key === "choose-attachment") void pickAttachments();
+  else if (key === "retry-attachment") void retryAttachments();
+}
+
 const {
   attaching: threadAttaching,
   attachmentDrafts: threadAttachmentDrafts,
-  attachmentError: threadAttachmentError,
+  attachmentProblem: threadAttachmentProblem,
   clearAttachmentDrafts: clearThreadAttachmentDrafts,
   pendingAttachmentDrafts: threadPendingAttachmentDrafts,
   pickAttachments: pickThreadAttachments,
@@ -451,7 +570,12 @@ const { openAgentModal } = useAgentReasoningLauncher({
   openAgentDetail: (target) => emit("open-agent-detail", target),
 });
 
-function openThread(messageId: string, refresh = true): void {
+function toggleThread(messageId: string): void {
+  if (activeThreadParentId.value === messageId) closeThread();
+  else openThread(messageId);
+}
+
+function openThread(messageId: string, refresh = true, revealMessageId: string | null = null): void {
   if (document.activeElement instanceof HTMLElement) {
     threadReturnFocusElement.value = document.activeElement;
   }
@@ -460,6 +584,7 @@ function openThread(messageId: string, refresh = true): void {
     clearThreadAttachmentDrafts();
   }
   forgetOpenedThreadSummary(messageId);
+  threadRevealTargetId.value = revealMessageId;
   activeThreadParentId.value = messageId;
   if (refresh) void loadThread(messageId);
 }
@@ -487,7 +612,9 @@ function quoteSelectedText(messageId: string, selectedText: string): void {
     : null;
 }
 
+/** View or Details on a GitHub update: open it, and it leaves the line. */
 function openEventPreview(event: ComposerEventPreview): void {
+  emit("dismiss-event-preview", event.id);
   if (event.url) {
     emit("open-github-event", event.url);
     return;
@@ -510,97 +637,31 @@ function closeThread(): void {
   });
 }
 
-function startThreadPaneResize(event: PointerEvent): void {
-  if (event.button !== 0) return;
-  event.preventDefault();
-  messageViewport.value?.preserveScrollAnchorOnNextLayout(threadLayoutAnimationMs);
-  threadPaneResizeState = {
-    startX: event.clientX,
-    startWidth: threadPaneWidth.value,
-    cursor: document.body.style.cursor,
-    userSelect: document.body.style.userSelect,
-  };
-  isResizingThreadPane.value = true;
-  document.body.style.cursor = "col-resize";
-  document.body.style.userSelect = "none";
-  window.addEventListener("pointermove", handleThreadPaneResize);
-  window.addEventListener("pointerup", stopThreadPaneResize);
-  window.addEventListener("pointercancel", stopThreadPaneResize);
-}
-
-function handleThreadPaneResize(event: PointerEvent): void {
-  const state = threadPaneResizeState;
-  if (!state) return;
-  event.preventDefault();
-  messageViewport.value?.preserveScrollAnchorOnNextLayout(80);
-  setThreadPaneWidth(state.startWidth + state.startX - event.clientX, false);
-}
-
-function stopThreadPaneResize(): void {
-  const state = threadPaneResizeState;
-  if (state) {
-    document.body.style.cursor = state.cursor;
-    document.body.style.userSelect = state.userSelect;
-  }
-  threadPaneResizeState = null;
-  isResizingThreadPane.value = false;
-  window.removeEventListener("pointermove", handleThreadPaneResize);
-  window.removeEventListener("pointerup", stopThreadPaneResize);
-  window.removeEventListener("pointercancel", stopThreadPaneResize);
-}
-
-function adjustThreadPaneWidth(delta: number): void {
-  setThreadPaneWidth(threadPaneWidth.value + delta);
-}
-
-function resetThreadPaneWidth(): void {
-  setThreadPaneWidth(threadPaneDefaultWidth);
-}
-
-function setThreadPaneWidth(width: number, preserveAnchor = true): void {
-  const nextWidth = clampThreadPaneWidth(width);
-  if (nextWidth === threadPaneWidth.value) return;
-  if (preserveAnchor) {
-    messageViewport.value?.preserveScrollAnchorOnNextLayout(threadLayoutAnimationMs);
-  }
-  threadPaneWidth.value = nextWidth;
-}
-
-function clampThreadPaneWidth(width: number): number {
-  return Math.round(Math.min(Math.max(width, threadPaneMinWidth), maxThreadPaneWidth()));
-}
-
-function maxThreadPaneWidth(): number {
-  const containerWidth = threadLayoutWidth.value || threadLayoutElement.value?.clientWidth || 0;
-  return containerWidth
-    ? maxThreadPaneWidthForContainer(containerWidth)
-    : threadPaneHardMaxWidth;
-}
-
-function clampThreadPaneToViewport(): void {
-  if (threadPaneOverlay.value) return;
-  threadPaneWidth.value = clampThreadPaneWidth(threadPaneWidth.value);
-}
-
-function syncThreadLayoutWidth(): void {
-  const width = threadLayoutElement.value?.clientWidth || 0;
-  threadLayoutWidth.value = width;
-  if (!shouldOverlayThreadPane(width)) clampThreadPaneToViewport();
-}
-
 function sendThreadMessage(
   text: string,
   threadRootId: string,
   replyToId: string | null,
   attachments: Array<{ upload_id: string }>,
   complete: (sent: boolean) => void,
+  gif?: RoomGif | null,
 ): void {
   const namespace = props.messageNamespace;
-  emit("send-message", text, replyToId, attachments, threadRootId, (sent) => {
+  const outgoingAttachments: DesktopOutgoingMessageAttachment[] = attachments.map((attachment) => {
+    const draft = threadAttachmentDrafts.value.find((item) => item.uploadId === attachment.upload_id);
+    return draft
+      ? {
+          upload_id: attachment.upload_id,
+          fileName: draft.fileName,
+          mimeType: draft.mimeType,
+          sizeBytes: draft.sizeBytes,
+        }
+      : { upload_id: attachment.upload_id };
+  });
+  emit("send-message", text, replyToId, outgoingAttachments, threadRootId, (sent) => {
     if (namespace !== props.messageNamespace) return;
     if (sent) threadAttachmentDrafts.value = threadAttachmentDrafts.value.filter((draft) => !attachments.some((attachment) => attachment.upload_id === draft.uploadId));
     complete(sent);
-  });
+  }, gif);
 }
 
 async function loadThread(threadRootId: string): Promise<void> {
@@ -609,19 +670,30 @@ async function loadThread(threadRootId: string): Promise<void> {
   if (!roomIdentifier) return;
   const roomApi = desktopIpc.room;
   if (!roomApi?.getThread) return;
+  const revision = ++threadRequestRevision;
+  const isCurrent = () => revision === threadRequestRevision
+    && isActiveThreadContext(threadRootId, roomIdentifier, messageNamespace);
+  loadingThreadId.value = threadRootId;
   try {
     const page = await roomApi.getThread(roomIdentifier, threadRootId);
-    if (!isActiveThreadContext(threadRootId, roomIdentifier, messageNamespace)) return;
+    if (!isCurrent()) return;
+    reconcileDesktopMessageOutbox(roomIdentifier, page.replies, messageNamespace);
     fetchedThreadRootId.value = threadRootId;
     rememberOpenedThreadSummary(threadRootId, page.root.thread ?? page.summary);
     applyThreadSummary(threadRootId, page.summary);
     fetchedThreadRoot.value = applyThreadSummaryOverride(page.root);
     fetchedThreadReplies.value = page.replies;
     fetchedThreadHasOlder.value = page.hasOlder;
-    const lastMessageId = page.replies.at(-1)?.id || page.root.id;
-    await markThreadRead(threadRootId, lastMessageId, roomIdentifier, messageNamespace);
-  } catch {
+
+  } catch (error) {
+    if (/Thread not found/.test(errorTextForMatching(error)) && isCurrent()) {
+      fetchedThreadRoot.value = null;
+      fetchedThreadReplies.value = [];
+      closeThread();
+    }
     // Keep the already loaded room messages usable if the thread endpoint is unavailable.
+  } finally {
+    if (revision === threadRequestRevision) loadingThreadId.value = null;
   }
 }
 
@@ -639,6 +711,7 @@ async function loadOlderThreadReplies(): Promise<void> {
   try {
     const page = await roomApi.getThread(roomIdentifier, threadRootId, beforeMessageId);
     if (!isActiveThreadContext(threadRootId, roomIdentifier, messageNamespace)) return;
+    reconcileDesktopMessageOutbox(roomIdentifier, page.replies, messageNamespace);
     applyThreadSummary(threadRootId, page.summary);
     fetchedThreadRootId.value = threadRootId;
     fetchedThreadRoot.value = applyThreadSummaryOverride(page.root);
@@ -677,8 +750,7 @@ async function markThreadRead(
 }
 
 function isThreadMessageVisible(message: DesktopRoomMessage): boolean {
-  return !isLowSignalGitHubCheckMessage(message)
-    && (props.githubEventsVisible || !isGitHubRoomMessage(message));
+  return props.githubEventsVisible || !isGitHubRoomMessage(message);
 }
 
 function isActiveThreadContext(
@@ -747,8 +819,8 @@ function jumpToMessage(messageId: string): void {
   if (destination.kind === "thread") {
     // The source graph already contains this exact reply. Render it directly;
     // a refresh RPC must not be allowed to turn a known link into a no-op.
-    threadRevealTargetId.value = messageId;
-    openThread(destination.threadRootId, false);
+    openThread(destination.threadRootId, false, messageId);
+    void nextTick(() => messageViewport.value?.scrollToMessage(destination.threadRootId));
     return;
   }
   if (destination.kind === "history") {
@@ -773,23 +845,133 @@ function requestMessageReveal(messageId: string): void {
   emit("reveal-message", messageId);
 }
 
-const messageInfoTargetId = ref<string | null>(null);
-const messageInfoInvokerContext = ref<"timeline" | "thread-root" | "thread-reply" | null>(null);
-
-// Message info is scoped to the full message-identity namespace, not just
-// the room id: a namespace change re-keys message ids even within one room,
-// so the open card (or an in-flight fetch target) must never outlive either.
+// Receipts are scoped to the full message-identity namespace, not just the
+// room id: a namespace change re-keys message ids even within one room, so an
+// open receipt must never outlive either.
 watch(() => [props.roomIdentifier, props.messageNamespace] as const, () => {
-  messageInfoTargetId.value = null;
+  messageReceipts.close();
 });
 
-function openMessageInfo(messageId: string, context: "timeline" | "thread-root" | "thread-reply"): void {
-  messageInfoTargetId.value = messageId;
-  messageInfoInvokerContext.value = context;
+/** The exact mention that reaches one agent: its name when only it has that name, else its key. */
+function receiptMentionFor(agentKey: string, displayName: string): string {
+  const byName = mentionDirectory.value.resolve(displayName);
+  const handle = displayName.replace(/\s+/g, "");
+  return byName?.kind === "agent" && byName.key === `agent:${agentKey.toLowerCase()}` && /^[\w.-]+$/.test(handle)
+    ? `@${handle}`
+    : `@agent:${agentKey}`;
 }
 
+function receiptMessageLink(messageId: string): string | null {
+  return props.roomIdentifier && !isLocalRoomIdentifier(props.roomIdentifier)
+    ? buildLetAgentsMessageUrl(props.roomIdentifier, messageId)
+    : null;
+}
+
+/** Ask is a reply to your own message that mentions one agent: the agent reads your message as the reply's context. */
+function askFromReceipt(messageId: string, threadRootId: string | null, target: { mention: string }, done: (sent: boolean) => void): void {
+  const namespace = props.messageNamespace;
+  emit("send-message", target.mention, messageId, [], threadRootId, (sent) => {
+    if (namespace !== props.messageNamespace) return;
+    done(sent);
+  });
+}
+
+interface ModelRecovery {
+  key: string;
+  entryId: string;
+  agentKey: string;
+  agentName: string;
+  messageId: string;
+  threadRootId: string | null;
+  limitFamily: string;
+}
+
+type ModelRetry = ModelRecovery & { modelLabel: string; state: "ready" | "sending" | "error" };
+
+const agentLaunchHost = inject(composerAgentLaunchKey, null);
+const viewer = useMessageViewer();
+const openingModelRecovery = shallowRef<ModelRecovery | null>(null);
+const modelRetries = shallowReactive(new Map<string, ModelRetry | "sent">());
+
+function modelRecoveryFor(message: DesktopRoomMessage, agentId: string): RoomMessageModelRecoveryAction | null {
+  const login = (viewer.value?.login ?? agentLaunchHost?.context().viewerLogin)?.toLowerCase();
+  if (!props.active || !login || message.outgoing || message.agentIdentity || message.source !== "browser"
+    || (message.senderProfile?.login ?? message.sender).toLowerCase() !== login) return null;
+
+  const key = JSON.stringify([agentId, message.id]);
+  const retry = modelRetries.get(key);
+  if (retry === "sent") return null;
+  const entry = roomSupervisorEntries.value.find((agent) => agent.id === agentId && agent.desiredState === "running");
+  if (retry) {
+    return {
+      modelLabel: retry.modelLabel,
+      retrying: retry.state === "sending",
+      retryError: retry.state === "error",
+      disabled: props.sending || entry?.agentKey !== retry.agentKey || Boolean(entry.deliveryAttention),
+      activate: () => retryOriginalMessage(key),
+    };
+  }
+
+  const openAgent = agentLaunchHost?.openAgent;
+  if (!entry?.agentKey || !openAgent) return null;
+  // A continuation that never ran cannot supersede the outcome of the original ask.
+  const receipts = entry.deliveryReceipts ?? [];
+  const receipt = latestFailedAgentMessage({
+    deliveryReceipts: receipts.filter((delivery) =>
+      !delivery.sourceMessageId.startsWith("task-continuation:") || Boolean(delivery.providerTurnId)),
+  });
+  const limitFamily = claudeLimitNotice(receipt?.error, entry.provider)?.modelFamily;
+  if (!limitFamily || receipt?.sourceMessageId !== message.id) return null;
+  if (entry.deliveryAttention) return { blocked: true, activate: () => openAgent(entry.id, "diagnostics") };
+  if (agentScheduledRetry(receipts)) return null;
+  const recovery = {
+    key, entryId: entry.id, agentKey: entry.agentKey, agentName: entry.displayName,
+    messageId: message.id, threadRootId: threadParentId(message), limitFamily,
+  };
+  return {
+    activate() {
+      openAgent(entry.id, "settings");
+      openingModelRecovery.value = recovery;
+    },
+  };
+}
+
+function cancelModelRecoverySwitch(): void {
+  openingModelRecovery.value = null;
+}
+
+function finishModelRecovery(entryId: string, provider: string, model: string | null): boolean {
+  const recovery = openingModelRecovery.value;
+  const family = /^(?:claude-)?(fable|opus|sonnet|haiku)(?:[-\s\[]|$)/i.exec(model?.trim() ?? "")?.[1]?.toLowerCase();
+  if (!props.active || recovery?.entryId !== entryId || !model?.trim() || family === recovery.limitFamily) return false;
+  modelRetries.set(recovery.key, { ...recovery, modelLabel: savedModelLabel(provider, model), state: "ready" });
+  openingModelRecovery.value = null;
+  return true;
+}
+
+function retryOriginalMessage(key: string): void {
+  const retry = modelRetries.get(key);
+  if (!retry || retry === "sent" || retry.state === "sending" || !props.active || props.sending) return;
+  const available = roomSupervisorEntries.value.some((entry) => entry.id === retry.entryId
+    && entry.agentKey === retry.agentKey && entry.desiredState === "running" && !entry.deliveryAttention);
+  if (!available) return;
+  const sending: ModelRetry = { ...retry, state: "sending" };
+  modelRetries.set(key, sending);
+  askFromReceipt(retry.messageId, retry.threadRootId, {
+    mention: receiptMentionFor(retry.agentKey, retry.agentName),
+  }, (sent) => {
+    if (modelRetries.get(key) !== sending) return;
+    modelRetries.set(key, sent ? "sent" : { ...retry, state: "error" });
+  });
+}
+
+watch(() => [props.roomIdentifier, props.messageNamespace] as const, () => {
+  modelRetries.clear();
+  openingModelRecovery.value = null;
+});
+
 function revealMessageFromInfo(messageId: string): void {
-  messageInfoTargetId.value = null;
+  messageReceipts.close();
   jumpToMessage(messageId);
   emit("reveal-message", messageId);
 }
@@ -806,26 +988,41 @@ function handleComposerSend(
   replyToId: string | null,
   attachments: Array<{ upload_id: string }>,
   complete: (sent: boolean) => void,
+  gif?: RoomGif | null,
 ): void {
   const namespace = props.messageNamespace;
   const submittedReply = replyTarget.value;
-  emit("send-message", text, replyToId, attachments, null, (sent) => {
+  const outgoingAttachments: DesktopOutgoingMessageAttachment[] = attachments.map((attachment) => {
+    const draft = attachmentDrafts.value.find((item) => item.uploadId === attachment.upload_id);
+    return draft
+      ? {
+          upload_id: attachment.upload_id,
+          fileName: draft.fileName,
+          mimeType: draft.mimeType,
+          sizeBytes: draft.sizeBytes,
+        }
+      : { upload_id: attachment.upload_id };
+  });
+  emit("send-message", text, replyToId, outgoingAttachments, null, (sent) => {
     if (namespace !== props.messageNamespace) return;
     if (sent) {
       if (replyTarget.value === submittedReply) clearReplyTarget();
       attachmentDrafts.value = attachmentDrafts.value.filter((draft) => !attachments.some((attachment) => attachment.upload_id === draft.uploadId));
     }
     complete(sent);
-  });
+  }, gif);
 }
 
 watch(toRef(props, "messageNamespace"), () => {
   activeThreadParentId.value = null;
+  threadRevealTargetId.value = null;
   fetchedThreadRootId.value = null;
   fetchedThreadRoot.value = null;
   fetchedThreadReplies.value = [];
   fetchedThreadHasOlder.value = false;
   loadingOlderThreadReplies.value = false;
+  loadingThreadId.value = null;
+  threadRequestRevision++;
   threadSummaryOverrides.value = new Map();
   openedThreadSummaries.value = new Map();
   lastMarkedThreadReadKey.value = null;
@@ -838,49 +1035,52 @@ watch(
     const searchResult = threadMessagesWithThreadOverrides.value.find((message) => message.id === messageId);
     const parentId = searchResult ? threadParentId(searchResult) : null;
     if (parentId) {
-      activeThreadParentId.value = parentId;
-      void loadThread(parentId);
+      openThread(parentId, true, messageId);
+      void nextTick(() => messageViewport.value?.scrollToMessage(parentId));
     }
+  },
+);
+
+watch(
+  [() => fetchedThreadReplies.value, () => desktopMessageOutbox.value.length],
+  ([replies]) => {
+    if (!props.roomIdentifier || replies.length === 0) return;
+    reconcileDesktopMessageOutbox(props.roomIdentifier, replies, props.messageNamespace);
   },
 );
 
 watch(
   () => props.threadMessages,
   () => {
-    if (activeThreadParentId.value && !activeThreadParent.value) {
-      activeThreadParentId.value = null;
+    if (activeThreadParentId.value) {
+      threadSummaryOverrides.value.clear();
+      openedThreadSummaries.value.clear();
+      void loadThread(activeThreadParentId.value);
     }
   },
 );
 
-watch(
-  () => [activeThreadParent.value?.id || null, activeThreadReplies.value.filter(message => !message.outgoing).at(-1)?.id || null] as const,
-  ([threadRootId, latestReplyId]) => {
-    if (!threadRootId || !latestReplyId) return;
-    void markThreadRead(threadRootId, latestReplyId);
-  },
-);
 
-onMounted(() => {
-  syncThreadLayoutWidth();
-  if (typeof ResizeObserver !== "undefined" && threadLayoutElement.value) {
-    threadLayoutResizeObserver = new ResizeObserver(syncThreadLayoutWidth);
-    threadLayoutResizeObserver.observe(threadLayoutElement.value);
-  }
-  window.addEventListener("resize", syncThreadLayoutWidth);
-});
 
 function focusComposerWithMention(mentionText: string): void {
   roomComposer.value?.focusWithMention(mentionText);
 }
 
-defineExpose({ openThread, focusComposerWithMention });
+async function revealThread(messageId: string, replyId?: string): Promise<void> {
+  const namespace = props.messageNamespace;
+  openThread(messageId, false, replyId);
+  await nextTick();
+  const revealed = messageViewport.value?.scrollToMessage(messageId, replyId ? "instant" : undefined);
+  await loadThread(messageId);
+  if (!revealed && namespace === props.messageNamespace && activeThreadParentId.value === messageId) {
+    await nextTick();
+    messageViewport.value?.scrollToMessage(messageId, replyId ? "instant" : undefined);
+  }
+}
+
+defineExpose({ openThread: revealThread, focusComposerWithMention, cancelModelRecoverySwitch, finishModelRecovery });
 
 onBeforeUnmount(() => {
-  window.removeEventListener("resize", syncThreadLayoutWidth);
-  threadLayoutResizeObserver?.disconnect();
-  threadLayoutResizeObserver = null;
-  stopThreadPaneResize();
   if (transientHighlightTimeout !== null) {
     window.clearTimeout(transientHighlightTimeout);
   }

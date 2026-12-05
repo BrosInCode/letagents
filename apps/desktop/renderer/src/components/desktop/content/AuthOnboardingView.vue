@@ -14,7 +14,10 @@
         <path d="m7.5 7.5 2.5 2.5-2.5 2.5" />
       </svg>
     </button>
-    <div class="auth-access-card" :data-access-state="cardState" data-testid="auth-access-panel">
+    <!-- The first load shows the ink; any answer (a refusal, an error, a sign-in step) replaces it. -->
+    <Transition name="auth-stage" mode="out-in">
+    <InkRoomLoader v-if="shownState === 'loading' && inkLoader !== false" key="ink" :label="roomLabel" />
+    <div v-else-if="shownState !== 'loading'" key="card" class="auth-access-card" :data-access-state="shownState" data-testid="auth-access-panel">
       <p class="auth-room-line">
         <span class="auth-dot" aria-hidden="true"></span>
         <code>{{ roomLabel }}</code>
@@ -22,13 +25,8 @@
       </p>
 
       <Transition name="auth-state" mode="out-in">
-        <div :key="cardState" class="auth-state">
-          <template v-if="cardState === 'loading'">
-            <h1>Opening the room…</h1>
-            <div class="auth-skeleton" aria-hidden="true"><i></i><i></i><i></i></div>
-          </template>
-
-          <template v-else-if="cardState === 'connect'">
+        <div :key="shownState" class="auth-state">
+          <template v-if="shownState === 'connect'">
             <h1>Connect GitHub to open this room</h1>
             <p>Approve once in your browser. This app remembers access after that.</p>
             <div class="auth-actions">
@@ -51,7 +49,7 @@
             </div>
           </template>
 
-          <template v-else-if="cardState === 'code' && pendingAuth">
+          <template v-else-if="shownState === 'code' && pendingAuth">
             <div class="auth-code-block" data-testid="auth-pending-device-flow">
               <small>Check this code in your browser</small>
               <strong data-testid="auth-user-code">{{ pendingAuth.userCode }}</strong>
@@ -99,7 +97,7 @@
             </div>
           </template>
 
-          <template v-else-if="cardState === 'connected'">
+          <template v-else-if="shownState === 'connected'">
             <h1>GitHub connected</h1>
             <p>Open the room to load its messages, tasks, and agents.</p>
             <div class="auth-actions">
@@ -124,7 +122,7 @@
             </div>
           </template>
 
-          <template v-else-if="cardState === 'forbidden'">
+          <template v-else-if="shownState === 'forbidden'">
             <h1>{{ forbiddenTitle }}</h1>
             <p>This account doesn't have access to the repository behind it. Switch accounts, or ask a repo admin for access.</p>
             <span v-if="authStatus?.account" class="auth-account-chip" data-testid="auth-account">
@@ -156,16 +154,28 @@
             </div>
           </template>
 
-          <template v-else-if="cardState === 'missing'">
+          <RoomJoinAccess
+            v-else-if="shownState === 'membership' || shownState === 'repo_collaborator'"
+            :access="access"
+            :account="authStatus?.account ?? null"
+            :busy="busy"
+            :now="now"
+            @refresh-room="$emit('refresh-room')"
+            @sign-out="$emit('sign-out')"
+          />
+
+          <template v-else-if="shownState === 'missing'">
             <h1>Choose a room to begin</h1>
             <p>Pick a room from the sidebar, or create one to start working with agents.</p>
           </template>
 
           <template v-else>
-            <h1>This room didn't load</h1>
+            <h1>{{ githubUnavailable ? "GitHub is not answering" : "This room didn't load" }}</h1>
             <p>
-              LetAgents couldn't reach the room server.
-              <template v-if="retrySecondsLeft !== null">
+              <template v-if="githubUnavailable">LetAgents could not check your role on this repository, because GitHub did not answer.</template>
+              <template v-else>LetAgents couldn't reach the room server.</template>
+              <template v-if="retrying">Retrying…</template>
+              <template v-else-if="retrySecondsLeft !== null">
                 <template v-if="retrySecondsLeft > 0">
                   It usually recovers on its own — retrying in
                   <b data-testid="auth-retry-countdown">{{ retrySecondsLeft }}</b>s.
@@ -190,26 +200,32 @@
 
       <p v-if="effectiveFeedback" class="auth-feedback" data-testid="auth-feedback">{{ effectiveFeedback }}</p>
     </div>
+    </Transition>
   </section>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import InkRoomLoader from "./InkRoomLoader.vue";
 import type {
   DesktopAuthStatus,
   DesktopPendingDeviceAuth,
   DesktopRoomAccess,
 } from "../../../../../electron/ipc-types";
 import { friendlyRoomLabel } from "../../../domain/git-rooms";
+import RoomJoinAccess from "./RoomJoinAccess.vue";
 import { loginInitials } from "../../../domain/initials";
 import { useCopyIndicator } from "../../../composables/useCopyIndicator";
 import type { SidebarMode } from "../types";
 import {
+  REPO_ACCESS_UNAVAILABLE_CODE,
   nextRetryStep,
   resolveAuthCardState,
+  retryBackoffFor,
   retryDeadlineAt,
   retrySecondsLeft as computeRetrySecondsLeft,
 } from "./auth-onboarding";
+import type { AuthCardState } from "./auth-onboarding";
 
 const props = defineProps<{
   access: DesktopRoomAccess;
@@ -217,6 +233,8 @@ const props = defineProps<{
   busy: boolean;
   feedback: string | null;
   snapshotPending?: boolean;
+  /** False while the first-load veil shows the ink over the whole window. */
+  inkLoader?: boolean;
   roomLabel?: string | null;
   sidebarMode: SidebarMode;
 }>();
@@ -247,20 +265,39 @@ const cardState = computed(() =>
   }),
 );
 
+// The last answer the room gave. A retry after it (automatic, or "Retry now")
+// reports "loading" again; the card stays and says it is retrying, instead of
+// the screen jumping back to the first-load ink and then to the card again.
+const settledState = ref<AuthCardState | null>(null);
+watch(cardState, (state) => { if (state !== "loading") settledState.value = state; }, { immediate: true });
+// Another room (by id, or by name while no snapshot names it yet) starts fresh.
+watch([() => props.access.roomIdentifier, () => props.roomLabel], () => {
+  settledState.value = cardState.value === "loading" ? null : cardState.value;
+});
+const shownState = computed<AuthCardState>(() =>
+  cardState.value === "loading" && settledState.value ? settledState.value : cardState.value);
+const retrying = computed(() => cardState.value === "loading" && shownState.value !== "loading");
+
 const roomLabel = computed(() => {
-  if (cardState.value === "missing") return "LetAgents";
-  // People recognize room names, not canonical identifiers.
-  const label = props.roomLabel || props.access.roomIdentifier || "LetAgents";
+  if (shownState.value === "missing") return "LetAgents";
+  // People recognize room names, not canonical identifiers. A membership
+  // refusal names a room the app has never opened.
+  const knownLabel = props.roomLabel && props.roomLabel !== props.access.roomIdentifier ? props.roomLabel : null;
+  const label = knownLabel || props.access.displayName || props.roomLabel || props.access.roomIdentifier || "LetAgents";
   return friendlyRoomLabel(label);
 });
 
 const roomSuffix = computed(() => {
-  switch (cardState.value) {
+  switch (shownState.value) {
     case "loading":
       return "opening";
     case "connect":
     case "forbidden":
       return "private repo room";
+    case "membership":
+      return "members only";
+    case "repo_collaborator":
+      return "repository room";
     case "code":
       return "signing in";
     case "connected":
@@ -295,12 +332,15 @@ const pendingExpiryLabel = computed(() => {
 // countdown.
 const retryStep = ref(0);
 const retryDeadline = ref(0);
+// GitHub not answering is not a refusal: check again, but at the pace the server asks for.
+const githubUnavailable = computed(() => props.access.code === REPO_ACCESS_UNAVAILABLE_CODE);
+const retryBackoff = computed(() => retryBackoffFor(props.access.code));
 
 const retrySecondsLeft = computed(() => computeRetrySecondsLeft(now.value, retryDeadline.value));
 
 function armRetry(fromStep: number): void {
   retryStep.value = fromStep;
-  retryDeadline.value = retryDeadlineAt(Date.now(), fromStep);
+  retryDeadline.value = retryDeadlineAt(Date.now(), fromStep, retryBackoff.value);
 }
 
 function clearRetry(): void {
@@ -332,6 +372,15 @@ watch(
   },
 );
 
+// A retry is armed before its answer arrives. When the answer turns out to be
+// GitHub not answering (or back to another failure), start that answer's own backoff.
+watch(
+  () => props.access.code,
+  () => {
+    if (cardState.value === "unavailable") armRetry(0);
+  },
+);
+
 function retryNow(): void {
   armRetry(0);
   emit("refresh-room");
@@ -342,7 +391,7 @@ function onTick(): void {
   if (props.busy) return;
 
   if (cardState.value === "unavailable" && retryDeadline.value !== 0 && now.value >= retryDeadline.value) {
-    armRetry(nextRetryStep(retryStep.value));
+    armRetry(nextRetryStep(retryStep.value, retryBackoff.value));
     emit("refresh-room");
   }
 }

@@ -355,6 +355,17 @@ test("observedState failed is a failure even with condition none", () => {
   assert.equal(stateOf(progress, progress.currentPhaseId), "failed");
 });
 
+test("a paused entry is not a failed launch and has no cleanup headline", () => {
+  const progress = supervisedLaunchProgress(entry({ desiredState: "paused", observedState: "starting" }));
+  assert.equal(progress.failed, false);
+  assert.equal(progress.stopped, false);
+  assert.equal(progress.stopFailed, false);
+  assert.equal(progress.ready, false);
+  assert.equal(progress.failureDetail, null);
+  assert.equal(progress.headline, "Starting Codex agent");
+  assert.doesNotMatch(progress.headline, /cleanup/i);
+});
+
 test("stop intent stays nonterminal until the daemon observes the provider stopped", () => {
   const progress = supervisedLaunchProgress(entry({
     desiredState: "stopped",
@@ -464,4 +475,126 @@ test("native compaction is visible during startup without completing any readine
   for (const override of [{ desiredState: "paused" }, { desiredState: "stopped" }, { condition: "coordination_blocked", lastError: "Failed" }, { observedState: "failed" }, { provider: "codex" }] as Partial<DesktopSupervisorManifestEntry>[]) {
     assert.notEqual(supervisedLaunchProgress({ ...starting, ...override }).headline, "Compacting conversation");
   }
+});
+
+test("a Claude launch refused by the usage limit says so instead of a generic start failure", () => {
+  const limited = entry({
+    provider: "claude",
+    observedState: "failed",
+    condition: "coordination_blocked",
+    workspacePath: "/tmp/claude-agent",
+    lastError: "convergence scheduler failure: Claude CLI did not complete its daemon-safe bootstrap turn (failed_response). "
+      + "Startup observations: assistant_error=rate_limit; result=success; init_ms=512.",
+  });
+  const progress = supervisedLaunchProgress(limited);
+  assert.equal(progress.failed, true);
+  assert.equal(progress.failureDetail, "Claude's usage limit is reached. LetAgents checks again by itself and starts the agent after the limit resets.");
+  assert.equal(supervisedLaunchProgress({ ...limited, lastError: "convergence scheduler failure: spawn failed" }).failureDetail,
+    "LetAgents couldn't start Claude Code in the private project area. Try this launch again or cancel it and start a new agent.",
+    "another start failure keeps its own wording");
+});
+
+test("cancelling a launch that failed before a provider existed reads as cancelling, not as a failed stop", () => {
+  const lastError = "convergence scheduler failure: Could not prepare the launch.";
+  const cancelled = supervisedLaunchProgress(entry({ desiredState: "stopped", observedState: "starting", condition: "coordination_blocked", lastError }));
+  assert.equal(cancelled.stopFailed, false);
+  assert.equal(cancelled.stopping, true);
+  assert.equal(cancelled.headline, "Cancelling Codex launch...");
+  const beforeAnyWork = supervisedLaunchProgress(entry({ desiredState: "stopped", observedState: "failed", condition: "coordination_blocked", lastError }));
+  assert.equal(beforeAnyWork.stopFailed, false);
+  assert.equal(beforeAnyWork.stopping, true);
+});
+
+test("a refused start shows the launch's own reason, without the scheduler's prefix", () => {
+  const reason = "LetAgents could not confirm this. So LetAgents will not start Codex at this access level. Choose another access level.";
+  const progress = supervisedLaunchProgress(entry({
+    workspacePath: "/tmp/wt",
+    condition: "coordination_blocked",
+    lastError: `convergence scheduler failure: ${reason}`,
+  }));
+  assert.equal(progress.failed, true);
+  assert.equal(progress.failureDetail, reason);
+});
+
+test("Open Model context-window and endpoint setup failures surface verbatim without the scheduler prefix", () => {
+  const missingContext = "The model endpoint did not provide a context window for this model. Set its context window in Open Model settings, save it as the default model, and try again.";
+  const authRejected = "The model endpoint rejected authentication (HTTP 401) while checking this model's context window. Check your API key in Open Model settings, or set its context window and save it as the default model, then try again.";
+
+  const fresh = supervisedLaunchProgress(entry({
+    provider: "open-model",
+    observedState: "starting",
+    condition: "coordination_blocked",
+    workspacePath: "/tmp/open-model-wt",
+    lastError: `convergence scheduler failure: ${missingContext}`,
+  }));
+  assert.equal(fresh.failed, true);
+  assert.equal(fresh.recoverableBlocked, false);
+  assert.equal(fresh.failureDetail, missingContext);
+
+  const afterPriorGeneration = supervisedLaunchProgress(entry({
+    provider: "open-model",
+    observedState: "starting",
+    condition: "coordination_blocked",
+    workspacePath: "/tmp/open-model-wt",
+    executionGenerationId: "exec-1",
+    lastError: `convergence scheduler failure: ${authRejected}`,
+  }));
+  assert.equal(afterPriorGeneration.failed, true);
+  assert.equal(afterPriorGeneration.recoverableBlocked, false);
+  assert.equal(afterPriorGeneration.failureDetail, authRejected);
+
+  const quarantined = supervisedLaunchProgress(entry({
+    provider: "open-model",
+    observedState: "failed",
+    condition: "quarantined",
+    workspacePath: "/tmp/open-model-wt",
+    lastError: `convergence scheduler failure: ${missingContext}`,
+  }));
+  assert.equal(quarantined.failed, true);
+  assert.equal(quarantined.failureDetail, missingContext);
+
+  const retainedPid = supervisedLaunchProgress(entry({
+    provider: "open-model",
+    observedState: "recovering",
+    condition: "coordination_blocked",
+    workspacePath: "/tmp/open-model-wt",
+    providerPid: 4242,
+    executionGenerationId: "exec-2",
+    lastError: `convergence scheduler failure: ${missingContext}`,
+  }));
+  assert.equal(retainedPid.failed, true);
+  assert.equal(retainedPid.recoverableBlocked, false);
+  assert.equal(retainedPid.failureDetail, missingContext);
+
+  const cancelled = supervisedLaunchProgress(entry({
+    provider: "open-model",
+    desiredState: "stopped",
+    observedState: "starting",
+    condition: "coordination_blocked",
+    workspacePath: "/tmp/open-model-wt",
+    lastError: `convergence scheduler failure: ${missingContext}`,
+  }));
+  assert.equal(cancelled.stopFailed, false);
+  assert.equal(cancelled.stopping, true);
+
+  const nonOpenModel = supervisedLaunchProgress(entry({
+    provider: "codex",
+    observedState: "recovering",
+    condition: "coordination_blocked",
+    workspacePath: "/tmp/codex-wt",
+    executionGenerationId: "exec-3",
+    lastError: `convergence scheduler failure: ${missingContext}`,
+  }));
+  assert.equal(nonOpenModel.recoverableBlocked, true);
+  assert.match(nonOpenModel.failureDetail ?? "", /reconnect to the previous Codex process/i);
+});
+
+test("a stop the daemon could not apply stays a failed stop, with Retry, even with no provider", () => {
+  const progress = supervisedLaunchProgress(entry({
+    desiredState: "stopped", observedState: "starting", condition: "coordination_blocked",
+    lastError: "The agent could not be stopped: the store refused the write.",
+  }));
+  assert.equal(progress.stopFailed, true);
+  assert.equal(progress.stopping, false);
+  assert.equal(progress.headline, "Couldn't stop the Codex agent");
 });

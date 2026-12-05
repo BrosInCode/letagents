@@ -3,7 +3,8 @@
   --bg: light-dark(#ffffff, #0a0a0a);
   --bg-subtle: light-dark(#fafafa, #111111);
   --bg-card: light-dark(#f4f4f5, #141414);
-  --bg-elevated: light-dark(#ffffff, #1a1a1a);
+  /* A room theme tints menus and pop-ups through --workspace-elevated. */
+  --bg-elevated: var(--workspace-elevated, light-dark(#ffffff, #1a1a1a));
   --text: light-dark(#09090b, #fafafa);
   --text-secondary: light-dark(#52525b, #a1a1aa);
   --text-tertiary: light-dark(#71717a, #8d8d97);
@@ -19,6 +20,7 @@
   --green-text: light-dark(#15803d, #4ade80);
   --blue: light-dark(#2563eb, #3b82f6);
   --blue-dim: light-dark(rgba(37, 99, 235, 0.1), rgba(59, 130, 246, 0.12));
+  --blue-text: light-dark(#1d4ed8, #60a5fa);
   --amber: #f59e0b;
   --amber-dim: rgba(245, 158, 11, 0.12);
   --amber-text: light-dark(#92400e, #fbbf24);
@@ -34,6 +36,16 @@
   --task-merged: light-dark(#047857, #34d399);
   --task-done: light-dark(#15803d, #22c55e);
   --task-cancelled: #64748b;
+  --code-bg: light-dark(#f4f4f5, #141414);
+  --code-header-bg: light-dark(#ebecee, #1a1a1a);
+  --code-text: var(--text);
+  --code-comment: var(--text-secondary);
+  --code-keyword: var(--task-assigned);
+  --code-string: var(--green-text);
+  --code-number: var(--amber-text);
+  --code-function: var(--blue-text);
+  --code-variable: var(--task-in-review);
+  --code-type: var(--red-text);
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "SF Mono", "Fira Code", "Cascadia Code", monospace;
   --radius-md: 8px;
@@ -58,6 +70,16 @@
   font-family: var(--font-sans);
   background: var(--bg);
   color: var(--text);
+}
+
+:root[data-theme="light"] .room-chat-page {
+  color-scheme: light;
+  background: var(--bg);
+  color: var(--text);
+}
+
+:root[data-theme="dark"] .room-chat-page {
+  color-scheme: dark;
 }
 
 .desktop-shell:has(.desktop-board-panel) {

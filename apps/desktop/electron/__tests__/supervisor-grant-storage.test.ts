@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { Buffer } from "node:buffer";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   canonicalSupervisorGrantAgentKey,
+  clearDesktopSupervisorGrantRegistryCacheForTest,
   projectDesktopSupervisorAgentKeys,
+  readDesktopSupervisorGrantAgentKeysForEntries,
   decryptSupervisorGrantFromStorage,
   desktopSupervisorGrantInstallationId,
   encryptSupervisorGrantForStorage,
@@ -151,10 +153,12 @@ test("per-entry purge revokes only its grant and removes local recovery only aft
     await replaceDesktopSupervisorGrantForAgent({ agentKey: "owner/agent-a", metadata: metadata("owner/agent-a", "a"), token: "lashg_a", entryId: "entry-a" }, { storage: keychain });
     await replaceDesktopSupervisorGrantForAgent({ agentKey: "owner/agent-b", metadata: metadata("owner/agent-b", "b"), token: "lashg_b", entryId: "entry-b" }, { storage: keychain });
     const calls: string[] = [];
+    let endBody: unknown = null;
     await revokeDesktopSupervisorGrantForEntry("entry-a", "session-a", {
       storage: keychain,
-      apiFetch: (async <T>(path: string) => {
+      apiFetch: (async <T>(path: string, init?: { body?: string }) => {
         calls.push(path);
+        if (path.endsWith("/end")) endBody = JSON.parse(init?.body ?? "null");
         return (path.endsWith("/end")
           ? { session_id: "session-a", ended_at: "2026-01-01T00:00:00.000Z" }
           : {}) as T;
@@ -164,6 +168,7 @@ test("per-entry purge revokes only its grant and removes local recovery only aft
       "/supervisor-host-grants/grant_a/worker-sessions/session-a/end",
       "/supervisor-host-grants/grant_a",
     ]);
+    assert.equal((endBody as { retired?: unknown } | null)?.retired, true, "retiring asks the server to close the agent's open requests");
     assert.equal(await readDesktopSupervisorGrantForAgent("owner/agent-a", { storage: keychain }), null);
     assert.equal((await readDesktopSupervisorGrantForAgent("owner/agent-b", { storage: keychain }))?.token, "lashg_b");
   });
@@ -479,6 +484,7 @@ test("identity resolution preserves server casing and repairs a lowercased legac
     const resolved = await getOrCreateDesktopSupervisorAgentIdentity({
       entryId,
       displayName: "StoneRidge",
+      avatar: { kind: "character", character: "orbit", color: "sage" },
     }, {
       apiFetch: (async <T>(requestPath: string, init?: { body?: string }) => {
         requests.push({ path: requestPath, body: JSON.parse(init?.body ?? "{}") as Record<string, unknown> });
@@ -488,6 +494,7 @@ test("identity resolution preserves server casing and repairs a lowercased legac
     assert.equal(resolved, "EmmyMay/desktop-codex-canonical");
     assert.equal(requests.length, 1);
     assert.equal(requests[0]?.path, "/agents");
+    assert.deepEqual(requests[0]?.body.avatar, { kind: "character", character: "orbit", color: "sage" });
     assert.match(String(requests[0]?.body.name), /^desktop-codex-/);
     const registry = JSON.parse(await readFile(path, "utf8")) as { entryAgentKeys: Record<string, string> };
     assert.equal(registry.entryAgentKeys[entryId], "EmmyMay/desktop-codex-canonical");
@@ -1196,5 +1203,204 @@ test("live and listed supervisor entries retain canonical identity for contribut
     assert.equal(input[0]!.agentKey, null);
     await writeFile(path, JSON.stringify({ version: 7, grants: {}, entryAgentKeys: {}, credentialRevocations: {}, purgeRevocationReceipts: {} }));
     assert.equal((await projectDesktopSupervisorAgentKeys(input))[0]!.agentKey, null);
+  });
+});
+
+const retirementReceipt = (agentKey: string, acknowledgedAt: string) => ({
+  agentKey, grantId: `grant_${agentKey}`, workerSessionAttestation: "exact" as const,
+  agentSessionId: "agent_session_1", sessionEndedAt: acknowledgedAt, acknowledgedAt,
+});
+
+test("a retired entry keeps its canonical identity from the purge receipt the retirement left behind", async () => {
+  await withRegistry(async path => {
+    // A real retirement deletes the live mapping and writes the receipt, so the
+    // receipt is the only durable identity the renderer can still match on.
+    await writeFile(path, JSON.stringify({
+      version: 7, grants: {}, entryAgentKeys: {}, credentialRevocations: {},
+      purgeRevocationReceipts: { retired: retirementReceipt("EmmyMay/Desktop-Codex-Copper", "2026-11-06T00:00:00.000Z") },
+    }));
+    const projected = await projectDesktopSupervisorAgentKeys([{ id: "retired", agentKey: null }]);
+    assert.equal(projected[0]!.agentKey, canonicalSupervisorGrantAgentKey("EmmyMay/Desktop-Codex-Copper"));
+  });
+});
+
+test("a receipt never lends its key to a retired entry while a live entry still claims that key", async () => {
+  await withRegistry(async path => {
+    // Re-granting supervision for the same agent key must not leave two
+    // entries projecting it: the renderer reads that as ambiguous and falls
+    // back to an External row for the agent it is actively supervising.
+    await writeFile(path, JSON.stringify({
+      version: 7, grants: {}, entryAgentKeys: { live: "owner/agent" }, credentialRevocations: {},
+      purgeRevocationReceipts: { retired: retirementReceipt("owner/agent", "2026-11-06T00:00:00.000Z") },
+    }));
+    const projected = await projectDesktopSupervisorAgentKeys([{ id: "live", agentKey: null }, { id: "retired", agentKey: null }]);
+    assert.deepEqual(projected.map(entry => entry.agentKey), ["owner/agent", null]);
+  });
+});
+
+test("only the newest retirement claims a key that two purge receipts both record", async () => {
+  await withRegistry(async path => {
+    await writeFile(path, JSON.stringify({
+      version: 7, grants: {}, entryAgentKeys: {}, credentialRevocations: {},
+      purgeRevocationReceipts: {
+        older: retirementReceipt("owner/agent", "2026-11-05T00:00:00.000Z"),
+        newer: retirementReceipt("owner/agent", "2026-11-06T00:00:00.000Z"),
+      },
+    }));
+    const projected = await projectDesktopSupervisorAgentKeys([{ id: "older", agentKey: null }, { id: "newer", agentKey: null }]);
+    assert.deepEqual(projected.map(entry => entry.agentKey), [null, "owner/agent"]);
+  });
+});
+
+const registryWithKeys = (entryAgentKeys: Record<string, string>) => JSON.stringify({
+  version: 7, grants: {}, entryAgentKeys, credentialRevocations: {}, purgeRevocationReceipts: {},
+});
+
+/** Run a body with console.warn captured, so a test can count the warnings. */
+async function withCapturedWarnings(body: (warnings: string[]) => Promise<void>): Promise<void> {
+  const original = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...values: unknown[]) => { warnings.push(values.map(String).join(" ")); };
+  try { await body(warnings); }
+  finally { console.warn = original; }
+}
+
+test("a registry read that fails after a good one keeps the last known agent keys and warns once per failure streak", async () => {
+  await withRegistry(async path => {
+    clearDesktopSupervisorGrantRegistryCacheForTest();
+    await withCapturedWarnings(async warnings => {
+      const input = [{ id: "copper", agentKey: null }, { id: "maple", agentKey: null }, { id: "external", agentKey: null }];
+      await writeFile(path, registryWithKeys({ copper: "EmmyMay/copper", maple: "EmmyMay/maple" }));
+      assert.deepEqual((await projectDesktopSupervisorAgentKeys(input)).map(entry => entry.agentKey), ["EmmyMay/copper", "EmmyMay/maple", null]);
+      // A later success that asked about a subset must not forget the others.
+      await projectDesktopSupervisorAgentKeys([input[0]!]);
+
+      // The file exists but cannot be parsed: an unknown answer, not "no keys".
+      await writeFile(path, "{ this is not json, and it is longer than the good file ");
+      assert.deepEqual((await projectDesktopSupervisorAgentKeys(input)).map(entry => entry.agentKey), ["EmmyMay/copper", "EmmyMay/maple", null]);
+      assert.deepEqual((await projectDesktopSupervisorAgentKeys([input[1]!])).map(entry => entry.agentKey), ["EmmyMay/maple"]);
+      assert.equal(warnings.length, 1, "one warning for the whole failure streak");
+
+      // A success asked about maple and the registry no longer has it: forget it.
+      await writeFile(path, registryWithKeys({ copper: "EmmyMay/copper" }));
+      assert.deepEqual((await projectDesktopSupervisorAgentKeys(input)).map(entry => entry.agentKey), ["EmmyMay/copper", null, null]);
+
+      // The next failure is a new streak: it warns again and maple stays forgotten.
+      await writeFile(path, "{ broken again, and longer than the registry before it, to change the file size ");
+      assert.deepEqual((await projectDesktopSupervisorAgentKeys(input)).map(entry => entry.agentKey), ["EmmyMay/copper", null, null]);
+      assert.equal(warnings.length, 2);
+    });
+  });
+});
+
+test("a corrupt registry on the first read still lists every agent, with null keys, and warns once", async () => {
+  await withRegistry(async path => {
+    clearDesktopSupervisorGrantRegistryCacheForTest();
+    await withCapturedWarnings(async warnings => {
+      await writeFile(path, "{ this is not json ");
+      const input = [{ id: "copper", agentKey: null }, { id: "explicit", agentKey: "Jessica/agent" }, { id: "local", agentKey: null, localRoomId: "room" }];
+      // It must not reject: a rejection would hide running agents from the user.
+      const projected = await projectDesktopSupervisorAgentKeys(input);
+      assert.deepEqual(projected.map(entry => entry.id), ["copper", "explicit", "local"]);
+      assert.deepEqual(projected.map(entry => entry.agentKey), [null, "Jessica/agent", "local/supervised/local"]);
+      await projectDesktopSupervisorAgentKeys(input);
+      assert.equal(warnings.length, 1, "one warning for the whole failure streak");
+      // The failure is not cached: the same call gets the keys once the file is good.
+      await writeFile(path, registryWithKeys({ copper: "EmmyMay/copper" }));
+      assert.equal((await projectDesktopSupervisorAgentKeys(input))[0]!.agentKey, "EmmyMay/copper");
+    });
+  });
+});
+
+test("replaying remembered keys after a failed read never gives one key to two asked entries", async () => {
+  await withRegistry(async path => {
+    clearDesktopSupervisorGrantRegistryCacheForTest();
+    await withCapturedWarnings(async () => {
+      // Two retired entries recorded the same key and nothing live holds it.
+      await writeFile(path, JSON.stringify({
+        version: 7, grants: {}, entryAgentKeys: { live: "owner/live" }, credentialRevocations: {},
+        purgeRevocationReceipts: {
+          older: retirementReceipt("owner/agent", "2026-11-05T00:00:00.000Z"),
+          newer: retirementReceipt("owner/agent", "2026-11-06T00:00:00.000Z"),
+        },
+      }));
+      const older = { id: "older", agentKey: null };
+      const newer = { id: "newer", agentKey: null };
+      const live = { id: "live", agentKey: null };
+      // A full read gives the key to the newest retirement only.
+      assert.deepEqual((await projectDesktopSupervisorAgentKeys([older, newer, live])).map(entry => entry.agentKey), [null, "owner/agent", "owner/live"]);
+      // A list for a room that holds only the older entry gives it to that entry.
+      assert.deepEqual((await projectDesktopSupervisorAgentKeys([older])).map(entry => entry.agentKey), ["owner/agent"]);
+      // The registry breaks. Both entries would get the key from memory, so neither does.
+      await writeFile(path, "{ broken, and longer than the registry file before it was rewritten ".repeat(8));
+      assert.deepEqual((await projectDesktopSupervisorAgentKeys([older, newer, live])).map(entry => entry.agentKey), [null, null, "owner/live"]);
+      // Asked about alone, one entry is the only claimant and keeps its key.
+      assert.deepEqual((await projectDesktopSupervisorAgentKeys([newer])).map(entry => entry.agentKey), ["owner/agent"]);
+    });
+  });
+});
+
+test("a registry that becomes unreadable after a good read is a failure, not a missing file", async t => {
+  if (process.platform === "win32" || process.getuid?.() === 0) {
+    t.skip("directory permissions do not block the owner on Windows or for root");
+    return;
+  }
+  await withRegistry(async path => {
+    clearDesktopSupervisorGrantRegistryCacheForTest();
+    await withCapturedWarnings(async warnings => {
+      const input = [{ id: "copper", agentKey: null }];
+      await writeFile(path, registryWithKeys({ copper: "EmmyMay/copper" }));
+      assert.equal((await projectDesktopSupervisorAgentKeys(input))[0]!.agentKey, "EmmyMay/copper");
+      // With the parent folder closed, stat fails too, but the file is not missing.
+      await chmod(dirname(path), 0o000);
+      try {
+        assert.equal((await projectDesktopSupervisorAgentKeys(input))[0]!.agentKey, "EmmyMay/copper");
+        assert.equal(warnings.length, 1);
+      } finally { await chmod(dirname(path), 0o700); }
+    });
+  });
+});
+
+test("a registry file that does not exist is an honest empty answer, not a read failure", async () => {
+  await withRegistry(async () => {
+    clearDesktopSupervisorGrantRegistryCacheForTest();
+    const projected = await projectDesktopSupervisorAgentKeys([{ id: "copper", agentKey: null }]);
+    assert.equal(projected[0]!.agentKey, null);
+  });
+});
+
+test("a purge receipt that lacks an agent key neither throws nor claims a key", async () => {
+  await withRegistry(async path => {
+    clearDesktopSupervisorGrantRegistryCacheForTest();
+    const { agentKey: _agentKey, ...receiptWithoutKey } = retirementReceipt("owner/agent", "2026-11-06T00:00:00.000Z");
+    await writeFile(path, JSON.stringify({
+      version: 7, grants: {}, entryAgentKeys: { live: "owner/live" }, credentialRevocations: {},
+      purgeRevocationReceipts: { retired: receiptWithoutKey, ok: retirementReceipt("owner/ok", "2026-11-06T00:00:00.000Z") },
+    }));
+    const keys = await readDesktopSupervisorGrantAgentKeysForEntries(["live", "retired", "ok"]);
+    assert.deepEqual([...keys.entries()].sort(), [["live", "owner/live"], ["ok", "owner/ok"]]);
+  });
+});
+
+test("an unattested global revoke keeps the entry mapping it cannot write a purge receipt for", async () => {
+  await withRegistry(async path => {
+    // Deleting the mapping without a receipt would strip the entry's only
+    // durable identity, so the two stay atomic: no receipt, no delete.
+    await replaceDesktopSupervisorGrantForAgent({
+      agentKey: "owner/agent", metadata: metadata("owner/agent", "grant"),
+      token: "lashg_token", entryId: "entry-1",
+    }, { storage: keychain });
+    await revokeDesktopSupervisorGrant({ apiFetch: (async <T>() => ({}) as T) as never });
+    const registry = JSON.parse(await readFile(path, "utf8")) as {
+      grants: Record<string, unknown>;
+      entryAgentKeys: Record<string, string>;
+      purgeRevocationReceipts: Record<string, unknown>;
+    };
+    assert.deepEqual(registry.grants, {});
+    assert.equal(registry.entryAgentKeys["entry-1"], "owner/agent");
+    assert.equal(registry.purgeRevocationReceipts["entry-1"], undefined);
+    // The identity survives, so the retired row still resolves to its agent.
+    const projected = await projectDesktopSupervisorAgentKeys([{ id: "entry-1", agentKey: null }]);
+    assert.equal(projected[0]!.agentKey, "owner/agent");
   });
 });

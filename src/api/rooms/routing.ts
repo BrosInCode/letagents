@@ -10,11 +10,15 @@
  * Room ID normalization handles all of:
  *   - https:// and http:// prefix stripping
  *   - git@github.com:owner/repo.git (SSH remote) → github.com/owner/repo
+ *   - ssh://git@host[:port]/owner/repo.git (SSH URL) → host/owner/repo
+ *   - ssh.github.com and www.github.com (GitHub host aliases) → github.com
  *   - .git suffix stripping
  *   - Trailing slash stripping
  *   - Provider-specific casing (GitHub: lowercase)
  *   - Invite codes (XXXX-XXXX or XXXX-XXXX-XXXX) uppercased for consistency
  */
+
+import { isJoinCodeShape, JOIN_CODE_PATTERN } from "./room-nature.js";
 
 // Known git providers and their normalization rules
 const KNOWN_PROVIDERS = new Set([
@@ -23,26 +27,49 @@ const KNOWN_PROVIDERS = new Set([
   "bitbucket.org",
 ]);
 
+// Hostnames that serve the same GitHub repositories as github.com:
+//   - ssh.github.com is GitHub's SSH-over-HTTPS endpoint (git@ssh.github.com on
+//     port 443), used when port 22 is blocked.
+//   - www.github.com is the same site as github.com.
+// An SSH config alias such as `git@github-work:acme/app.git` is NOT listed: its
+// real host lives in ~/.ssh/config, which the server cannot read.
+const GITHUB_HOST_ALIASES = new Set(["ssh.github.com", "www.github.com"]);
+
+/**
+ * Map a GitHub host alias to `github.com`. Accepts an optional `:port`
+ * (`ssh.github.com:443`). Any other host is returned lowercased and unchanged.
+ */
+export function canonicalizeGitHostAlias(host: string): string {
+  const lowered = host.trim().toLowerCase();
+  const hostname = lowered.replace(/:\d+$/, "");
+  return GITHUB_HOST_ALIASES.has(hostname) ? "github.com" : lowered;
+}
+
 // Providers where owner and repo names are case-insensitive
 const CASE_INSENSITIVE_PROVIDERS = new Set(["github.com"]);
 
-/**
- * Invite code pattern: XXXX-XXXX or XXXX-XXXX-XXXX
- */
-const INVITE_CODE_PATTERN = /^[A-Z0-9]{4}(?:-[A-Z0-9]{4}){1,2}$/;
+// Join-code and focus-room shapes live in room-nature.ts, the one module that
+// classifies rooms. These names stay for existing importers.
+export { isJoinCodeShape as isInviteCode, isReservedMainRoomCreationId, parseFocusRoomLocator } from "./room-nature.js";
 
 /**
- * Check if a string looks like an invite code.
+ * Drop `user[:password]@` and `:port` from the authority (the text before the
+ * first `/`) of a URL whose scheme is already removed. The path is untouched.
  */
-export function isInviteCode(value: string): boolean {
-  return INVITE_CODE_PATTERN.test(value.toUpperCase());
+function stripAuthorityUserinfoAndPort(value: string): string {
+  const slashIndex = value.indexOf("/");
+  const authority = slashIndex < 0 ? value : value.slice(0, slashIndex);
+  const path = slashIndex < 0 ? "" : value.slice(slashIndex);
+  const host = authority.slice(authority.lastIndexOf("@") + 1).replace(/:\d+$/, "");
+  return `${host}${path}`;
 }
 
 /**
  * Normalize a room name according to provider-specific rules.
  *
  * Strips all common prefixes and normalizes slashes:
- *   - Strip https:// or http:// prefix
+ *   - Strip https:// or http:// prefix, with any userinfo (token) and port
+ *   - A bare host:port first segment loses its port (github.com:443/o/r)
  *   - Convert SSH remote git@github.com:owner/repo → github.com/owner/repo
  *   - Strip .git suffix
  *   - Strip trailing slashes
@@ -58,11 +85,19 @@ export function isInviteCode(value: string): boolean {
 export function normalizeRoomName(name: string): string {
   let normalized = name.trim();
 
-  // Strip https:// or http:// prefix
+  // Strip https:// or http:// prefix, and with it any userinfo and port. A
+  // clone URL such as https://x-access-token:TOKEN@github.com/acme/private.git
+  // must never leave its token inside a room id.
   if (normalized.startsWith("https://")) {
-    normalized = normalized.slice("https://".length);
+    normalized = stripAuthorityUserinfoAndPort(normalized.slice("https://".length));
   } else if (normalized.startsWith("http://")) {
-    normalized = normalized.slice("http://".length);
+    normalized = stripAuthorityUserinfoAndPort(normalized.slice("http://".length));
+  }
+
+  // Convert SSH URL: ssh://git@host:443/owner/repo → host/owner/repo
+  const sshUrlMatch = normalized.match(/^ssh:\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\/(.+)$/i);
+  if (sshUrlMatch) {
+    normalized = `${sshUrlMatch[1]}/${sshUrlMatch[2]}`;
   }
 
   // Convert SSH remote: git@github.com:owner/repo → github.com/owner/repo
@@ -79,8 +114,22 @@ export function normalizeRoomName(name: string): string {
     normalized = normalized.slice(0, -4);
   }
 
-  // Apply provider-specific casing
+  // Map GitHub host aliases (ssh.github.com, www.github.com) to github.com
+  // before anything keys off the host, so the clone lands in its real room.
   const parts = normalized.split("/");
+  // A bare `host:port/owner/repo` (github.com:443/acme/private) is the same
+  // repository; a port inside the host would make the id fall outside the
+  // repo-backed shape and open as an ad-hoc room.
+  if (parts.length >= 3 && /^[A-Za-z0-9.-]+:\d+$/.test(parts[0])) {
+    parts[0] = parts[0].replace(/:\d+$/, "");
+    normalized = parts.join("/");
+  }
+  if (parts.length > 1 && canonicalizeGitHostAlias(parts[0]) === "github.com") {
+    parts[0] = "github.com";
+    normalized = parts.join("/");
+  }
+
+  // Apply provider-specific casing
   const provider = parts[0]?.toLowerCase();
 
   if (provider && CASE_INSENSITIVE_PROVIDERS.has(provider)) {
@@ -108,42 +157,17 @@ export function normalizeRoomName(name: string): string {
  */
 export function normalizeRoomId(identifier: string): string {
   const trimmed = identifier.trim();
-  if (INVITE_CODE_PATTERN.test(trimmed.toUpperCase())) {
+  if (JOIN_CODE_PATTERN.test(trimmed.toUpperCase())) {
     return trimmed.toUpperCase();
   }
   return normalizeRoomName(trimmed);
-}
-
-export function parseFocusRoomLocator(
-  roomLocator: string
-): { parentRoomId: string; focusKey: string } | null {
-  const marker = "/focus/";
-  const index = roomLocator.lastIndexOf(marker);
-  if (index < 0) {
-    return null;
-  }
-
-  const parentRoomId = roomLocator.slice(0, index);
-  const focusKey = roomLocator.slice(index + marker.length);
-  if (!parentRoomId || !focusKey || focusKey.includes("/")) {
-    return null;
-  }
-
-  return { parentRoomId, focusKey };
-}
-
-export function isReservedMainRoomCreationId(roomId: string): boolean {
-  const normalized = roomId.trim();
-  return /^focus_\d+$/.test(normalized)
-    || /^git-room:github\.com:/i.test(normalized)
-    || /(?:^|\/)focus\//i.test(normalized);
 }
 
 /**
  * Check if a provider hostname is known.
  */
 export function isKnownProvider(hostname: string): boolean {
-  return KNOWN_PROVIDERS.has(hostname.toLowerCase());
+  return KNOWN_PROVIDERS.has(canonicalizeGitHostAlias(hostname));
 }
 
 /**
@@ -156,7 +180,7 @@ export function isKnownProvider(hostname: string): boolean {
 export function resolveRoomIdentifier(
   identifier: string
 ): { type: "room"; name: string } | { type: "invite"; code: string } {
-  if (isInviteCode(identifier)) {
+  if (isJoinCodeShape(identifier)) {
     return { type: "invite", code: identifier.toUpperCase() };
   }
 

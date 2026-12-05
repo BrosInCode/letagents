@@ -1,9 +1,10 @@
+import { normalizeAgentAvatar } from "../../../../../../shared/agent-avatar.mjs";
 import { captureLocalSupervisedRouting, ensureLocalSupervisedRoutingSchema, runLocalSupervisedMessageWrite } from "../../../../../../shared/local-supervised-routing.mjs";
+import { prepareLocalDeletion, queueLocalAttachmentDeletion, drainLocalAttachmentDeletions } from "../local-content-deletion.js";
 import { randomUUID } from "node:crypto";
 
 import {
   ensureLocalThreadRoutingProjectionSchemaAsync,
-  getLocalThreadRoutingAgentKeysForRoots,
   invalidateLocalThreadRoutingRoots,
   projectLocalThreadRoutingMessage,
   runLocalSqliteWriteTransactionAsync,
@@ -27,6 +28,7 @@ import {
   rollback,
   type SqliteDatabase,
 } from "../local-db.js";
+import { readDatabaseChangeStamp, withStatementCache } from "../prepared-statements.js";
 
 type LocalMessageRow = {
   room_id: string;
@@ -39,6 +41,8 @@ type LocalMessageRow = {
   source: string | null;
   publisher_agent_key: string | null;
   publisher_agent_session_id: string | null;
+  sender_profile_json: string | null;
+  agent_avatar_json?: string | null;
   account_agent_routing_json: string | null;
   account_agent_routing_reader_key: string | null;
   control_authorized: number | null;
@@ -93,9 +97,11 @@ export type LocalChatMessageInput = {
   attachments?: RoomMessageAttachmentPayload[];
   readerKey?: string | null;
   idempotency_key?: string | null;
+  agent_avatar?: NonNullable<RoomMessagePayload["agent_identity"]>["avatar"];
   publisher_agent_key?: string | null;
   publisher_agent_session_id?: string | null;
   control_authorized?: boolean | null;
+  sender_profile?: RoomMessagePayload["sender_profile"];
 };
 
 export type LocalSyncMessagePayload = RoomMessagePayload & {
@@ -139,6 +145,7 @@ async function getDb(): Promise<SqliteDatabase> {
       await runLocalSqliteWriteTransactionAsync(database, () => {
         ensureLocalSupervisedRoutingSchema(database);
         database.exec(`
+      CREATE TABLE IF NOT EXISTS local_deleted_message_keys (room_id TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(room_id,key));
       CREATE TABLE IF NOT EXISTS local_chat_room_sequences (
         room_id TEXT PRIMARY KEY,
         next_number INTEGER NOT NULL
@@ -164,6 +171,11 @@ async function getDb(): Promise<SqliteDatabase> {
         sync_started_at TEXT,
         PRIMARY KEY (room_id, number)
       );
+      CREATE TABLE IF NOT EXISTS local_deleted_rooms (room_id TEXT PRIMARY KEY NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS local_messages_deleted_replay BEFORE INSERT ON local_chat_messages
+      WHEN EXISTS(SELECT 1 FROM local_deleted_rooms WHERE room_id=NEW.room_id)
+        OR EXISTS(SELECT 1 FROM local_deleted_message_keys WHERE room_id=NEW.room_id AND (key=NEW.sync_key OR key='cloud:' || NEW.synced_cloud_id))
+      BEGIN SELECT RAISE(ABORT, 'This message or room was permanently deleted.'); END;
       CREATE INDEX IF NOT EXISTS local_chat_messages_room_time_idx
         ON local_chat_messages (room_id, timestamp);
       CREATE INDEX IF NOT EXISTS local_chat_messages_sync_idx
@@ -201,6 +213,8 @@ async function getDb(): Promise<SqliteDatabase> {
         addColumnIfMissing(database, "local_chat_messages", "account_agent_routing_json", "TEXT");
         addColumnIfMissing(database, "local_chat_messages", "account_agent_routing_reader_key", "TEXT");
         addColumnIfMissing(database, "local_chat_messages", "control_authorized", "INTEGER");
+        addColumnIfMissing(database, "local_chat_messages", "sender_profile_json", "TEXT");
+        addColumnIfMissing(database, "local_chat_messages", "agent_avatar_json", "TEXT");
         ensureLocalThreadReadsSchema(database);
         database.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS local_chat_messages_sync_key_idx
@@ -227,7 +241,7 @@ async function getDb(): Promise<SqliteDatabase> {
       schemaInitialization = null;
     }
   }
-  return database;
+  return withStatementCache(database);
 }
 
 function ensureLocalThreadReadsSchema(database: SqliteDatabase): void {
@@ -281,6 +295,8 @@ function mapRow(row: Record<string, unknown>): LocalMessageRow {
       typeof row.publisher_agent_key === "string" ? row.publisher_agent_key : null,
     publisher_agent_session_id:
       typeof row.publisher_agent_session_id === "string" ? row.publisher_agent_session_id : null,
+    sender_profile_json: typeof row.sender_profile_json === "string" ? row.sender_profile_json : null,
+    agent_avatar_json: typeof row.agent_avatar_json === "string" ? row.agent_avatar_json : null,
     account_agent_routing_json:
       typeof row.account_agent_routing_json === "string" ? row.account_agent_routing_json : null,
     account_agent_routing_reader_key:
@@ -333,6 +349,11 @@ function normalizeAttachmentPayload(
   };
 }
 
+function publicSenderProfile(value: unknown): RoomMessagePayload["sender_profile"] {
+  if (!value || typeof value !== "object" || !("login" in value) || typeof value.login !== "string" || !value.login.trim()) return null;
+  return { login: value.login, avatar_url: "avatar_url" in value && typeof value.avatar_url === "string" ? value.avatar_url : null };
+}
+
 function toMessagePayload(
   row: LocalMessageRow,
   replyTo?: LocalMessageRow | null,
@@ -364,11 +385,18 @@ function toMessagePayload(
     && row.account_agent_routing_reader_key
     && row.account_agent_routing_reader_key === normalizeReaderKey(readerKey),
   );
+  const agentAvatar = avatarFromRow(row);
+  let senderProfile: RoomMessagePayload["sender_profile"];
+  if (row.source === "browser" && !row.publisher_agent_key && row.sender_profile_json) {
+    try { senderProfile = publicSenderProfile(JSON.parse(row.sender_profile_json)); } catch { senderProfile = null; }
+  }
   return {
+    ...(senderProfile === undefined ? {} : { sender_profile: senderProfile }),
     id: formatMessageId(row.number),
     ...(row.sync_key?.startsWith("desktop-send:") ? { client_message_id: row.sync_key } : {}),
     agent_identity: row.publisher_agent_key
       ? {
+          ...(agentAvatar ? { avatar: agentAvatar } : {}),
           actor_label: row.sender,
           agent_key: row.publisher_agent_key,
           agent_session_id: row.publisher_agent_session_id,
@@ -409,6 +437,7 @@ function toMessagePayload(
           timestamp: replyTo.timestamp,
           agent_identity: replyTo.publisher_agent_key
             ? {
+                ...(avatarFromRow(replyTo) ? { avatar: avatarFromRow(replyTo) } : {}),
                 actor_label: replyTo.sender,
                 agent_key: replyTo.publisher_agent_key,
                 agent_session_id: replyTo.publisher_agent_session_id,
@@ -417,6 +446,10 @@ function toMessagePayload(
         }
       : null,
   };
+}
+
+function avatarFromRow(row: LocalMessageRow) {
+  try { return row.publisher_agent_key && row.agent_avatar_json ? normalizeAgentAvatar(JSON.parse(row.agent_avatar_json)) : null; } catch { return null; }
 }
 
 function visibleMessageClause(includePromptOnly?: boolean, alias?: string): string {
@@ -455,9 +488,16 @@ async function hydrateMessageRows(
 
   const messageNumbers = rows.map((row) => row.number);
   for (const number of messageNumbers) {
+    // Older rows copied each image into data_url as well as the file. A row
+    // with a file URL is shown and published from that file, so its inline
+    // copy is never read and stays out of every message page.
     const attachments = database
       .prepare(`
-        SELECT *
+        SELECT room_id, message_number, attachment_id, file_name, mime_type, size_bytes,
+               url, download_url,
+               CASE WHEN url LIKE 'file:%' THEN NULL ELSE data_url END AS data_url,
+               CASE WHEN url LIKE 'file:%' THEN NULL ELSE content_base64 END AS content_base64,
+               created_at
         FROM local_chat_attachments
         WHERE room_id = ? AND message_number = ?
         ORDER BY created_at ASC
@@ -691,6 +731,7 @@ export async function addLocalChatMessage(
   const attachmentRows = (input.attachments || []).map(normalizeAttachmentPayload);
   const row = await runLocalSupervisedMessageWrite(database, trimmedRoomId, threadRootNumber, () => {
     const idempotencyKey = input.idempotency_key?.trim() || null;
+    if (idempotencyKey && database.prepare("SELECT 1 FROM local_deleted_message_keys WHERE room_id=? AND key=?").get(trimmedRoomId, idempotencyKey)) throw new Error("This message was permanently deleted.");
     const existing = idempotencyKey
       ? database
         .prepare("SELECT * FROM local_chat_messages WHERE room_id = ? AND sync_key = ?")
@@ -726,6 +767,8 @@ export async function addLocalChatMessage(
       source: input.source || null,
       publisher_agent_key: input.publisher_agent_key?.trim() || null,
       publisher_agent_session_id: input.publisher_agent_session_id?.trim() || null,
+      agent_avatar_json: input.publisher_agent_key && normalizeAgentAvatar(input.agent_avatar) ? JSON.stringify(normalizeAgentAvatar(input.agent_avatar)) : null,
+      sender_profile_json: input.source === "browser" && !input.publisher_agent_key ? JSON.stringify(publicSenderProfile(input.sender_profile)) : null,
       account_agent_routing_json: null,
       account_agent_routing_reader_key: null,
       control_authorized: input.control_authorized === undefined
@@ -766,6 +809,10 @@ export async function addLocalChatMessage(
         insertedRow.timestamp,
         insertedRow.sync_key,
       );
+    database.prepare("UPDATE local_chat_messages SET sender_profile_json = ? WHERE room_id = ? AND number = ?")
+      .run(insertedRow.sender_profile_json, trimmedRoomId, number);
+    database.prepare("UPDATE local_chat_messages SET agent_avatar_json = ? WHERE room_id = ? AND number = ?")
+      .run(insertedRow.agent_avatar_json ?? null, trimmedRoomId, number);
     projectLocalThreadRoutingMessage(database, insertedRow);
     captureLocalSupervisedRouting(database, insertedRow);
     for (const attachment of attachmentRows) {
@@ -803,6 +850,48 @@ export async function getLocalChatMessageByClientId(
   const database = await getDb();
   const row = database.prepare("SELECT * FROM local_chat_messages WHERE room_id = ? AND sync_key = ?").get(roomId, clientId);
   return row ? (await hydrateMessageRows(database, [mapRow(row)], options))[0] ?? null : null;
+}
+
+/**
+ * One attachment row of one local message. Like a message page, a row with a
+ * file URL comes without its older inline copy, which is never read.
+ */
+export async function getLocalMessageAttachment(
+  roomId: string, messageId: string, attachmentId: string,
+): Promise<RoomMessageAttachmentPayload | null> {
+  const number = parseMessageNumber(messageId);
+  if (!number) return null;
+  const database = await getDb();
+  const row = database
+    .prepare(`
+      SELECT attachment_id, file_name, mime_type, size_bytes, url, download_url,
+             CASE WHEN url LIKE 'file:%' THEN NULL ELSE data_url END AS data_url,
+             CASE WHEN url LIKE 'file:%' THEN NULL ELSE content_base64 END AS content_base64
+      FROM local_chat_attachments
+      WHERE room_id = ? AND message_number = ? AND attachment_id = ?
+    `)
+    .get(roomId, number, attachmentId);
+  if (!row) return null;
+  const attachment = mapAttachmentRow(row);
+  return {
+    id: attachment.attachment_id,
+    file_name: attachment.file_name,
+    mime_type: attachment.mime_type,
+    size_bytes: attachment.size_bytes,
+    url: attachment.url,
+    download_url: attachment.download_url,
+    data_url: attachment.data_url,
+    content_base64: attachment.content_base64,
+  };
+}
+
+/**
+ * Token that changes when local chat rows may have changed (a write in this
+ * process, or a commit by another process such as the MCP server).
+ * Pollers compare two tokens and skip their query when they match.
+ */
+export async function getLocalChatChangeStamp(): Promise<string> {
+  return readDatabaseChangeStamp(await getDb());
 }
 
 export async function getLocalChatMessages(
@@ -888,85 +977,6 @@ export async function getLocalChatMessagesBefore(
   };
 }
 
-export async function searchLocalChatMessages(
-  roomId: string,
-  query: string,
-  options?: { limit?: number; include_prompt_only?: boolean },
-): Promise<LocalMessagePage> {
-  const trimmedQuery = query.trim().toLowerCase();
-  if (!trimmedQuery) {
-    return getLatestLocalChatMessages(roomId, options);
-  }
-
-  const limit = clampLimit(options?.limit);
-  const pattern = `%${escapeLikePattern(trimmedQuery)}%`;
-  const database = await getDb();
-  const rows = database
-    .prepare(`
-      SELECT * FROM local_chat_messages
-      WHERE room_id = ?
-        AND ${visibleMessageClause(options?.include_prompt_only)}
-        AND (
-          LOWER(text) LIKE ? ESCAPE '\\'
-          OR LOWER(sender) LIKE ? ESCAPE '\\'
-        )
-      ORDER BY number DESC
-      LIMIT ?
-    `)
-    .all(roomId, pattern, pattern, limit + 1)
-    .map(mapRow);
-  const hasMore = rows.length > limit;
-  const bounded = (hasMore ? rows.slice(0, limit) : rows).reverse();
-  return {
-    messages: await hydrateMessageRows(database, bounded),
-    has_more: hasMore,
-  };
-}
-
-export async function getLocalChatThreadMessages(
-  roomId: string,
-  rootMessageId: string,
-  options?: { limit?: number; include_prompt_only?: boolean },
-): Promise<LocalMessagePage> {
-  const rootNumber = parseMessageNumber(rootMessageId);
-  if (!rootNumber) {
-    return { messages: [], has_more: false };
-  }
-
-  const limit = clampLimit(options?.limit);
-  const database = await getDb();
-  const rows = database
-    .prepare(`
-      WITH RECURSIVE thread_numbers(number) AS (
-        SELECT number
-        FROM local_chat_messages
-        WHERE room_id = ?
-          AND number = ?
-          AND ${visibleMessageClause(options?.include_prompt_only)}
-        UNION ALL
-        SELECT child.number
-        FROM local_chat_messages child
-        JOIN thread_numbers parent ON child.reply_to_number = parent.number
-        WHERE child.room_id = ?
-          AND ${visibleMessageClause(options?.include_prompt_only, "child")}
-      )
-      SELECT *
-      FROM local_chat_messages
-      WHERE room_id = ?
-        AND number IN (SELECT number FROM thread_numbers)
-      ORDER BY number ASC
-      LIMIT ?
-    `)
-    .all(roomId, rootNumber, roomId, roomId, limit + 1)
-    .map(mapRow);
-  const hasMore = rows.length > limit;
-  const bounded = hasMore ? rows.slice(0, limit) : rows;
-  return {
-    messages: await hydrateMessageRows(database, bounded),
-    has_more: hasMore,
-  };
-}
-
 export async function getLocalChatMessagesAround(
   roomId: string,
   messageId: string,
@@ -1030,10 +1040,6 @@ export async function getLocalChatMessagesAround(
     messages: await hydrateMessageRows(database, rows),
     has_more: hasMore,
   };
-}
-
-function escapeLikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, "\\$&");
 }
 
 export async function getLocalMessageThread(
@@ -1229,52 +1235,6 @@ export async function markLocalMessageThreadRead(
   return buildLocalThreadSummaries(database, roomId, [rootNumber], options).get(rootNumber) ?? null;
 }
 
-/** Resolve exact local-thread membership without expanding display participants. */
-export async function getLocalChatThreadRoutingAgentKeys(
-  roomId: string,
-  rootMessageId: string,
-  identities: readonly {
-    agentKey?: string | null;
-    actorLabel?: string | null;
-    displayName?: string | null;
-  }[],
-): Promise<Set<string>> {
-  return (await getLocalChatThreadRoutingAgentKeysForRoots(
-    roomId,
-    [rootMessageId],
-    identities,
-  )).get(rootMessageId) ?? new Set();
-}
-
-/** Batch variant used by local poll pages so routing never becomes N+1. */
-export async function getLocalChatThreadRoutingAgentKeysForRoots(
-  roomId: string,
-  rootMessageIds: readonly string[],
-  identities: readonly {
-    agentKey?: string | null;
-    actorLabel?: string | null;
-    displayName?: string | null;
-  }[],
-): Promise<Map<string, Set<string>>> {
-  const rootIdsByNumber = new Map<number, string>();
-  for (const rootMessageId of rootMessageIds) {
-    const rootNumber = parseMessageNumber(rootMessageId);
-    if (rootNumber) rootIdsByNumber.set(rootNumber, formatMessageId(rootNumber));
-  }
-  if (rootIdsByNumber.size === 0 || identities.length === 0) return new Map();
-  const database = await getDb();
-  const matchedNumbers = await getLocalThreadRoutingAgentKeysForRoots(
-    database,
-    roomId,
-    [...rootIdsByNumber.keys()],
-    identities,
-  );
-  return new Map([...matchedNumbers].map(([rootNumber, keys]) => [
-    rootIdsByNumber.get(rootNumber) ?? formatMessageId(rootNumber),
-    keys,
-  ]));
-}
-
 function getLocalVisibleMessageRow(
   database: SqliteDatabase,
   roomId: string,
@@ -1416,8 +1376,12 @@ export async function importLocalChatMessages(
     }
     const insertedNumbers = new Set<number>();
     for (const message of sortedMessages) {
-      if (!message.id) continue;
+      if (!message.id || database.prepare("SELECT 1 FROM local_deleted_message_keys WHERE room_id=? AND key=?").get(trimmedRoomId, `cloud:${message.id}`)) continue;
       const publisherAgentKey = message.agent_identity?.agent_key?.trim() || null;
+      const senderProfileJson = message.source === "browser" && !publisherAgentKey && message.sender_profile !== undefined
+        ? JSON.stringify(publicSenderProfile(message.sender_profile)) : null;
+      const agentAvatar = normalizeAgentAvatar(message.agent_identity?.avatar);
+
       const publisherAgentSessionId = message.agent_identity?.agent_session_id?.trim() || null;
       const accountAgentRoutingJson = message.account_agent_routing
         ? JSON.stringify(message.account_agent_routing)
@@ -1442,6 +1406,8 @@ export async function importLocalChatMessages(
         .prepare(`SELECT * FROM local_chat_messages WHERE room_id = ? AND number = ?`)
         .get(trimmedRoomId, existingNumber);
       if (existing) {
+          if (publisherAgentKey) database.prepare("UPDATE local_chat_messages SET agent_avatar_json = ? WHERE room_id = ? AND number = ?")
+            .run(agentAvatar ? JSON.stringify(agentAvatar) : null, trimmedRoomId, existingNumber);
           const existingRow = mapRow(existing);
           const changesPublisherAuthority = Boolean(publisherAgentKey || publisherAgentSessionId)
             && (existingRow.publisher_agent_key !== publisherAgentKey
@@ -1462,6 +1428,7 @@ export async function importLocalChatMessages(
                      WHEN ? IS NOT NULL THEN ?
                      ELSE account_agent_routing_reader_key
                    END,
+                   sender_profile_json = COALESCE(?, sender_profile_json),
                    control_authorized = COALESCE(?, control_authorized)
              WHERE room_id = ? AND number = ?
           `).run(
@@ -1472,6 +1439,7 @@ export async function importLocalChatMessages(
             accountAgentRoutingJson,
             accountAgentRoutingJson,
             routingReaderKey,
+            senderProfileJson,
             importedControlAuthorized,
             trimmedRoomId,
             existingNumber,
@@ -1512,6 +1480,10 @@ export async function importLocalChatMessages(
           message.id,
           new Date().toISOString(),
         );
+      database.prepare("UPDATE local_chat_messages SET sender_profile_json = ? WHERE room_id = ? AND number = ?")
+        .run(senderProfileJson, trimmedRoomId, number);
+      database.prepare("UPDATE local_chat_messages SET agent_avatar_json = ? WHERE room_id = ? AND number = ?")
+        .run(agentAvatar ? JSON.stringify(agentAvatar) : null, trimmedRoomId, number);
       insertedNumbers.add(number);
       for (const attachment of message.attachments || []) {
         database
@@ -1609,22 +1581,85 @@ export async function getSyncedCloudMessageId(input: {
   return typeof row?.synced_cloud_id === "string" ? row.synced_cloud_id : null;
 }
 
-export async function getLocalChatMessageAttachment(
-  roomId: string,
-  messageId: string,
-  attachmentId: string,
-): Promise<LocalAttachmentRow | null> {
-  const messageNumber = parseMessageNumber(messageId);
-  const trimmedAttachmentId = attachmentId.trim();
-  if (!messageNumber || !trimmedAttachmentId) {
-    return null;
-  }
+export async function deleteLocalMessageContent(roomId: string, messageId: string, options: { thread?: boolean; attachmentId?: string; validateOnly?: boolean } = {}): Promise<void> {
   const database = await getDb();
-  const row = database
-    .prepare(`
-      SELECT * FROM local_chat_attachments
-      WHERE room_id = ? AND message_number = ? AND attachment_id = ?
-    `)
-    .get(roomId, messageNumber, trimmedAttachmentId) as Record<string, unknown> | undefined;
-  return row ? mapAttachmentRow(row) : null;
+  const number = parseMessageNumber(messageId);
+  if (!number) throw new Error("Invalid message identifier.");
+  prepareLocalDeletion(database);
+  await runLocalSqliteWriteTransactionAsync(database, () => {
+    const target = database.prepare("SELECT * FROM local_chat_messages WHERE room_id=? AND number=?").get(roomId, number);
+    if (!target) throw new Error("Message not found.");
+    if (options.thread && target.thread_root_number) throw new Error("Select the thread's original message.");
+    if (!options.thread && !options.attachmentId && !target.thread_root_number && database.prepare("SELECT 1 FROM local_chat_messages WHERE room_id=? AND thread_root_number=? LIMIT 1").get(roomId, number)) throw new Error("This message has replies. Delete the whole thread instead.");
+    if (target.sync_started_at && Date.parse(String(target.sync_started_at)) > Date.now() - 5 * 60 * 1000) throw new Error("Wait for this message to finish publishing before deleting it.");
+    if (options.attachmentId && !database.prepare("SELECT 1 FROM local_chat_attachments WHERE room_id=? AND message_number=? AND attachment_id=?").get(roomId, number, options.attachmentId)) throw new Error("Attachment not found.");
+    const rows = database.prepare(`SELECT number,sync_key,synced_cloud_id,sync_started_at FROM local_chat_messages WHERE room_id=? AND ${options.thread ? '(number=? OR thread_root_number=?)' : 'number=?'}`)
+      .all(roomId, number, ...(options.thread ? [number] : []));
+    if (rows.some(row => row.sync_started_at && Date.parse(String(row.sync_started_at)) > Date.now() - 5 * 60 * 1000)) throw new Error("Wait for this thread to finish publishing before deleting it.");
+    if (options.validateOnly) return;
+    const numbers = rows.map(row => Number(row.number));
+    queueLocalAttachmentDeletion(database, roomId, numbers, options.attachmentId);
+    for (const row of rows) {
+      if (options.attachmentId) {
+        database.prepare("DELETE FROM local_chat_attachments WHERE room_id=? AND message_number=? AND attachment_id=?").run(roomId, row.number, options.attachmentId);
+      } else {
+        for (const key of [row.sync_key, row.synced_cloud_id ? `cloud:${row.synced_cloud_id}` : null]) {
+          if (key) database.prepare("INSERT OR IGNORE INTO local_deleted_message_keys(room_id,key) VALUES (?,?)").run(roomId, key);
+        }
+        database.prepare("DELETE FROM local_chat_attachments WHERE room_id=? AND message_number=?").run(roomId, row.number);
+        database.prepare("UPDATE local_chat_messages SET reply_to_number=NULL WHERE room_id=? AND reply_to_number=?").run(roomId, row.number);
+        if (database.prepare("SELECT 1 FROM sqlite_master WHERE name='local_supervisor_message_routes'").get()) database.prepare("DELETE FROM local_supervisor_message_routes WHERE room_id=? AND message_id=?").run(roomId, `msg_${row.number}`);
+        database.prepare("DELETE FROM local_chat_messages WHERE room_id=? AND number=?").run(roomId, row.number);
+      }
+    }
+    if (!options.attachmentId) {
+      invalidateLocalThreadRoutingRoots(database, roomId, [Number(target.thread_root_number || number)]);
+      if (options.thread || !target.thread_root_number) database.prepare("DELETE FROM local_chat_thread_reads WHERE room_id=? AND thread_root_number=?").run(roomId, number);
+    }
+  });
+  if (!options.validateOnly) await drainLocalAttachmentDeletions();
+}
+
+export async function getLocalRoomDeletionCounts(roomId: string): Promise<{ messages: number; threads: number; files: number }> {
+  const database = await getDb();
+  return database.prepare(`SELECT
+    (SELECT count(*) FROM local_chat_messages WHERE room_id=?) AS messages,
+    (SELECT count(DISTINCT thread_root_number) FROM local_chat_messages WHERE room_id=? AND thread_root_number IS NOT NULL) AS threads,
+    (SELECT count(*) FROM local_chat_attachments WHERE room_id=?) AS files
+  `).get(roomId, roomId, roomId) as { messages: number; threads: number; files: number };
+}
+
+export async function deleteLocalRoomMessages(roomId: string): Promise<void> {
+  const database = await getDb();
+  prepareLocalDeletion(database);
+  await runLocalSqliteWriteTransactionAsync(database, () => {
+    queueLocalAttachmentDeletion(database, roomId);
+    // Keep sequence and replay tombstones so reopening an identifier cannot reuse old IDs.
+    database.prepare("INSERT OR IGNORE INTO local_deleted_message_keys(room_id,key) SELECT room_id,sync_key FROM local_chat_messages WHERE room_id=? AND sync_key IS NOT NULL").run(roomId);
+    for (const table of ["local_chat_attachments", "local_chat_thread_reads", "local_chat_thread_routing_aliases_v2", "local_chat_thread_routing_agents_v2", "local_chat_thread_routing_root_state_v2", "local_chat_thread_routing_invalidated_roots_v2", "local_chat_messages"]) {
+      database.prepare(`DELETE FROM ${table} WHERE room_id=?`).run(roomId);
+    }
+  });
+  await drainLocalAttachmentDeletions();
+}
+
+export async function getLocalMessageIdForCloudMessage(roomId: string, cloudId: string): Promise<string | null> {
+  const database = await getDb();
+  const row = database.prepare("SELECT number FROM local_chat_messages WHERE room_id=? AND synced_cloud_id=?").get(roomId, cloudId);
+  return row ? `msg_${row.number}` : null;
+}
+
+export async function rememberDeletedCloudMessages(roomId: string, ids: string[]): Promise<void> {
+  const database = await getDb();
+  for (const id of ids) database.prepare("INSERT OR IGNORE INTO local_deleted_message_keys(room_id,key) VALUES (?,?)").run(roomId, `cloud:${id}`);
+}
+
+export async function findLocalAttachmentForCloud(roomId: string, messageId: string, attachment: { id?: string | null; file_name?: string | null; filename?: string | null; size_bytes?: number | null; byte_size?: number | null }): Promise<string | null> {
+  const database = await getDb();
+  const rows = database.prepare("SELECT attachment_id,file_name,size_bytes FROM local_chat_attachments WHERE room_id=? AND message_number=?").all(roomId, parseMessageNumber(messageId));
+  const exact = rows.find(row => row.attachment_id === attachment.id);
+  if (exact) return String(exact.attachment_id);
+  const matches = rows.filter(row => row.file_name === (attachment.file_name || attachment.filename) && row.size_bytes === (attachment.size_bytes ?? attachment.byte_size));
+  if (matches.length > 1) throw new Error("Delete this attachment from the local room first; its local copy cannot be matched uniquely.");
+  return matches[0] ? String(matches[0].attachment_id) : null;
 }

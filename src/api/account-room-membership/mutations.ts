@@ -1,3 +1,4 @@
+import { deleteRoomData } from "../db/content-deletion.js";
 import { and, eq, sql } from "drizzle-orm";
 
 import { db } from "../db/client.js";
@@ -6,7 +7,7 @@ import {
   project_admins,
   rooms,
 } from "../db/schema.js";
-import { isInviteCode } from "../rooms/routing.js";
+import { isJoinCodeMainRoom } from "../rooms/room-nature.js";
 import { accountHasRoomAssociation } from "./association.js";
 
 export async function upsertAccountRoomRecent(input: {
@@ -101,11 +102,13 @@ export async function deleteAccountRoomForAccount(input: {
 }): Promise<{
   room_id: string;
   deleted: boolean;
+  deleted_room_ids?: string[];
+  parent_room_id?: string | null;
   error?: "not_found" | "forbidden";
   reason?: string;
 }> {
   const [room] = await db
-    .select({ id: rooms.id, kind: rooms.kind })
+    .select({ id: rooms.id, kind: rooms.kind, origin: rooms.origin })
     .from(rooms)
     .where(eq(rooms.id, input.roomId))
     .limit(1);
@@ -119,7 +122,7 @@ export async function deleteAccountRoomForAccount(input: {
     };
   }
 
-  if (room.kind !== "main" || !isInviteCode(room.id)) {
+  if (!isJoinCodeMainRoom(room)) {
     return {
       room_id: room.id,
       deleted: false,
@@ -168,11 +171,12 @@ export async function deleteAccountRoomForAccount(input: {
     };
   }
 
-  await db.delete(rooms).where(eq(rooms.id, room.id));
+  const removed = await deleteRoomData(room.id);
 
   return {
     room_id: room.id,
     deleted: true,
+    ...removed,
   };
 }
 

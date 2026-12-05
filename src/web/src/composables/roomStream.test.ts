@@ -1,3 +1,4 @@
+import { createActivityUnread } from '../../../../shared/ui/activity/unread'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -58,7 +59,7 @@ function assertStreamUrl(
   assert.equal(url.searchParams.get('event_cursor'), eventCursor, message)
   assert.deepEqual(
     [...url.searchParams.keys()].sort(),
-    eventCursor ? ['event_cursor', 'stream_capability'] : ['stream_capability'],
+    eventCursor ? ['event_cursor', 'stream_capability', 'stream_capability'] : ['stream_capability', 'stream_capability'],
     message,
   )
 }
@@ -72,6 +73,7 @@ function assertStreamUrl(
 const { createRoomStream } = await import('./room/stream.js')
 const { lastMessageInfoInvalidation, invalidationCoversMessage } = await import('../components/room/messageInfoInvalidation.js')
 const { lastAgentApprovalInvalidation } = await import('./roomAgentApprovalInvalidation.js')
+const { lastWakeRuleInvalidation } = await import('./roomWakeRuleInvalidation.js')
 
 test('message-info null preserves room scope, refresh signaling, and the subscribed cursor without a gap', () => {
   let reconciles = 0
@@ -130,6 +132,9 @@ test('resource pointers negotiate once, advance inertly, and fail closed when ma
   assert.equal(parseRoomResourceInvalidation({
     room_id: 'room_pointer', resource: 'execution_delegation',
   }).status, 'supported')
+  for (const resource of ['work_items', 'documents', 'jobs', 'intents', 'pages']) {
+    assert.equal(parseRoomResourceInvalidation({ room_id: 'room_pointer', resource }).status, 'supported', resource)
+  }
   assert.equal(parseRoomResourceInvalidation({
     room_id: 'room_pointer', resource: 'future_resource',
   }).status, 'unsupported')
@@ -202,14 +207,77 @@ test('resource pointers negotiate once, advance inertly, and fail closed when ma
   lastAgentApprovalInvalidation.value = null
 })
 
-test('room stream forwards typed GitHub event invalidations', () => {
+test('wake-rule pointers re-read the room\'s rules, wait behind a gap snapshot, and follow a repair', async () => {
+  assert.equal(parseRoomResourceInvalidation({
+    room_id: 'room_wake', resource: 'wake_rules',
+  }).status, 'supported')
+
+  let releaseSnapshot!: () => void
+  const snapshotGate = new Promise<void>((resolve) => { releaseSnapshot = resolve })
+  let snapshotStarted = false
+  let renders = 0
+  const stream = createRoomStream({
+    setConnectionState: () => {},
+    setStreaming: () => {},
+    appendMessage: () => { renders += 1; return true },
+    onGitHubMessage: () => { renders += 1 },
+    onGitHubEvent: () => { renders += 1 },
+    onTaskLifecycleMessage: () => { renders += 1 },
+    onArtifactUpdate: () => { renders += 1 },
+    onAgentActivityMessage: () => { renders += 1 },
+    onParticipantActivityMessage: () => { renders += 1 },
+    upsertTask: () => { renders += 1 },
+    upsertReasoningSession: () => { renders += 1 },
+    removeReasoningSession: () => { renders += 1 },
+    getMessageCursor: () => null,
+    resyncMessages: async (_roomIdentifier, after) => ({ success: true, cursor: after }),
+    reconcileFullState: async () => {
+      snapshotStarted = true
+      await snapshotGate
+      return true
+    },
+  })
+
+  try {
+    stream.start('room_wake')
+    const source = FakeEventSource.instances.at(-1)!
+    source.dispatch(ROOM_RESOURCE_INVALIDATION_CAPABILITY, {
+      room_id: 'room_wake', resource: 'wake_rules',
+    }, 'broker_1')
+    assert.equal(lastWakeRuleInvalidation.value?.roomId, 'room_wake')
+    assert.equal(renders, 0, 'the pointer carries no content to render')
+    const afterPointer = lastWakeRuleInvalidation.value
+
+    source.dispatch('room_sync', { gap: true, event_cursor: 'broker_2' })
+    await waitFor(() => snapshotStarted)
+    source.dispatch(ROOM_RESOURCE_INVALIDATION_CAPABILITY, {
+      room_id: 'room_wake', resource: 'wake_rules',
+    }, 'broker_3')
+    assert.equal(lastWakeRuleInvalidation.value, afterPointer, 'a pointer over a gap waits for the repaired snapshot')
+
+    releaseSnapshot()
+    await waitFor(() => lastWakeRuleInvalidation.value !== afterPointer)
+    assert.equal(lastWakeRuleInvalidation.value?.roomId, 'room_wake', 'rules changed during the gap are re-read')
+
+    stream.stop()
+    stream.start('room_wake')
+    assertStreamUrl(FakeEventSource.instances.at(-1)!, 'room_wake', 'broker_3')
+  } finally {
+    stream.stop()
+    lastWakeRuleInvalidation.value = null
+  }
+})
+
+test('room stream forwards full GitHub updates without refetch and still accepts legacy invalidations', () => {
+  const githubPayloads: unknown[] = []
   const githubEventRooms: Array<string | null | undefined> = []
   const stream = createRoomStream({
     setConnectionState: () => {},
     setStreaming: () => {},
     appendMessage: () => true,
     onGitHubMessage: () => {},
-    onGitHubEvent: (roomIdentifier) => {
+    onGitHubEvent: (roomIdentifier, event) => {
+      githubPayloads.push(event)
       githubEventRooms.push(roomIdentifier)
     },
     onTaskLifecycleMessage: () => {},
@@ -237,7 +305,10 @@ test('room stream forwards typed GitHub event invalidations', () => {
     event_type: 'pull_request',
   })
 
-  assert.deepEqual(githubEventRooms, ['focus_27'])
+  const payload = {room_id:'focus_27',id:'job-update',event_type:'workflow_job',action:'in_progress',created_at:'2026-10-11T10:00:00Z',metadata:{run_id:'90',job_id:'19'}}
+  source.dispatch('github_event', payload)
+  assert.deepEqual(githubEventRooms, ['focus_27', 'focus_27'])
+  assert.deepEqual(githubPayloads, [undefined, payload])
   stream.stop()
   assert.equal(source.closed, true)
 })
@@ -557,6 +628,8 @@ test('room stream retries a gap until both repair lanes recover', async () => {
 })
 
 test('room stream subscribes before bootstrap and replays every typed resource over the snapshot', async () => {
+  const unread = createActivityUnread()
+  unread.setScope('viewer')
   const previousInvalidation = lastMessageInfoInvalidation.value
   const previousApprovalInvalidation = lastAgentApprovalInvalidation.value
   const applied: string[] = []
@@ -565,6 +638,7 @@ test('room stream subscribes before bootstrap and replays every typed resource o
     setStreaming: () => {},
     appendMessage: () => { applied.push('message'); return true },
     onGitHubMessage: () => {},
+    onGitHubEventReceived: (room, event) => unread.receive(room, [event.id]),
     onGitHubEvent: () => { applied.push('github') },
     onTaskLifecycleMessage: () => {},
     onArtifactUpdate: () => { applied.push('artifact') },
@@ -583,12 +657,15 @@ test('room stream subscribes before bootstrap and replays every typed resource o
   source.dispatch('task_update', { id: 'task-live' }, 'broker_1')
   source.dispatch('artifact_update', { room_id: 'room_bootstrap' }, 'broker_2')
   source.dispatch('reasoning_update', { session: { id: 'reason-live' } }, 'broker_3')
-  source.dispatch('github_event', { room_id: 'room_bootstrap' }, 'broker_4')
+  source.dispatch('github_event', { room_id: 'room_bootstrap', id: 'workflow-1', event_type: 'workflow_run', action: 'completed', created_at: '2026-10-01T00:00:00Z' }, 'broker_4')
   source.dispatch('message', { id: 'msg_live', source: 'agent', sender: 'agent' }, 'broker_5')
   source.dispatch('message_info_updated', { room_id: 'room_bootstrap', message_ids: null }, 'broker_6')
   source.dispatch(ROOM_RESOURCE_INVALIDATION_CAPABILITY, {
     room_id: 'room_bootstrap', resource: 'agent_approval',
   }, 'broker_7')
+  assert.equal(unread.count('room_bootstrap'), 1, 'canonical Activity deliveries are observed before bootstrap replay')
+  unread.observeLatest('room_bootstrap', ['historic', 'workflow-1'])
+  assert.equal(unread.count('room_bootstrap'), 1, 'initial history never swallows an event received during loading')
   assert.deepEqual(applied, [], 'typed resources remain behind the startup snapshot boundary')
   assert.equal(lastMessageInfoInvalidation.value, previousInvalidation, 'info refresh also waits for the installed snapshot')
   assert.equal(lastAgentApprovalInvalidation.value, previousApprovalInvalidation, 'approval refresh also waits for the installed snapshot')
@@ -605,10 +682,13 @@ test('room stream subscribes before bootstrap and replays every typed resource o
     'task', 'artifact', 'artifact', 'reasoning', 'github', 'message', 'presence',
   ])
 
+  assert.equal(unread.count('room_bootstrap'), 1, 'buffer replay does not count the same ID twice')
   stream.stop()
   stream.start('room_bootstrap')
   const resumed = FakeEventSource.instances[FakeEventSource.instances.length - 1]
   assertStreamUrl(resumed, 'room_bootstrap', 'broker_7')
+  source.dispatch('github_event', { id: 'retired', event_type: 'workflow_job', action: 'completed', created_at: '2026-10-01T00:00:00Z' })
+  assert.equal(unread.count('room_bootstrap'), 1, 'retired sources cannot add Activity notifications')
   stream.stop()
   lastMessageInfoInvalidation.value = null
   lastAgentApprovalInvalidation.value = null
@@ -698,3 +778,51 @@ async function waitFor(predicate: () => boolean): Promise<void> {
     await new Promise<void>((resolve) => setImmediate(resolve))
   }
 }
+
+test('typing is immediate through bootstrap, cleared on stream failure, never advances durable cursors', async () => {
+  const { effectScope, ref } = await import('vue');
+  const { useAuth } = await import('./useAuth.js');
+  const { useRoomTyping } = await import('./roomTyping.js');
+  const previousWindow = (globalThis as any).window, previousFetch = globalThis.fetch;
+  (globalThis as any).window = { addEventListener() {}, removeEventListener() {}, localStorage: globalThis.localStorage };
+  globalThis.fetch = async () => new Response(JSON.stringify({ authenticated: true, account: { id: 'bea', login: 'bea' } }), { status: 200 });
+  const scope = effectScope();
+  await useAuth().checkSession();
+  const typing = scope.run(() => useRoomTyping(ref('typing-room')))!;
+  let messages = 0, repairs = 0;
+  const stream = createRoomStream({
+    setConnectionState() {}, setStreaming() {}, appendMessage() { messages++; return true },
+    onGitHubMessage() {}, onGitHubEvent() {}, onTaskLifecycleMessage() {}, onArtifactUpdate() {},
+    onAgentActivityMessage() {}, onParticipantActivityMessage() {}, upsertTask() {},
+    upsertReasoningSession() {}, removeReasoningSession() {}, getMessageCursor: () => null,
+    resyncMessages: async (_r, after) => ({ success: true, cursor: after }),
+    reconcileFullState: async () => { repairs++; return true },
+  });
+  try {
+    const barrier = stream.start('typing-room', true);
+    const source = FakeEventSource.instances.at(-1)!;
+    assert.ok(new URL(source.url, 'https://test').searchParams.getAll('stream_capability').includes('room_typing_v1'));
+    const signal = { room_id: 'typing-room', account_id: 'ada', name: 'Ada', client_id: 'composer_web_test', sequence: 1, typing: true, ttl_ms: 5000, expires_at: Date.now() - 60000 };
+    source.dispatch('room_typing_v1', signal, 'forbidden_cursor');
+    assert.equal(typing.label.value, 'Ada is typing…', 'not buffered behind history');
+    source.dispatchRaw('room_typing_v1', 'malformed', 'also_forbidden');
+    source.dispatch('room_typing_v1', { ...signal, account_id: 'bea', name: 'Bea' });
+    assert.equal(typing.label.value, 'Ada is typing…', 'account self filter');
+    source.dispatch('room_sync', { room_id: 'typing-room', checkpoint: null, event_cursor: 'real_cursor', gap: false });
+    stream.finishBootstrap('typing-room', true);
+    await barrier;
+    assert.equal(messages, 0);
+    assert.equal(repairs, 0);
+    source.onerror?.();
+    assert.equal(typing.label.value, '');
+    stream.start('typing-room');
+    const replacement = FakeEventSource.instances.at(-1)!;
+    assertStreamUrl(replacement, 'typing-room', 'real_cursor');
+    assert.equal(typing.label.value, '', 'no replay');
+    source.dispatch('room_typing_v1', { ...signal, sequence: 2 });
+    assert.equal(typing.label.value, '', 'retired stream is ignored');
+  } finally {
+    stream.stop(); scope.stop();
+    (globalThis as any).window = previousWindow; globalThis.fetch = previousFetch;
+  }
+});

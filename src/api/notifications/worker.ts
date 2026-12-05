@@ -1,12 +1,9 @@
+import { enqueueDueReminders, loadReminderMessage, deleteMessageReminder, REMINDER_ENQUEUE_LIMIT } from "./reminders.js";
 import { randomUUID } from "node:crypto";
 import { canNotifyConversation } from "../conversations/store.js";
 
 import { getProjectById } from "../db.js";
 import { pool } from "../db/client.js";
-import {
-  resolveProjectRepoRoomAccessDecision,
-  type RoomAccessAccount,
-} from "../rooms/access.js";
 import {
   ApnsClient,
   readApnsCredentials,
@@ -17,9 +14,12 @@ import {
   authorizeDesktopPushNotification,
   type DesktopPushAuthorizationDecision,
 } from "./authorization.js";
-import { classifyApnsResult, type ApnsDisposition } from "./delivery-policy.js";
+import { classifyApnsResult, retryDelayMs, type ApnsDisposition } from "./delivery-policy.js";
+import { startWakeWebhookWorker } from "./wake-webhooks.js";
+import { getPushDeliveryAccount } from "./push-account.js";
+import { loadJoinRequestPushPreview } from "./join-request-pushes.js";
+import { DUE_IN_MS_SQL, readDueInMs, startJobQueueLoop } from "../server/job-queue-wakes.js";
 
-const POLL_INTERVAL_MS = 2_000;
 const CLAIM_LIMIT = 50;
 const DELIVERY_CONCURRENCY = 10;
 const MAX_ATTEMPTS = 10;
@@ -28,6 +28,9 @@ const CLEANUP_INTERVAL_MS = 60 * 60_000;
 
 export interface ClaimedNotification {
   id: string;
+  reminder_id?: string | null;
+  /** Set for a request to join a room; message_number is 0 for such a row. */
+  join_request_id?: string | null;
   device_id: string;
   account_id: string;
   device_token: string;
@@ -42,24 +45,47 @@ export interface ClaimedNotification {
   attempt_count: number;
 }
 
-function retryDelayMs(attemptCount: number): number {
-  const exponential = Math.min(60 * 60_000, 5_000 * 2 ** Math.max(0, attemptCount - 1));
-  return Math.floor(exponential * (0.8 + Math.random() * 0.4));
-}
 
-export async function claimNotifications(workerId: string): Promise<ClaimedNotification[]> {
+type DeliveryTable = "desktop_push_notifications" | "desktop_reminder_deliveries" | "desktop_join_request_pushes";
+const DELIVERY_TABLES: readonly DeliveryTable[] = ["desktop_push_notifications", "desktop_reminder_deliveries", "desktop_join_request_pushes"];
+function deliveryTable(notification: ClaimedNotification): DeliveryTable {
+  if (notification.join_request_id) return "desktop_join_request_pushes";
+  return notification.reminder_id ? "desktop_reminder_deliveries" : "desktop_push_notifications";
+}
+/** The columns that differ between the three outboxes, read into one ClaimedNotification shape. */
+function claimedColumns(table: DeliveryTable): string {
+  switch (table) {
+    case "desktop_reminder_deliveries":
+      return "claimed.reminder_id, NULL::text AS conversation_id, NULL::text AS join_request_id, claimed.message_number, claimed.thread_root_number";
+    case "desktop_join_request_pushes":
+      return "NULL::text AS reminder_id, NULL::text AS conversation_id, claimed.join_request_id, 0 AS message_number, NULL::integer AS thread_root_number";
+    default:
+      return "NULL::text AS reminder_id, claimed.conversation_id, NULL::text AS join_request_id, claimed.message_number, claimed.thread_root_number";
+  }
+}
+export function claimNotifications(workerId: string): Promise<ClaimedNotification[]> {
+  return claimDeliveryTable(workerId, "desktop_push_notifications");
+}
+export function claimReminderDeliveries(workerId: string): Promise<ClaimedNotification[]> {
+  return claimDeliveryTable(workerId, "desktop_reminder_deliveries");
+}
+export function claimJoinRequestPushes(workerId: string): Promise<ClaimedNotification[]> {
+  return claimDeliveryTable(workerId, "desktop_join_request_pushes");
+}
+async function claimDeliveryTable(workerId: string, table: DeliveryTable): Promise<ClaimedNotification[]> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '3s'");
     await client.query(`
-      UPDATE desktop_push_notifications
+      UPDATE ${table}
       SET state = 'retry', claimed_at = NULL, claimed_by = NULL, updated_at = NOW()
       WHERE state = 'processing' AND claimed_at < NOW() - INTERVAL '5 minutes'
     `);
     const result = await client.query<ClaimedNotification>(`
       WITH ready AS (
         SELECT notification.id
-        FROM desktop_push_notifications AS notification
+        FROM ${table} AS notification
         INNER JOIN desktop_push_devices AS device ON device.id = notification.device_id
         WHERE notification.state IN ('queued', 'retry')
           AND notification.next_attempt_at <= NOW()
@@ -68,7 +94,7 @@ export async function claimNotifications(workerId: string): Promise<ClaimedNotif
         FOR UPDATE OF notification SKIP LOCKED
         LIMIT $1
       ), claimed AS (
-        UPDATE desktop_push_notifications AS notification
+        UPDATE ${table} AS notification
         SET state = 'processing',
             attempt_count = notification.attempt_count + 1,
             claimed_at = NOW(),
@@ -84,10 +110,8 @@ export async function claimNotifications(workerId: string): Promise<ClaimedNotif
              device.device_token,
              device.environment,
              claimed.room_id,
-             claimed.conversation_id,
+             ${claimedColumns(table)},
              claimed.room_display_name,
-             claimed.message_number,
-             claimed.thread_root_number,
              claimed.sender,
              claimed.body,
              claimed.attempt_count
@@ -104,41 +128,6 @@ export async function claimNotifications(workerId: string): Promise<ClaimedNotif
   }
 }
 
-async function getPushDeliveryAccount(accountId: string): Promise<RoomAccessAccount | null> {
-  const result = await pool.query<RoomAccessAccount>(`
-    SELECT account_record.id AS account_id,
-           account_record.provider,
-           account_record.login,
-           COALESCE(
-             (
-               SELECT owner_token.provider_access_token
-               FROM owner_tokens AS owner_token
-               WHERE owner_token.account_id = account_record.id
-                 AND owner_token.provider_access_token IS NOT NULL
-                 AND (
-                   owner_token.oauth_token_expires_at IS NULL
-                   OR owner_token.oauth_token_expires_at > NOW()
-                 )
-               ORDER BY owner_token.updated_at DESC
-               LIMIT 1
-             ),
-             (
-               SELECT session.provider_access_token
-               FROM auth_sessions AS session
-               WHERE session.account_id = account_record.id
-                 AND session.provider_access_token IS NOT NULL
-                 AND session.expires_at > NOW()
-               ORDER BY session.created_at DESC
-               LIMIT 1
-             )
-           ) AS provider_access_token
-    FROM accounts AS account_record
-    WHERE account_record.id = $1
-    LIMIT 1
-  `, [accountId]);
-  return result.rows[0] ?? null;
-}
-
 export async function recordAuthorizationDenied(
   notification: ClaimedNotification,
   workerId: string,
@@ -146,7 +135,7 @@ export async function recordAuthorizationDenied(
   if (notification.conversation_id) {
     // DM eligibility includes this device's session and this message's read
     // cursor. One denied delivery says nothing about another device/message.
-    await pool.query(`UPDATE desktop_push_notifications
+    await pool.query(`UPDATE ${deliveryTable(notification)}
       SET state='dead', room_display_name='', sender='', body='',
           last_status=NULL, last_error='Private message notification is no longer eligible',
           claimed_at=NULL, claimed_by=NULL, updated_at=now()
@@ -154,7 +143,7 @@ export async function recordAuthorizationDenied(
     return;
   }
   await pool.query(`
-    UPDATE desktop_push_notifications AS notification
+    UPDATE ${deliveryTable(notification)} AS notification
     SET state = 'dead', room_display_name = '', sender = '', body = '',
         last_status = NULL, last_error = 'Room access is no longer authorized',
         claimed_at = NULL, claimed_by = NULL, updated_at = NOW()
@@ -177,7 +166,7 @@ async function recordAuthorizationError(
   const message = `Room access check failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 1000);
   if (notification.attempt_count >= MAX_ATTEMPTS) {
     await pool.query(`
-      UPDATE desktop_push_notifications
+      UPDATE ${deliveryTable(notification)}
       SET state = 'dead', room_display_name = '', sender = '', body = '',
           last_status = NULL, last_error = $3,
           claimed_at = NULL, claimed_by = NULL, updated_at = NOW()
@@ -188,7 +177,7 @@ async function recordAuthorizationError(
 
   const nextAttempt = new Date(Date.now() + retryDelayMs(notification.attempt_count)).toISOString();
   await pool.query(`
-    UPDATE desktop_push_notifications
+    UPDATE ${deliveryTable(notification)}
     SET state = 'retry', next_attempt_at = $3, last_status = NULL, last_error = $4,
         claimed_at = NULL, claimed_by = NULL, updated_at = NOW()
     WHERE id = $1 AND claimed_by = $2
@@ -206,7 +195,7 @@ export async function recordResult(
 
   if (disposition === "delivered") {
     await pool.query(`
-      UPDATE desktop_push_notifications
+      UPDATE ${deliveryTable(notification)}
       SET state = 'delivered', delivered_at = NOW(), apns_id = $3,
           room_display_name = '', sender = '', body = '',
           last_status = $4, last_error = NULL, claimed_at = NULL, claimed_by = NULL, updated_at = NOW()
@@ -249,29 +238,31 @@ export async function recordResult(
         WHERE id = $1
       `, [notification.device_id, error]);
       await client.query(`
-        UPDATE desktop_push_notifications
+        UPDATE ${deliveryTable(notification)}
         SET state = 'dead', room_display_name = '', sender = '', body = '',
             last_status = $3, last_error = $4,
             claimed_at = NULL, claimed_by = NULL, updated_at = NOW()
         WHERE id = $1 AND claimed_by = $2
       `, [notification.id, workerId, result.status || null, error]);
-      await client.query(`
-        UPDATE desktop_push_notifications
-        SET state = 'dead', room_display_name = '', sender = '', body = '',
-            last_error = $2, updated_at = NOW()
-        WHERE device_id = $1 AND state IN ('queued', 'retry')
-      `, [notification.device_id, cascadeError]);
+      for (const table of DELIVERY_TABLES) {
+        await client.query(`
+          UPDATE ${table}
+          SET state = 'dead', room_display_name = '', sender = '', body = '',
+              last_error = $2, updated_at = NOW()
+          WHERE device_id = $1 AND state IN ('queued', 'retry')
+        `, [notification.device_id, cascadeError]);
+      }
     } else if (disposition === "retry") {
       const nextAttempt = new Date(Date.now() + retryDelayMs(notification.attempt_count)).toISOString();
       await client.query(`
-        UPDATE desktop_push_notifications
+        UPDATE ${deliveryTable(notification)}
         SET state = 'retry', next_attempt_at = $3, last_status = $4, last_error = $5,
             claimed_at = NULL, claimed_by = NULL, updated_at = NOW()
         WHERE id = $1 AND claimed_by = $2
       `, [notification.id, workerId, nextAttempt, result.status || null, error]);
     } else {
       await client.query(`
-        UPDATE desktop_push_notifications
+        UPDATE ${deliveryTable(notification)}
         SET state = 'dead', room_display_name = '', sender = '', body = '',
             last_status = $3, last_error = $4,
             claimed_at = NULL, claimed_by = NULL, updated_at = NOW()
@@ -287,8 +278,8 @@ export async function recordResult(
   }
 }
 
-async function deliverNotification(
-  client: ApnsClient,
+export async function deliverNotification(
+  client: Pick<ApnsClient, "send">,
   workerId: string,
   notification: ClaimedNotification,
   authorize: () => Promise<DesktopPushAuthorizationDecision>,
@@ -312,10 +303,39 @@ async function deliverNotification(
     return;
   }
 
+  if (notification.join_request_id) {
+    // The request may have been answered while this row waited: then nothing is
+    // sent, and a row of a person who is no longer an admin is retired too.
+    try {
+      const preview = await loadJoinRequestPushPreview(notification.join_request_id, notification.account_id);
+      if (!preview || !preview.pending || !preview.admin) {
+        await recordJoinRequestRetired(notification, workerId, !preview
+          ? "Join request no longer exists"
+          : !preview.pending ? "Join request already decided" : "Account is no longer a room admin");
+        return;
+      }
+      notification = { ...notification, room_display_name: preview.roomDisplayName, sender: preview.requester, body: "" };
+    } catch (error) { await recordAuthorizationError(notification, workerId, error); return; }
+  }
+  if (notification.reminder_id) {
+    try {
+      const message = await loadReminderMessage(notification.room_id!, notification.message_number);
+      if (!message) {
+        await deleteMessageReminder(notification.account_id, notification.reminder_id);
+        return;
+      }
+      notification = { ...notification, room_display_name: message.roomName, sender: message.sender,
+        body: message.displayText ?? message.body, thread_root_number: message.threadRoot };
+      const current = await pool.query(`SELECT id FROM desktop_reminder_deliveries WHERE id = $1 AND claimed_by = $2`, [notification.id, workerId]);
+      if (!current.rowCount) return;
+    } catch (error) { await recordAuthorizationError(notification, workerId, error); return; }
+  }
   let result: ApnsSendResult;
   try {
     result = await client.send({
       notificationId: notification.id,
+      reminder: Boolean(notification.reminder_id),
+      joinRequestId: notification.join_request_id ?? null,
       deviceToken: notification.device_token,
       environment: notification.environment,
       roomId: notification.room_id,
@@ -332,8 +352,30 @@ async function deliverNotification(
   await recordResult(notification, workerId, result);
 }
 
-async function processBatch(client: ApnsClient, workerId: string): Promise<void> {
-  const notifications = await claimNotifications(workerId);
+async function recordJoinRequestRetired(notification: ClaimedNotification, workerId: string, reason: string): Promise<void> {
+  await pool.query(`
+    UPDATE desktop_join_request_pushes
+    SET state = 'dead', room_display_name = '', sender = '', body = '',
+        last_status = NULL, last_error = $3,
+        claimed_at = NULL, claimed_by = NULL, updated_at = NOW()
+    WHERE id = $1 AND claimed_by = $2
+  `, [notification.id, workerId, reason]);
+}
+
+export function authorizeReminderAccess(accountId: string, roomId: string): Promise<DesktopPushAuthorizationDecision> {
+  return authorizeDesktopPushNotification({ accountId, roomId }, {
+    getProject: getProjectById, getAccount: getPushDeliveryAccount,
+  });
+}
+
+/** Claims and sends one batch from each outbox. Returns true when any outbox gave a full batch (more may wait). */
+export async function processBatch(client: Pick<ApnsClient, "send">, workerId: string): Promise<boolean> {
+  const batches = [
+    await claimNotifications(workerId),
+    await claimReminderDeliveries(workerId),
+    await claimJoinRequestPushes(workerId),
+  ];
+  const notifications = batches.flat();
   const authorizationChecks = new Map<string, Promise<DesktopPushAuthorizationDecision>>();
   for (let index = 0; index < notifications.length; index += DELIVERY_CONCURRENCY) {
     await Promise.all(
@@ -346,83 +388,101 @@ async function processBatch(client: ApnsClient, workerId: string): Promise<void>
           const authorizationKey = `${notification.account_id}\u0000${notification.room_id}`;
           let authorization = authorizationChecks.get(authorizationKey);
           if (!authorization) {
-            authorization = authorizeDesktopPushNotification(
-              { accountId: notification.account_id, roomId: notification.room_id! },
-              {
-                getProject: getProjectById,
-                getAccount: getPushDeliveryAccount,
-                resolveAccess: resolveProjectRepoRoomAccessDecision,
-              },
-            );
+            authorization = authorizeReminderAccess(notification.account_id, notification.room_id!);
             authorizationChecks.set(authorizationKey, authorization);
           }
           return deliverNotification(client, workerId, notification, () => authorization);
         }),
     );
   }
+  return batches.some((batch) => batch.length >= CLAIM_LIMIT);
 }
 
-async function cleanupTerminalNotifications(): Promise<void> {
+/**
+ * Milliseconds until the next push work falls due by the database clock: a
+ * pending reminder, a delivery's retry or a stale claim's takeover. Null when
+ * nothing waits. Without APNs only reminders matter (they are still enqueued).
+ */
+export async function nextDesktopPushDueInMs(includeDeliveries: boolean): Promise<number | null> {
+  // Rows already due count too (zero or less): one may fall due after a claim's statement started.
+  const parts = ["(SELECT min(due_at) FROM message_reminders WHERE state = 'pending')"];
+  if (includeDeliveries) {
+    for (const table of DELIVERY_TABLES) {
+      // Only rows a claim can take: a disabled device's rows are never claimed.
+      parts.push(`(SELECT min(next_attempt_at) FROM ${table} WHERE state IN ('queued', 'retry')
+        AND device_id IN (SELECT id FROM desktop_push_devices WHERE enabled))`);
+      parts.push(`(SELECT min(claimed_at) + INTERVAL '5 minutes' FROM ${table} WHERE state = 'processing')`);
+    }
+  }
+  const result = await pool.query<{ due_in_ms: unknown }>(`SELECT ${DUE_IN_MS_SQL(`LEAST(${parts.join(", ")})`)} AS due_in_ms`);
+  return readDueInMs(result.rows[0]);
+}
+
+export async function cleanupTerminalNotifications(): Promise<void> {
+  // Deleting the personal entry also removes its deliveries through the FK.
   await pool.query(`
-    DELETE FROM desktop_push_notifications
+    DELETE FROM message_reminders
+    WHERE id IN (
+      SELECT id FROM message_reminders
+      WHERE state = 'due' AND due_at < NOW() - INTERVAL '30 days'
+      ORDER BY due_at ASC
+      LIMIT 5000
+    )
+  `);
+  for (const table of DELIVERY_TABLES) {
+    await pool.query(`
+    DELETE FROM ${table}
     WHERE id IN (
       SELECT id
-      FROM desktop_push_notifications
+      FROM ${table}
       WHERE (state = 'delivered' AND delivered_at < NOW() - INTERVAL '30 days')
          OR (state = 'dead' AND updated_at < NOW() - INTERVAL '90 days')
       ORDER BY updated_at ASC
       LIMIT 5000
     )
-  `);
+    `);
+  }
 }
 
-export function startDesktopPushWorker(): () => Promise<void> {
+/**
+ * Push delivery runs when a transaction that queued a push or a reminder
+ * commits (`wakeJobQueue("desktop_push")`), when the next reminder or retry
+ * falls due, and at the latest every fallback interval.
+ */
+export function startDesktopPushWorker(options: { fallbackMs?: number } = {}): () => Promise<void> {
   let credentials;
   try {
     credentials = readApnsCredentials();
   } catch (error) {
-    console.error(`[desktop-push] APNs credentials could not be loaded; delivery worker is disabled: ${error instanceof Error ? error.message : String(error)}`);
-    return async () => undefined;
+    console.error(`[desktop-push] APNs credentials could not be loaded; push delivery is disabled: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (!credentials) {
-    console.warn("[desktop-push] APNs credentials are not configured; delivery worker is disabled.");
-    return async () => undefined;
+    console.warn("[desktop-push] APNs credentials are not configured; push delivery is disabled.");
   }
-  const client = new ApnsClient(credentials);
+  const client = credentials ? new ApnsClient(credentials) : null;
   const workerId = randomUUID();
-  let running = false;
-  let runningPromise: Promise<void> | null = null;
-  let stopped = false;
   let lastCleanupAt = 0;
 
-  const tick = () => {
-    if (stopped || running) return;
-    running = true;
-    const run = (async () => {
-      try {
+  const loop = startJobQueueLoop({
+    queue: "desktop_push",
+    label: "desktop-push",
+    fallbackMs: options.fallbackMs,
+    logError: (error) => console.error(`[desktop-push] Worker iteration failed: ${error instanceof Error ? error.message : String(error)}`),
+    async run() {
       if (Date.now() - lastCleanupAt >= CLEANUP_INTERVAL_MS) {
         await cleanupTerminalNotifications();
         lastCleanupAt = Date.now();
       }
-      await processBatch(client, workerId);
-      } catch (error) {
-      console.error(`[desktop-push] Worker iteration failed: ${error instanceof Error ? error.message : String(error)}`);
-      } finally {
-      running = false;
-      }
-    })();
-    const pending = run.finally(() => {
-      if (runningPromise === pending) runningPromise = null;
-    });
-    runningPromise = pending;
-  };
-  const interval = setInterval(() => void tick(), POLL_INTERVAL_MS);
-  interval.unref();
-  void tick();
+      const dueReminders = await enqueueDueReminders();
+      const fullBatch = client ? await processBatch(client, workerId) : false;
+      if (fullBatch || dueReminders >= REMINDER_ENQUEUE_LIMIT) return { again: true };
+      return { nextDueInMs: await nextDesktopPushDueInMs(Boolean(client)) };
+    },
+  });
+  // Wake webhooks run their own loop: a slow receiver never delays a push.
+  const stopWakeWebhooks = startWakeWebhookWorker({ fallbackMs: options.fallbackMs });
   return async () => {
-    stopped = true;
-    clearInterval(interval);
-    await runningPromise;
-    client.close();
+    await Promise.all([loop.stop(), stopWakeWebhooks()]);
+    client?.close();
   };
 }

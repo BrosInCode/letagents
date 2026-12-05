@@ -19,9 +19,12 @@ export function touchRoomSession(roomId: string, lastMessageId?: string): void {
 export {
   API_URL,
   ApiError,
+  RoomAccessRefusedError,
   apiCall,
+  getLastRefusedRoomId,
   getAuthorizationHeader,
   getLetagentsToken,
+  hasLetagentsCredential,
   isMissingRouteError,
   parseApiErrorPayload,
   resolveApiPath,
@@ -39,8 +42,9 @@ export {
 } from "./runtime/device-auth.js";
 export {
   AGENT_INSTANCE_UUID,
-  currentAgentIdentity,
-  currentAgentIdentityKey,
+  agentInstanceUuid,
+  getCurrentAgentIdentity,
+  getCurrentAgentIdentityKey,
   detectAgentIdeLabel,
   detectAgentRuntimeLabel,
   ensureAgentIdentity,
@@ -78,7 +82,7 @@ export {
   withJoinRoomAgentPrompt,
 } from "./runtime/messages.js";
 export {
-  currentRoom,
+  getCurrentRoom,
   currentRoomMatchesLocator,
   attachMcpServer,
   getCurrentSupervisedRoomAuthority,
@@ -103,6 +107,11 @@ export {
 } from "./runtime/presence.js";
 export { roomScopedApiCall } from "./runtime/room-api.js";
 export {
+  joinRequestInstruction,
+  roomAccessToolResponse,
+  toRoomAccessRefusalResult,
+} from "./runtime/room-access.js";
+export {
   borrowSupervisedWorkerCredential,
   borrowCurrentSupervisedWorkerCredential,
   bindSupervisedWorkerSession,
@@ -115,9 +124,9 @@ export {
   autoJoinFromContext,
   buildJoinResponse,
   createInviteRoom,
-  getCurrentLiveSessionPayload,
   joinInviteCode,
   joinNamedRoom,
+  joinNamedRoomOrInviteCode,
   joinRoomIdentifier,
   joinRoomIdentifierWithoutImplicitGitRefCreate,
   normalizeJoinSessionMode,
@@ -127,7 +136,6 @@ export {
 export {
   clearPendingDeviceAuth,
   clearStoredAuth,
-  clearStoredAuth as clearStoredAuthorization,
   endStoredAgentSession,
   getCurrentAgentSession,
   getLocalStatePath,
@@ -141,7 +149,6 @@ export {
   getStoredAuth,
   getStoredCurrentRoom,
   getStoredRoomSession,
-  listStoredCodexLiveSessions,
   saveAgentSession,
   setPendingDeviceAuth,
   setStoredAuth,

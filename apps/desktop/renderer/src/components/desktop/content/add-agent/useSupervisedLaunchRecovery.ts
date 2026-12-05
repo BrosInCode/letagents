@@ -22,16 +22,12 @@ export function canStartNewSupervisedLaunch(input: {
   providerId: DesktopAgentProviderId | null;
   scanStatus: SupervisedRecoveryScanStatus;
   hasActiveLaunch: boolean;
-  hasRecoveryCandidate: boolean;
   recoveringCandidate: boolean;
-  supportsConcurrentAgents: boolean;
 }): boolean {
+  // Every durable agent owns its own runtime, so a recoverable entry never
+  // blocks another launch; only an explicit recovery in flight does.
   return recoveryScanAllowsNewLaunch(input.scanStatus)
     && !input.hasActiveLaunch
-    // A recoverable entry is optional only when this provider gives every
-    // durable agent an independently addressable runtime. Providers that
-    // still own one shared lane must resolve that entry before another launch.
-    && (!input.hasRecoveryCandidate || input.supportsConcurrentAgents)
     && !input.recoveringCandidate;
 }
 
@@ -39,28 +35,9 @@ export function canStartNewSupervisedLaunch(input: {
  * agent reached ready, later liveness degradation is lifecycle state for that
  * stable agent—not an abandoned Add Agent transaction. */
 function isIncompleteRecoverableLaunch(entry: DesktopSupervisorManifestEntry): boolean {
-  return (entry.desiredState === "running" || entry.desiredState === "paused")
+  return entry.desiredState === "running"
     && entry.readyReachedAt == null
     && !supervisedLaunchProgress(entry).ready;
-}
-
-function withRecoveryScanTimeout<T>(operation: Promise<T>, timeoutMs: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const finish = (callback: () => void): void => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      callback();
-    };
-    const timer = window.setTimeout(() => finish(() => reject(new Error(
-      "The supervisor check took too long to respond.",
-    ))), timeoutMs);
-    operation.then(
-      (value) => finish(() => resolve(value)),
-      (error) => finish(() => reject(error)),
-    );
-  });
 }
 
 export function useSupervisedLaunchRecovery(options: {
@@ -95,41 +72,51 @@ export function useSupervisedLaunchRecovery(options: {
     detecting.value = true;
     scanStatus.value = "checking";
     options.setLookupFeedback(null);
-    let entries: DesktopSupervisorManifestEntry[];
-    try {
-      entries = await withRecoveryScanTimeout(
-        desktopIpc.supervisor.listAgents(roomIdentifier),
-        options.scanTimeoutMs ?? DEFAULT_RECOVERY_SCAN_TIMEOUT_MS,
-      );
-    } catch (error) {
-      if (
-        generation === lookupGeneration
-        && options.open()
-        && options.roomIdentifier() === roomIdentifier
-        && options.providerId() === providerId
-      ) {
-        scanStatus.value = "error";
-        options.setLookupFeedback(`${contextualAddAgentError(
-          `Couldn't check for previous ${providerId.replaceAll("-", " ")} agents`,
-          error,
-          "The supervisor is unavailable.",
-        )} Try the check again, or start a new supervised agent.`, "error");
+    const isCurrent = () => generation === lookupGeneration && options.open()
+      && options.roomIdentifier() === roomIdentifier && options.providerId() === providerId;
+    const applicable = () => isCurrent() && !options.conflict.value && !options.launchStarted.value
+      && !recovering.value && !candidate.value;
+
+    const readEntries = async (): Promise<void> => {
+      let entries: DesktopSupervisorManifestEntry[];
+      try { entries = await desktopIpc.supervisor.listAgents(roomIdentifier); }
+      catch (error) {
+        if (applicable()) {
+          scanStatus.value = "error";
+          options.setLookupFeedback(contextualAddAgentError(
+            "The local supervisor could not list previous agents", error, "Choose Check again to retry.",
+          ), "error");
+        }
+        return;
       }
-      return;
-    } finally {
+      if (!isCurrent()) return;
+      scanStatus.value = "ready";
+      if (applicable()) {
+        options.setLookupFeedback(null);
+        selectPreviousLaunch(entries, roomIdentifier, providerId);
+      }
+    };
+
+    // Release the form on its deadline, while still accepting the actual answer
+    // if the same lookup finishes and no new launch or retry has superseded it.
+    let timer: number | undefined;
+    const deadline = new Promise<void>(resolve => {
+      timer = window.setTimeout(() => {
+        if (applicable()) {
+          scanStatus.value = "error";
+          options.setLookupFeedback("The local supervisor is taking longer to respond. Choose Check again to retry.", "warning");
+        }
+        resolve();
+      }, options.scanTimeoutMs ?? DEFAULT_RECOVERY_SCAN_TIMEOUT_MS);
+    });
+    try { await Promise.race([readEntries(), deadline]); }
+    finally {
+      window.clearTimeout(timer);
       if (generation === lookupGeneration) detecting.value = false;
     }
-    if (
-      generation !== lookupGeneration
-      || !options.open()
-      || options.roomIdentifier() !== roomIdentifier
-      || options.providerId() !== providerId
-    ) return;
-    if (options.conflict.value || options.launchStarted.value || recovering.value || candidate.value) {
-      scanStatus.value = "ready";
-      return;
-    }
-    scanStatus.value = "ready";
+  }
+
+  function selectPreviousLaunch(entries: DesktopSupervisorManifestEntry[], roomIdentifier: string, providerId: DesktopAgentProviderId): void {
     const failedStop = entries
       .filter((entry) => entry.provider === providerId && supervisedLaunchProgress(entry).stopFailed)
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];
@@ -161,7 +148,7 @@ export function useSupervisedLaunchRecovery(options: {
     const remembered = recoverable.find((entry) => options.hasRememberedLaunch(roomIdentifier, entry.id));
     const launching = remembered ?? recoverable[0];
     if (!launching) return;
-    if (remembered && launching.desiredState !== "paused") {
+    if (remembered) {
       options.activate(launching);
       return;
     }
@@ -203,35 +190,13 @@ export function useSupervisedLaunchRecovery(options: {
         )} Try Recover again; no new agent was started.`, "error");
         return;
       }
-      if (!refreshed.entry || (refreshed.entry.desiredState !== "running" && refreshed.entry.desiredState !== "paused")) {
+      if (!refreshed.entry || refreshed.entry.desiredState !== "running") {
         options.forgetLaunch(roomIdentifier, selected.id);
         candidate.value = null;
         options.setLookupFeedback("That previous supervised launch is no longer available. It was not restarted.", "warning");
         return;
       }
-      let entry = refreshed.entry;
-      if (entry.desiredState === "paused") {
-        try {
-          entry = await desktopIpc.supervisor.resumeOwnershipTransfer(entry.id);
-        } catch (error) {
-          if (generation === lookupGeneration && options.isCurrentRequest(requestVersion)) {
-            options.setLookupFeedback(`${contextualAddAgentError(
-              `Couldn't resume the saved ${entry.displayName} launch`,
-              error,
-              "The ownership transfer is still paused.",
-            )} Cancel it before starting a replacement, or try Recover again.`, "error");
-          }
-          return;
-        }
-      }
-      if (
-        generation !== lookupGeneration
-        || !options.open()
-        || !options.isCurrentRequest(requestVersion)
-        || options.roomIdentifier() !== roomIdentifier
-        || options.providerId() !== selected.provider
-        || candidate.value?.id !== selected.id
-      ) return;
+      const entry = refreshed.entry;
       options.rememberLaunch(roomIdentifier, entry.id);
       options.activate(entry);
     } finally {
@@ -258,19 +223,22 @@ export function useSupervisedLaunchRecovery(options: {
     }
   }
 
-  async function offerAmbiguousCreation(creationRequestId: string, roomIdentifier: string): Promise<void> {
+  async function offerAmbiguousCreation(creationRequestId: string, roomIdentifier: string): Promise<DesktopSupervisorManifestEntry | null> {
     const generation = ambiguousGeneration;
     const refreshed = await refreshSupervisedRuntimeEntry(
       desktopIpc.supervisor,
       roomIdentifier,
       `supervised_${creationRequestId}`,
     );
-    if (generation !== ambiguousGeneration || options.roomIdentifier() !== roomIdentifier) return;
+    if (generation !== ambiguousGeneration || options.roomIdentifier() !== roomIdentifier) return null;
     if (!refreshed.entry) {
       if (!refreshed.error) options.forgetLaunch(roomIdentifier, `supervised_${creationRequestId}`);
-      return;
+      return null;
     }
     if (options.open()) offer(refreshed.entry);
+    // The room may display this confirmed save even when the create surface
+    // has closed. No recovery is activated and no new create is attempted.
+    return refreshed.entry;
   }
 
   function invalidateAmbiguousLookups(): void {

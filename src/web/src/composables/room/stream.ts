@@ -1,14 +1,27 @@
+import { ROOM_TYPING } from "../../../../../shared/room-typing.mjs"
+import { receiveRoomTyping } from "../roomTyping"
 import {
   ROOM_RESOURCE_AGENT_APPROVAL,
   ROOM_RESOURCE_INVALIDATION_CAPABILITY,
+  ROOM_RESOURCE_MESSAGE_PINS,
+  ROOM_RESOURCE_MESSAGE_REACTIONS,
+  ROOM_RESOURCE_WAKE_RULES,
   parseRoomResourceInvalidation,
 } from '../../../../../shared/room-resource-invalidation.mjs'
+import { ROOM_JOIN_REQUEST_EVENT, parseRoomJoinRequestEvent } from '../../../../../shared/room-join-requests.mjs'
 import { publishMessageInfoInvalidation } from '../../components/room/messageInfoInvalidation'
+import { receiveRoomJoinRequestEvent } from '../roomJoinRequestAlerts'
 import { publishAgentApprovalInvalidation } from '../roomAgentApprovalInvalidation'
+import { publishMessageLinkPreviewInvalidation } from '../roomMessageLinkPreviews'
+import { publishMessagePinInvalidation } from '../roomMessagePins'
+import { publishMessageReactionInvalidation } from '../roomMessageReactionInvalidation'
+import { publishWakeRuleInvalidation } from '../roomWakeRuleInvalidation'
 import { roomPath } from './api'
 import { isVisibleRoomMessage } from './identity'
 import { playNotificationSound } from './sound'
+import { roomNotificationPreferences } from './notificationPreferences'
 import type {
+  RoomGitHubEvent,
   RoomMessage,
   RoomReasoningSession,
   RoomReasoningUpdate,
@@ -20,7 +33,8 @@ interface RoomStreamHandlers {
   setStreaming: (streaming: boolean) => void
   appendMessage: (message: RoomMessage) => boolean
   onGitHubMessage: () => void
-  onGitHubEvent: (roomIdentifier?: string | null) => void
+  onGitHubEventReceived?: (roomIdentifier: string, event: RoomGitHubEvent) => void
+  onGitHubEvent: (roomIdentifier?: string | null, event?: RoomGitHubEvent) => void
   onTaskLifecycleMessage: () => void
   onArtifactUpdate: (roomIdentifier?: string | null) => void
   onAgentActivityMessage: () => void
@@ -266,6 +280,11 @@ export function createRoomStream(
             && passGeneration === fullReconcileRequestedGeneration
           ) {
             publishAgentApprovalInvalidation(passRoom)
+            // Pointers lost in the gap may have named wake rules, reactions or pins too.
+            publishWakeRuleInvalidation(passRoom)
+            publishMessageReactionInvalidation(passRoom)
+            publishMessagePinInvalidation(passRoom)
+            publishMessageLinkPreviewInvalidation(passRoom)
             if (replayBufferedGapEvents(passRoom)) {
               clearGapRepairRetry()
               commitPendingGapCursor(passRoom)
@@ -377,6 +396,7 @@ export function createRoomStream(
   }
 
   function stop(preserveStartupState = false) {
+    if (activeRoomIdentifier) receiveRoomTyping(activeRoomIdentifier)
     streamGeneration += 1
     resyncPromises.clear()
     eventSource?.close()
@@ -443,6 +463,7 @@ export function createRoomStream(
     const streamParams = new URLSearchParams()
     if (eventCursor) streamParams.set('event_cursor', eventCursor)
     streamParams.append('stream_capability', ROOM_RESOURCE_INVALIDATION_CAPABILITY)
+    streamParams.append('stream_capability', ROOM_TYPING)
     const source = new EventSource(
       `${roomPath(roomIdentifier)}/messages/stream?${streamParams.toString()}`,
     )
@@ -457,6 +478,9 @@ export function createRoomStream(
 
     source.onopen = () => {
       if (!isCurrentSource()) return
+      publishMessagePinInvalidation(roomIdentifier)
+      receiveRoomTyping(roomIdentifier)
+      publishMessageLinkPreviewInvalidation(roomIdentifier)
       openRoomIdentifier = roomIdentifier
       handlers.setConnectionState('live')
       handlers.setStreaming(true)
@@ -471,6 +495,11 @@ export function createRoomStream(
       if (bootstrapRoom !== roomIdentifier) startResyncLoop(roomIdentifier, true)
     }
 
+    source.addEventListener(ROOM_TYPING, (event) => {
+      if (!isCurrentSource()) return
+      try { receiveRoomTyping(roomIdentifier, JSON.parse(event.data)) } catch { /* No history repair for a hint. */ }
+    })
+
     source.addEventListener('message', (event) => {
       if (!isCurrentSource()) return
       try {
@@ -484,7 +513,9 @@ export function createRoomStream(
           if (!isVisibleRoomMessage(message)) return
           if (!handlers.appendMessage(message)) return
 
-          playNotificationSound()
+          void roomNotificationPreferences.allowsAfterRead(roomIdentifier, message.text).then((allowed) => {
+            if (allowed && isCurrentSource()) playNotificationSound()
+          })
           const source = (message.source || '').toLowerCase()
           const sender = (message.sender || '').toLowerCase()
 
@@ -528,11 +559,18 @@ export function createRoomStream(
       if (!isCurrentSource()) return
       try {
         const payload = JSON.parse(event.data)
+        const githubEvent = typeof payload?.id === 'string' && typeof payload?.event_type === 'string'
+          && typeof payload?.action === 'string' && typeof payload?.created_at === 'string'
+          ? payload as RoomGitHubEvent : undefined
+        // Delivery is observed before the bootstrap/gap buffer is replayed.
+        if (githubEvent) handlers.onGitHubEventReceived?.(roomIdentifier, githubEvent)
         rememberEventCursor(roomIdentifier, event)
         bufferOrApplyRoomEvent(roomIdentifier, () => {
           handlers.onGitHubEvent(
             typeof payload?.room_id === 'string' ? payload.room_id : roomIdentifier,
+            githubEvent,
           )
+          publishMessageLinkPreviewInvalidation(roomIdentifier)
         }, streamEventBytes(event))
       } catch {
         repairMalformedTypedEvent(roomIdentifier, event)
@@ -548,6 +586,7 @@ export function createRoomStream(
           handlers.onArtifactUpdate(
             typeof payload?.room_id === 'string' ? payload.room_id : roomIdentifier,
           )
+          publishMessageLinkPreviewInvalidation(roomIdentifier)
         }, streamEventBytes(event))
       } catch {
         repairMalformedTypedEvent(roomIdentifier, event)
@@ -599,6 +638,24 @@ export function createRoomStream(
       }
     })
 
+    source.addEventListener(ROOM_JOIN_REQUEST_EVENT, (event) => {
+      if (!isCurrentSource()) return
+      try {
+        // The server sends this to room admins only. It carries the request itself.
+        const parsed = parseRoomJoinRequestEvent(JSON.parse(event.data))
+        if (!parsed || parsed.room_id !== roomIdentifier) {
+          repairMalformedTypedEvent(roomIdentifier, event)
+          return
+        }
+        rememberEventCursor(roomIdentifier, event)
+        bufferOrApplyRoomEvent(roomIdentifier, () => {
+          receiveRoomJoinRequestEvent(roomIdentifier, parsed)
+        }, streamEventBytes(event))
+      } catch {
+        repairMalformedTypedEvent(roomIdentifier, event)
+      }
+    })
+
     source.addEventListener('message_info_updated', (event) => {
       if (!isCurrentSource()) return
       try {
@@ -637,6 +694,21 @@ export function createRoomStream(
         ) {
           bufferOrApplyRoomEvent(roomIdentifier, () => {
             publishAgentApprovalInvalidation(roomIdentifier)
+          }, streamEventBytes(event))
+        } else if (
+          result.status === 'supported'
+          && result.pointer.resource === ROOM_RESOURCE_WAKE_RULES
+        ) {
+          bufferOrApplyRoomEvent(roomIdentifier, () => {
+            publishWakeRuleInvalidation(roomIdentifier)
+          }, streamEventBytes(event))
+        } else if (
+          result.status === 'supported'
+          && (result.pointer.resource === ROOM_RESOURCE_MESSAGE_REACTIONS || result.pointer.resource === ROOM_RESOURCE_MESSAGE_PINS)
+        ) {
+          bufferOrApplyRoomEvent(roomIdentifier, () => {
+            if (result.pointer.resource === ROOM_RESOURCE_MESSAGE_PINS) publishMessagePinInvalidation(roomIdentifier)
+            else publishMessageReactionInvalidation(roomIdentifier)
           }, streamEventBytes(event))
         }
       } catch {
@@ -685,6 +757,7 @@ export function createRoomStream(
 
     source.onerror = () => {
       if (!isCurrentSource()) return
+      receiveRoomTyping(roomIdentifier)
       handlers.setConnectionState('error')
       handlers.setStreaming(false)
       source.close()

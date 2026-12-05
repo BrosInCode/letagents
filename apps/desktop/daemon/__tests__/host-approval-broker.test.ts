@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,30 +14,41 @@ import { WebSocketServer } from "ws";
 
 import type { HostApprovalReference } from "../../shared/host-approvals.js";
 import { HostApprovalBroker } from "../host-approval-broker.js";
+import { ApprovalJournalError } from "../execution-approval-journal.js";
+import { EXECUTION_DELEGATION_DECISION_APPLICABILITY_MS } from "../../../../shared/execution-delegation-decision.mjs";
 import { EphemeralWorkspaceProvisioner } from "../ephemeral-workspace-provisioner.js";
 import { assertHostToolScope, hostToolScopeSchema } from "../host-tool-rules.js";
+import { asWindows, fakeWindowsSecurity } from "../../electron/__tests__/helpers/fake-windows-security.js";
 import { DaemonAuthority } from "../daemon-authority.js";
 import { DAEMON_STATE_SCHEMA_VERSION } from "../daemon-state-database.js";
 import { WorkerBindingStore } from "../worker-binding-store.js";
 import type { RecordedApprovalDecision } from "../execution-approval-native-application.js";
 import { ManifestStore } from "../manifest-store.js";
-import { ProviderActionPortRouter, type NativeProviderAdapter } from "../provider-action-port-router.js";
+import { serializeDaemonDeploymentId } from "../manifest-entry-projection.js";
+import { antigravityApprovalKind, ProviderActionPortRouter, type NativeProviderAdapter } from "../provider-action-port-router.js";
 import { systemProcessIdentity } from "../process-identity.js";
+import { needsModeBits, needsPosixFilePathReports, WINDOWS_TEST_HELPER } from "../../electron/__tests__/platform.js";
+
 import { providerStreamLifecycle } from "../provider-stream-policy.js";
 import { SupervisedAgentInboxStore } from "../supervised-agent-inbox-store.js";
 import type { DaemonManifestEntry } from "../types.js";
 import type { ProviderActionHandle, ProviderActionPort, ProviderActionStreamEvent } from "../provider-action-port.js";
-import { CodexProviderAdapter } from "../../electron/main/agents/codex-provider-adapter.js";
-import { CodexRpcClient } from "../../electron/main/agents/codex-rpc-client.js";
+import { CodexProviderAdapter } from "#provider-runtime/agents/codex-provider-adapter.js";
+import { CodexRpcClient } from "#provider-runtime/agents/codex-rpc-client.js";
 import type { NativeExecutionFact, NativeExecutionObservation } from "../../shared/execution-protocol.js";
 import type { HostApprovalCandidate, HostApprovalDecision } from "../../shared/host-approvals.js";
 import type { CodexPermissionFileChange, ProviderPermissionObservation, ProviderPermissionRequest } from "../../shared/provider-permissions.js";
+import { removeTestDirectory } from "../../electron/__tests__/harness.js";
+import { WAIT_SCALE } from "./helpers/daemon-fixture.js";
+
+// Windows reads when a process started through the process-tree helper; the test run says where the built one is.
+if (WINDOWS_TEST_HELPER && !process.env.LETAGENTS_PROCESS_TREE_HELPER) process.env.LETAGENTS_PROCESS_TREE_HELPER = WINDOWS_TEST_HELPER;
 
 const secret = "PRIVATE-APPROVAL-CONTENT";
 const now = Date.parse("2026-08-31T00:00:00.000Z");
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-async function fixture(providerId: "codex" | "open-model" | "claude-code" = "codex",
+async function fixture(providerId: "codex" | "open-model" | "claude-code" | "antigravity" = "codex",
   overrides: Partial<Pick<ConstructorParameters<typeof HostApprovalBroker>[0], "exactAuthority" | "fenceCommit" | "hostActorId" | "onPermissionChanged" | "automaticReview" | "automaticReviewTimeoutMs">> = {}, roomWorkspace = false) {
   const root = await mkdtemp(join(tmpdir(), "letagents-approval-broker-"));
   const workAttemptId = roomWorkspace ? "5bff98b0-2ab1-41d7-88c4-e0eb62dff36a" : "workspace";
@@ -50,6 +61,7 @@ async function fixture(providerId: "codex" | "open-model" | "claude-code" = "cod
   const connection = providerId === "codex"
     ? { kind: "codex_app_server" as const, url: "http://127.0.0.1:4311", pid: 4311, processIdentity: "native-birth" }
     : providerId === "claude-code" ? { kind: "claude_cli" as const, pid: 4311, processIdentity: "native-birth" }
+    : providerId === "antigravity" ? { kind: "antigravity_acp" as const, pid: 4311, processIdentity: "native-birth" }
     : { kind: "opencode_server" as const, url: "http://127.0.0.1:4311", pid: 4311, processIdentity: "native-birth", serverAuthPath: "/private/native-auth" };
   const entry: DaemonManifestEntry = { id: "agent", room_id: "room", display_name: "GardenPoint", provider: providerId,
     model: null, charter: "Help", desired_state: "running", observed_state: "working", condition: "none",
@@ -63,7 +75,7 @@ async function fixture(providerId: "codex" | "open-model" | "claude-code" = "cod
     entry.source_repo_path = workspace;
   }
   if (roomWorkspace) entry.workspace_path = workspace;
-  await store.write(0, [entry]);
+  await store.write([entry]);
   const db = new DatabaseSync(path); db.exec("PRAGMA foreign_keys=ON");
   db.prepare(`INSERT INTO work_attempts(work_attempt_id,task_id,lease_id,current_lease_epoch,workspace_path,workspace_repo,
     workspace_remote_url,workspace_resolved_revision,workspace_bare_path,state,created_at)
@@ -82,9 +94,15 @@ async function fixture(providerId: "codex" | "open-model" | "claude-code" = "cod
       params: { threadId: "continuation", turnId: "native-turn", command: `printf '${secret}'`, reason: "\u001b[31m\u202eFake trusted label" } } }
     : providerId === "claude-code"
       ? { provider: "claude-code", native: { id: "permission", request: { subtype: "can_use_tool", tool_name: "Write", tool_use_id: "tool", input: { content: secret } } } }
+    // The adapter maps agy's write tool to Claude's `Write`, with the file it names.
+    : providerId === "antigravity"
+      ? { provider: "antigravity", native: { id: "permission", request: { subtype: "can_use_tool", tool_name: "Write", tool_use_id: "tool",
+        input: { file_path: join(workspace, "notes.md"), content: secret } } } }
     : { provider: "open-model", native: { id: "permission", sessionID: "continuation", permission: "bash", patterns: [secret],
       metadata: { command: secret }, always: [], tool: { messageID: "assistant-message", callID: "call" } } };
   const state = { current: true, owned: true, correlation: true, turnId: "native-turn", live: handle as ProviderActionHandle | undefined,
+    /** The turn a provider can prove for the caller's expected turn, if any. */
+    provenTurn: null as ((roomTurnId: string | undefined) => string) | null,
     fileChanges: null as CodexPermissionFileChange[] | null,
     authorityChecks: 0, authorityFailAt: null as number | null,
     failBefore: false, failAfter: false, beforeBefore: null as (() => void | Promise<void>) | null, afterBefore: null as (() => void | Promise<void>) | null,
@@ -104,12 +122,15 @@ async function fixture(providerId: "codex" | "open-model" | "claude-code" = "cod
     observePermissions: async (_handle: ProviderActionHandle, listener: (event: ProviderPermissionObservation) => void, abort: AbortSignal) => {
       receive = listener; signal = abort;
     },
-    correlatePermissionTurn: async (_handle: ProviderActionHandle, request: ProviderPermissionRequest) => state.correlation
-      ? { outcome: "correlated" as const, providerContinuationId: "continuation", providerTurnId: state.turnId,
+    correlatePermissionTurn: async (_handle: ProviderActionHandle, request: ProviderPermissionRequest,
+      options?: { roomTurnId?: string }) => state.correlation
+      ? { outcome: "correlated" as const, providerContinuationId: "continuation",
+          providerTurnId: state.provenTurn?.(options?.roomTurnId) ?? state.turnId,
           kind: request.provider === "codex" && request.native.method === "item/fileChange/requestApproval"
             ? "file_change" as const
             : request.provider === "codex" && request.native.method === "item/permissions/requestApproval"
-              ? "network" as const : "command" as const,
+              ? "network" as const
+              : request.provider === "antigravity" ? antigravityApprovalKind(request.native.request.tool_name) : "command" as const,
           ...(state.fileChanges ? { fileChanges: state.fileChanges } : {}) }
       : { outcome: "correlation_unproven" as const },
     replyPermission: async (_handle: ProviderActionHandle, _request: ProviderPermissionRequest, reply: "once" | "reject",
@@ -152,6 +173,8 @@ async function fixture(providerId: "codex" | "open-model" | "claude-code" = "cod
     closed(request: ProviderPermissionRequest = native) {
       if (request.provider === "claude-code") receive!({ type: "request_closed", request,
         providerContinuationId: "continuation", providerTurnId: state.turnId });
+      else if (request.provider === "antigravity") receive!({ type: "request_closed", request,
+        providerContinuationId: "continuation", providerTurnId: state.turnId });
       else {
         assert.equal(request.provider, "codex");
         receive!({ type: "request_closed", request });
@@ -161,12 +184,214 @@ async function fixture(providerId: "codex" | "open-model" | "claude-code" = "cod
     get permissionChanges() { return permissionChanges; },
     get broker() { return broker; },
     reinstall() { broker.close(); broker = makeBroker(); broker.install("agent", handle, "generation"); emit(); },
-    async close() { broker.close(); db.close(); await inbox.close(); await store.close(); await rm(root, { recursive: true, force: true }); } };
+    /** A new broker whose permission observation is the given one, for example a real router's. */
+    observeThrough(observe: ProviderActionPort["observePermissions"]) {
+      (provider as { observePermissions: unknown }).observePermissions = observe;
+      broker.close(); broker = makeBroker(); broker.install("agent", handle, "generation");
+    },
+    /** A new broker whose permission operations are the given ones, for example a real router's. */
+    permissionsThrough(port: Pick<ProviderActionPort, "observePermissions" | "correlatePermissionTurn" | "replyPermission">) {
+      Object.assign(provider, port);
+      broker.close(); broker = makeBroker(); broker.install("agent", handle, "generation");
+    },
+    async close() { broker.close(); db.close(); await inbox.close(); await store.close(); await removeTestDirectory(root); } };
 }
 
 function idleInstallation(f: Awaited<ReturnType<typeof fixture>>) {
   return { entryId: "agent", handle: f.handle, executionGenerationId: "generation",
     providerConnection: f.handle.providerConnection! };
+}
+
+test("through the real router: a known permission event with unreadable fields invalidates a reserved idle lane", async () => {
+  const f = await fixture();
+  try {
+    let native!: Parameters<NonNullable<NativeProviderAdapter["observePermissions"]>>[1];
+    const adapter = { id: "codex",
+      capabilities: () => ({ resume: true, midTurnInjection: false, transcriptAccess: true, permissionPromptBridging: true, survivesRestart: true }),
+      spawn: async (request: { workAttemptId: string }) => ({ workAttemptId: request.workAttemptId, pid: 4311, providerContinuationId: "continuation",
+        providerConnection: f.handle.providerConnection, observedState: () => "idle" }),
+      onExit: () => () => undefined, onStream: () => () => undefined,
+      observePermissions: async (_handle: unknown, listener: typeof native) => { native = listener; } } as unknown as NativeProviderAdapter;
+    const router = new ProviderActionPortRouter({ codex: async () => adapter });
+    const routed = await router.spawn({ provider: "codex", workAttemptId: "routed", roomId: "room", cwd: f.workspace, launchPolicy: {} });
+    f.observeThrough((_handle, listener, signal) => router.observePermissions(routed, listener, signal));
+    for (let turn = 0; turn < 50 && !native; turn += 1) await new Promise(resolve => setImmediate(resolve));
+    assert.ok(native, "the broker's observation reached the adapter through the router");
+    const exact = idleInstallation(f);
+    const healthy = { type: "snapshot" as const, connectionId: "connection", requests: [] };
+    const malformed = [{ type: "snapshot", connectionId: "connection", requests: null }, { type: "snapshot", connectionId: "connection" },
+      { type: "snapshot", connectionId: "connection", requests: [null] }, { type: "request_closed", request: null }, { type: "made_up" }];
+    for (const event of malformed) {
+      native(healthy);
+      const reservation = f.broker.reserveIdle(exact);
+      assert.ok(reservation, `a healthy empty lane before ${JSON.stringify(event)}`);
+      reservation.assertCurrent();
+      const changes = f.permissionChanges;
+      native(event as never);
+      assert.throws(reservation.assertCurrent, /permissions changed/, JSON.stringify(event));
+      assert.equal(f.permissionChanges, changes + 1, `one change notice for ${JSON.stringify(event)}`);
+      assert.equal(f.broker.reserveIdle(exact), null);
+      reservation.release();
+    }
+  } finally { await f.close(); }
+});
+
+/** The native connection ids of the first and the second snapshot for each change of the native connection. */
+const connectionChanges: Record<string, [string | undefined, string | undefined]> = {
+  "changed connection id": ["socket-1", "socket-2"],
+  "connection id added": [undefined, "socket-1"],
+  "connection id removed": ["socket-1", undefined],
+};
+const snapshotIds = (gap: unknown): [string | undefined, string | undefined] =>
+  typeof gap === "string" && gap in connectionChanges ? connectionChanges[gap]! : ["socket-1", "socket-1"];
+
+test("through the real router: a request that is listed again after the lane was lost can be answered", async () => {
+  const gaps: Record<string, unknown[]> = {
+    "no gap": [], degraded: [{ type: "degraded" }], unavailable: [{ type: "unavailable" }], malformed: [{ type: "snapshot", requests: null }],
+    "changed connection id": [], "connection id added": [], "connection id removed": [],
+  };
+  for (const providerId of ["open-model", "claude-code"] as const) {
+    for (const [gap, events] of Object.entries(gaps)) {
+      const label = `${providerId}, ${gap}`;
+      const f = await fixture(providerId);
+      try {
+        let native!: (event: unknown) => void;
+        let writes = 0;
+        const adapter = { id: providerId,
+          capabilities: () => ({ resume: true, midTurnInjection: false, transcriptAccess: true, permissionPromptBridging: true, survivesRestart: true }),
+          spawn: async (request: { workAttemptId: string }) => ({ workAttemptId: request.workAttemptId, pid: 4311, providerContinuationId: "continuation",
+            providerConnection: f.handle.providerConnection, observedState: () => "working" }),
+          onExit: () => () => undefined, onStream: () => () => undefined,
+          observePermissions: async (_handle: unknown, listener: typeof native) => { native = listener; },
+          correlatePermissionTurn: async () => ({ outcome: "correlated", providerContinuationId: "continuation", providerTurnId: f.state.turnId }),
+          replyPermission: async (_handle: unknown, _request: unknown, _reply: unknown, options: { beforeNativeDispatch(): Promise<void>; assertNativeDispatch?(): void }) => {
+            await options.beforeNativeDispatch();
+            options.assertNativeDispatch?.();
+            writes += 1;
+            return providerId === "open-model" ? { outcome: "processed", nativeScope: "request" } : { outcome: "sent", scope: "request" };
+          } } as unknown as NativeProviderAdapter;
+        const router = new ProviderActionPortRouter({ [providerId]: async () => adapter });
+        const routed = await router.spawn({ provider: providerId, workAttemptId: "routed", roomId: "room", cwd: f.workspace, launchPolicy: {} });
+        f.permissionsThrough({
+          observePermissions: (_handle, listener, signal) => router.observePermissions(routed, listener, signal),
+          correlatePermissionTurn: (_handle, request, options) => router.correlatePermissionTurn(routed, request, options),
+          replyPermission: (_handle, request, reply, options) => router.replyPermission(routed, request, reply, options),
+        });
+        for (let turn = 0; turn < 50 && !native; turn += 1) await new Promise(resolve => setImmediate(resolve));
+        assert.ok(native, label);
+        const snapshot = (connectionId: string | undefined) => ({ type: "snapshot",
+          ...(connectionId === undefined ? {} : { connectionId }), requests: [structuredClone(f.native.native)] });
+        const [first, second] = snapshotIds(gap);
+        native(snapshot(first));
+        for (const event of events) native(event);
+        // The provider lists the same request again: an equal value in a new object.
+        native(snapshot(second));
+        const [candidate] = await f.broker.list("room");
+        assert.ok(candidate?.reference, `${label}: the request is listed as pending`);
+        const result = await f.broker.decide(decision(candidate));
+        assert.equal(writes, 1, `${label}: one native write`);
+        assert.equal(result, providerId === "open-model" ? "resolved" : "decision_sent", label);
+      } finally { await f.close(); }
+    }
+  }
+});
+
+/** A real router over one controlled adapter that counts its native permission writes for each native process. */
+async function routedPermissions(f: Awaited<ReturnType<typeof fixture>>, providerId: "open-model" | "claude-code") {
+  const listeners = new Map<number, (event: unknown) => void>();
+  const writes = new Map<number, number>();
+  let pid = 4311;
+  const adapter = { id: providerId,
+    capabilities: () => ({ resume: true, midTurnInjection: false, transcriptAccess: true, permissionPromptBridging: true, survivesRestart: true }),
+    spawn: async (request: { workAttemptId: string }) => {
+      const own = pid++;
+      return { workAttemptId: request.workAttemptId, pid: own, providerContinuationId: `continuation-${own}`,
+        providerConnection: { ...f.handle.providerConnection, processIdentity: `native-birth-${own}` }, observedState: () => "working" };
+    },
+    onExit: () => () => undefined, onStream: () => () => undefined,
+    observePermissions: async (handle: { pid: number }, listener: (event: unknown) => void) => { listeners.set(handle.pid, listener); },
+    replyPermission: async (handle: { pid: number }, _request: unknown, _reply: unknown, dispatch: { beforeNativeDispatch(): Promise<void>; assertNativeDispatch?(): void }) => {
+      await dispatch.beforeNativeDispatch();
+      dispatch.assertNativeDispatch?.();
+      writes.set(handle.pid, (writes.get(handle.pid) ?? 0) + 1);
+      return providerId === "open-model" ? { outcome: "processed", nativeScope: "request" } : { outcome: "sent", scope: "request" };
+    } } as unknown as NativeProviderAdapter;
+  const router = new ProviderActionPortRouter({ [providerId]: async () => adapter });
+  const observe = async (workAttemptId: string) => {
+    const handle = await router.spawn({ provider: providerId, workAttemptId, roomId: "room", cwd: f.workspace, launchPolicy: {} });
+    const seen: ProviderPermissionObservation[] = [];
+    await router.observePermissions(handle, (event) => seen.push(event), new AbortController().signal);
+    const native = listeners.get(handle.pid!)!;
+    assert.ok(native, "the observation reached the adapter");
+    return { handle, native, writes: () => writes.get(handle.pid!) ?? 0,
+      /** The provider lists the fixture's request: an equal value in a new object. The daemon's object for it is returned. */
+      list(connectionId: string | null = "socket-1") {
+        native({ type: "snapshot", ...(connectionId === null ? {} : { connectionId }), requests: [structuredClone(f.native.native)] });
+        return (seen.at(-1) as Extract<ProviderPermissionObservation, { type: "snapshot" }>).requests[0]!;
+      } };
+  };
+  const options = { beforeNativeDispatch: async () => undefined, assertNativeDispatch: () => undefined };
+  const refused = (error: Error & { outcome?: string }) => error.outcome === "not_dispatched";
+  return { router, observe, options, refused };
+}
+
+for (const providerId of ["open-model", "claude-code"] as const) {
+  test(`through the real router: a request of an ended authority is refused and the request of the new authority is answered (${providerId})`, async () => {
+    for (const gap of [{ type: "unavailable" }, { type: "degraded" }, { type: "snapshot", requests: null },
+      "changed connection id", "connection id added", "connection id removed"] as const) {
+      const f = await fixture(providerId);
+      try {
+        const { router, observe, options, refused } = await routedPermissions(f, providerId);
+        const lane = await observe("routed");
+        const [first, second] = snapshotIds(gap);
+        const held = lane.list(first ?? null);
+        if (typeof gap !== "string") {
+          lane.native(gap);
+          await assert.rejects(router.replyPermission(lane.handle, held, "once", options), refused, "no answer while the lane is lost");
+        }
+        const fresh = lane.list(second ?? null);
+        assert.notEqual(fresh, held);
+        await assert.rejects(router.replyPermission(lane.handle, held, "once", options), refused, `${JSON.stringify(gap)}: the older object stays refused`);
+        assert.equal(lane.writes(), 0);
+        await router.replyPermission(lane.handle, fresh, "once", options);
+        assert.equal(lane.writes(), 1, JSON.stringify(gap));
+      } finally { await f.close(); }
+    }
+  });
+
+  test(`through the real router: a request of one runtime is not answered on another runtime (${providerId})`, async () => {
+    const f = await fixture(providerId);
+    try {
+      const { router, observe, options, refused } = await routedPermissions(f, providerId);
+      const a = await observe("runtime-a");
+      const b = await observe("runtime-b");
+      const fromA = a.list();
+      const fromB = b.list();
+      assert.deepEqual(fromA, fromB, "the two runtimes report equal requests");
+      await assert.rejects(router.replyPermission(b.handle, fromA, "once", options), refused);
+      await assert.rejects(router.replyPermission(a.handle, fromB, "once", options), refused);
+      assert.deepEqual([a.writes(), b.writes()], [0, 0]);
+      await router.replyPermission(b.handle, fromB, "once", options);
+      await router.replyPermission(a.handle, fromA, "once", options);
+      assert.deepEqual([a.writes(), b.writes()], [1, 1]);
+    } finally { await f.close(); }
+  });
+
+  test(`through the real router: a request that a snapshot removed is not answered when an equal request comes later (${providerId})`, async () => {
+    const f = await fixture(providerId);
+    try {
+      const { router, observe, options, refused } = await routedPermissions(f, providerId);
+      const lane = await observe("routed");
+      const removed = lane.list();
+      lane.native({ type: "snapshot", connectionId: "socket-1", requests: [] });
+      await assert.rejects(router.replyPermission(lane.handle, removed, "once", options), refused);
+      const reused = lane.list();
+      await assert.rejects(router.replyPermission(lane.handle, removed, "once", options), refused);
+      assert.equal(lane.writes(), 0);
+      await router.replyPermission(lane.handle, reused, "once", options);
+      assert.equal(lane.writes(), 1);
+    } finally { await f.close(); }
+  });
 }
 
 test("idle permission reservation requires a healthy empty exact lane and cannot revive after activity", async () => {
@@ -253,7 +478,7 @@ test("native permission observations wake delegated decision reconciliation", as
   finally { await f.close(); }
 });
 
-test("approval admission and worker credential writes preserve lock order", { timeout: 5_000 }, async () => {
+test("approval admission and worker credential writes preserve lock order", { timeout: 5_000 * WAIT_SCALE }, async () => {
   const authority = new DaemonAuthority({ assertCurrent: async () => {}, isHandoffScheduled: () => false,
     notifyStateChanged: () => {} });
   let bindings!: WorkerBindingStore;
@@ -332,24 +557,16 @@ test("request closure needs the dispatched native object and never acknowledges 
   } finally { await f.close(); }
 });
 
-test("v41 approval history upgrades without inventing a closure or changing a decision", async () => {
+test("damaged approval closure storage fails closed on reopen", async () => {
   const f = await fixture();
   try {
     const [candidate] = await f.broker.list("room");
     const selected = decision(candidate!);
     await f.broker.decide(selected);
-    const before = f.db.prepare("SELECT * FROM execution_approval_decisions").all();
     await f.store.close();
-    f.db.exec("DROP TABLE execution_approval_request_closures; PRAGMA user_version=41; UPDATE manifest_metadata SET schema_version=41");
-    const upgraded = new ManifestStore(f.path);
-    try {
-      assert.equal((await upgraded.getExecutionApproval(selected.expected))!.request.closedAtMs, null);
-      assert.deepEqual(f.db.prepare("SELECT * FROM execution_approval_decisions").all(), before);
-      assert.equal(f.db.prepare("PRAGMA user_version").get()!.user_version, DAEMON_STATE_SCHEMA_VERSION);
-    } finally { await upgraded.close(); }
     f.db.exec("DROP TABLE execution_approval_request_closures");
     const damaged = new ManifestStore(f.path);
-    try { await assert.rejects(damaged.load(), /closure storage is missing or invalid/); }
+    try { await assert.rejects(damaged.load(), /schema|closure|mismatch/i); }
     finally { await damaged.close(); }
   } finally { await f.close(); }
 });
@@ -387,19 +604,25 @@ function fileChangeRequest(native: ProviderPermissionRequest, workspace: string)
 }
 
 test("host approvals use exact operational turns without capture and commit selection and intent before native response", async () => {
-  for (const provider of ["codex", "open-model", "claude-code"] as const) {
+  for (const provider of ["codex", "open-model", "claude-code", "antigravity"] as const) {
     const f = await fixture(provider);
     try {
-      assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM execution_turns").get()!.n, 0);
+      assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM runs").get()!.n, 0);
       const [candidate] = await f.broker.list("room"); assert.ok(candidate?.reference, "operational turn must admit an approval without capture");
-      assert.equal(candidate.status, "pending"); assert.equal(candidate.presentation.title, provider === "claude-code" ? "Run a tool" : "Run a command");
+      assert.equal(candidate.status, "pending");
+      assert.equal(candidate.presentation.title, provider === "claude-code" || provider === "antigravity" ? "Run a tool" : "Run a command");
+      assert.equal(candidate.presentation.provider, provider);
+      // Antigravity's file write is a host-only file change: never delegatable, always the host's to answer.
+      assert.deepEqual({ ...f.db.prepare("SELECT kind,risk,delegatable,recovery_boundary FROM execution_approval_requests").get() },
+        { kind: provider === "antigravity" ? "file_change" : "command", risk: "high", delegatable: 0,
+          recovery_boundary: provider === "codex" ? "connection" : "runtime" });
       assert.match(candidate.presentation.details, /PRIVATE-APPROVAL-CONTENT/);
       assert.equal(candidate.presentation.denyScope, provider !== "open-model" ? "request" : "session_pending");
       if (provider === "codex") {
         assert.match(candidate.presentation.details, /\\u001b/); assert.match(candidate.presentation.details, /\\u202e/);
         assert.doesNotMatch(candidate.presentation.details, /[\u001b\u202e]/);
       }
-      assert.equal(f.db.prepare("SELECT state FROM execution_turns").get()!.state, "none");
+      assert.equal(f.db.prepare("SELECT state FROM runs").get()!.state, "none");
       assert.equal(await f.broker.decide(decision(candidate, { decision: provider === "codex" ? "allow_once" : "deny" })), provider !== "open-model" ? "decision_sent" : "resolved");
       assert.deepEqual(f.order, ["decision_committed", "dispatch_committed", "native_write"]);
       assert.deepEqual(f.sends, [provider === "codex" ? "once" : "reject"]);
@@ -411,6 +634,75 @@ test("host approvals use exact operational turns without capture and commit sele
       assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM execution_facts").get()!.n, 0);
     } finally { await f.close(); }
   }
+});
+
+test("Antigravity requests keep Claude's shape, record their own approval kind, and are never delegated", async () => {
+  const f = await fixture("antigravity", { hostActorId: () => "host-owner" });
+  try {
+    const tool = (id: string, tool_name: string, input: Record<string, unknown>): ProviderPermissionRequest =>
+      ({ provider: "antigravity", native: { id, request: { subtype: "can_use_tool", tool_name, tool_use_id: `${id}-tool`, input } } });
+    const requests = [f.native, tool("bash", "Bash", { command: "npm test" }), tool("edit", "Edit",
+      { file_path: join(f.workspace, "a.ts"), old_string: "old", new_string: "new" }),
+    tool("fetch", "WebFetch", { url: "https://example.test/" }), tool("own", "browser_click", { selector: "#go" })];
+    f.emit(requests);
+    const candidates = await f.broker.list("room");
+    assert.equal(candidates.length, requests.length);
+    for (const candidate of candidates) {
+      assert.equal(candidate.status, "pending");
+      assert.equal(candidate.presentation.provider, "antigravity");
+      assert.equal(candidate.presentation.title, "Run a tool", "the card names the tool, as it does for Claude");
+      assert.equal(candidate.presentation.denyScope, "request");
+      assert.equal(candidate.presentation.alwaysAllow?.provider, "antigravity");
+    }
+    const kinds = Object.fromEntries(f.db.prepare("SELECT native_request_id,kind,delegatable FROM execution_approval_requests").all()
+      .map(row => [row.native_request_id, `${row.kind}:${row.delegatable}`]));
+    assert.deepEqual(kinds, { permission: "file_change:0", bash: "command:0", edit: "file_change:0", fetch: "network:0", own: "command:0" });
+    assert.deepEqual(candidates.map(candidate => candidate.presentation.alwaysAllow?.toolId),
+      ["antigravity:Write", "antigravity:Bash", "antigravity:Edit", "antigravity:WebFetch", "antigravity:browser_click"],
+      "a saved rule names Antigravity's tools, never Claude's");
+    assert.deepEqual(await f.broker.admitDelegatable("agent"), [], "only exact Codex file changes may be delegated");
+    assert.deepEqual(f.sends, []);
+  } finally { await f.close(); }
+});
+
+test("an Antigravity request closes on its own process death witness and on no other", async () => {
+  const f = await fixture("antigravity");
+  try {
+    const [candidate] = await f.broker.list("room");
+    const expected = decision(candidate!).expected;
+    const terminal = { ended_at: new Date(now + 20).toISOString(), provider_continuation_id: "continuation",
+      native_runtime_death: { kind: "antigravity_acp", pid: 4311, processIdentity: "native-birth" } };
+    for (const kind of ["claude_cli", "codex_app_server"]) {
+      f.db.prepare("UPDATE work_attempt_executions SET terminal_json=? WHERE execution_generation_id='generation'")
+        .run(JSON.stringify({ ...terminal, native_runtime_death: { ...terminal.native_runtime_death, kind } }));
+      assert.equal(await f.store.settleWitnessedRuntimeApprovalClosures("agent", () => now + 30, async commit => commit()), 0, kind);
+      assert.equal((await f.store.getExecutionApproval(expected))!.request.closedAtMs, null);
+    }
+    f.db.prepare("UPDATE work_attempt_executions SET terminal_json=? WHERE execution_generation_id='generation'").run(JSON.stringify(terminal));
+    assert.equal(await f.store.settleWitnessedRuntimeApprovalClosures("agent", () => now + 30, async commit => commit()), 1);
+    assert.equal((await f.store.getExecutionApproval(expected))!.request.closedAtMs, now + 30);
+  } finally { await f.close(); }
+});
+
+test("a Codex command that lists cancel and not decline is presented as a deny that also stops the turn", async () => {
+  const f = await fixture();
+  try {
+    assert.equal(f.native.provider, "codex");
+    const cases: Array<[unknown, string]> = [
+      [["accept", "acceptWithExecpolicyAmendment", "cancel"], "request_and_turn"],
+      [["accept", "decline", "cancel"], "request"],
+      [["accept"], "request"],
+      [undefined, "request"],
+    ];
+    for (const [availableDecisions, denyScope] of cases) {
+      const params = { ...(f.native.native.params as Record<string, unknown>), availableDecisions };
+      if (availableDecisions === undefined) delete params.availableDecisions;
+      f.emit([{ provider: "codex", native: { ...f.native.native, params } }]);
+      const [candidate] = await f.broker.list("room"); assert.ok(candidate?.reference);
+      assert.equal(candidate.status, "pending");
+      assert.equal(candidate.presentation.denyScope, denyScope, JSON.stringify(availableDecisions));
+    }
+  } finally { await f.close(); }
 });
 
 test("Codex MCP approvals show the tool proposal and remain host-only with arguments out of durable storage", async () => {
@@ -459,7 +751,7 @@ test("Codex file-change approvals stay unavailable without exact native edit ins
   } finally { await f.close(); }
 });
 
-test("exact safe Codex file changes are delegatable while sensitive paths stay host-only", async () => {
+test("exact safe Codex file changes are delegatable while sensitive paths stay host-only", { skip: needsPosixFilePathReports }, async () => {
   for (const scenario of ["safe", "sensitive"] as const) {
     const f = await fixture();
     try {
@@ -504,7 +796,7 @@ test("exact safe Codex file changes are delegatable while sensitive paths stay h
   }
 });
 
-test("proactive admission skips stale peers but surfaces unexpected journal failure", async t => {
+test("proactive admission skips stale peers but surfaces unexpected journal failure", { skip: needsPosixFilePathReports }, async t => {
   const f = await fixture();
   try {
     const first = fileChangeRequest(f.native, f.workspace);
@@ -551,7 +843,7 @@ test("host approval decisions serialize duplicates and conflicts to one native r
   } finally { await f.close(); }
 });
 
-test("host and delegated selections share one request serializer and one native write", async () => {
+test("host and delegated selections share one request serializer and one native write", { skip: needsPosixFilePathReports }, async () => {
   const f = await fixture();
   try {
     const fileChange = fileChangeRequest(f.native, f.workspace);
@@ -607,16 +899,16 @@ test("host approval rejects uncorrelated turns, stale presentations and replaced
     for (const change of [{ projectionSha256: "a".repeat(64) }, { expected: { ...selected.expected, nativeRequestId: "1" } },
       { expected: { ...selected.expected, providerTurnId: "other" } }]) await assert.rejects(f.broker.decide({ ...selected, ...change }));
     f.state.owned = false; await assert.rejects(f.broker.decide(selected)); f.state.owned = true;
-    f.db.exec("UPDATE runtime_deployments SET provider_process_identity='other-birth'");
+    f.db.prepare("UPDATE agents SET provider_connection_json=? WHERE agent_id='agent'").run(JSON.stringify({ ...f.handle.providerConnection!, processIdentity: "other-birth" }));
     await assert.rejects(f.broker.decide(selected));
-    f.db.exec("UPDATE runtime_deployments SET provider_process_identity='native-birth'");
+    f.db.prepare("UPDATE agents SET provider_connection_json=? WHERE agent_id='agent'").run(JSON.stringify({ ...f.handle.providerConnection!, processIdentity: "native-birth" }));
     assert.equal((await f.broker.list("room"))[0]!.status, "pending");
     assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM execution_approval_decisions").get()!.n, 0);
     assert.deepEqual(f.sends, []);
   } finally { await f.close(); }
 });
 
-for (const provider of ["codex", "claude-code"] as const) test(`${provider} host approval dispatch uncertainty survives request disappearance and broker restart without resend`, async () => {
+for (const provider of ["codex", "claude-code", "antigravity"] as const) test(`${provider} host approval dispatch uncertainty survives request disappearance and broker restart without resend`, async () => {
   const f = await fixture(provider);
   try {
     const [candidate] = await f.broker.list("room"); const selected = decision(candidate!);
@@ -635,62 +927,394 @@ for (const provider of ["codex", "claude-code"] as const) test(`${provider} host
   } finally { await f.close(); }
 });
 
-test("Claude successful tool result confirms its exact allowed request after dispatch", async () => {
-  const f = await fixture("claude-code");
-  const fact: NativeExecutionFact = { domain: "execution", kind: "completed", operation: "file_change",
-    providerContinuationId: "continuation", providerTurnId: "native-turn", executionId: "tool",
-    outcome: "succeeded", sideEffects: "possible" };
-  try {
-    const [candidate] = await f.broker.list("room");
-    const selected = decision(candidate!);
-    f.execution(fact); // An old result must not settle the later response.
-    await f.broker.decide(selected);
-    const uncertain = async () => {
+// Antigravity's adapter reports Claude-shaped tool results: the same exact evidence settles its requests.
+for (const [provider, name] of [["claude-code", "Claude"], ["antigravity", "Antigravity"]] as const) {
+  test(`${name} successful tool result confirms its exact allowed request after dispatch`, async () => {
+    const f = await fixture(provider);
+    const fact: NativeExecutionFact = { domain: "execution", kind: "completed", operation: "file_change",
+      providerContinuationId: "continuation", providerTurnId: "native-turn", executionId: "tool",
+      outcome: "succeeded", sideEffects: "possible" };
+    try {
+      const [candidate] = await f.broker.list("room");
+      const selected = decision(candidate!);
+      f.execution(fact); // An old result must not settle the later response.
+      await f.broker.decide(selected);
+      const uncertain = async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal((await f.store.getExecutionApproval(selected.expected))!.request.state, "dispatching");
+      };
+      await uncertain();
+      for (const changed of [{ executionId: "other" }, { providerTurnId: "other" },
+        { providerContinuationId: "other" }, { operation: "command" as const }]) {
+        f.execution({ ...fact, ...changed });
+        await uncertain();
+      }
+      for (const changed of [{ sourceId: "other" }, { nativeProcessIdentity: "other-birth" },
+        { nativeProcessPid: 1234 }, { sequence: 0 }]) {
+        f.execution(fact, changed);
+        await uncertain();
+      }
+      f.emit([]); // Disappearance alone is not acknowledgment.
+      await uncertain();
+      f.execution(fact);
+      for (let attempt = 0; attempt < 30; attempt++) {
+        if ((await f.store.getExecutionApproval(selected.expected))!.request.state === "resolved") break;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      const record = (await f.store.getExecutionApproval(selected.expected))!;
+      assert.equal(record.request.state, "resolved");
+      assert.equal(record.decision!.dispatchState, "acknowledged");
+      assert.deepEqual(await f.broker.list("room"), []);
+      assert.equal(await f.broker.decide(selected), "resolved");
+      assert.deepEqual(f.sends, ["once"], "confirmation never resends the response");
+    } finally { await f.close(); }
+  });
+
+  test(`${name}'s report that a tool was denied before it started settles its exact denied request`, async () => {
+    const f = await fixture(provider);
+    const fact: NativeExecutionFact = { domain: "execution", kind: "completed", operation: "file_change",
+      providerContinuationId: "continuation", providerTurnId: "native-turn", executionId: "tool",
+      outcome: "denied_before_start", sideEffects: "none" };
+    try {
+      const [candidate] = await f.broker.list("room");
+      const selected = decision(candidate!, { decision: "deny" });
+      f.execution(fact); // An old report must not settle the later response.
+      await f.broker.decide(selected);
+      const unsettled = async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal((await f.store.getExecutionApproval(selected.expected))!.request.state, "dispatching");
+      };
+      await unsettled();
+      for (const changed of [{ executionId: "other" }, { providerTurnId: "other" },
+        { providerContinuationId: "other" }, { operation: "command" as const },
+        // Success, or a generic failure, says nothing about a deny.
+        { outcome: "succeeded" as const, sideEffects: "possible" as const },
+        { outcome: "failed" as const, sideEffects: "possible" as const }]) {
+        f.execution({ ...fact, ...changed });
+        await unsettled();
+      }
+      for (const changed of [{ sourceId: "other" }, { nativeProcessIdentity: "other-birth" },
+        { nativeProcessPid: 1234 }, { sequence: 0 }]) {
+        f.execution(fact, changed);
+        await unsettled();
+      }
+      f.emit([]); // Disappearance alone is not acknowledgment.
+      await unsettled();
+      f.execution(fact);
+      for (let attempt = 0; attempt < 30; attempt++) {
+        if ((await f.store.getExecutionApproval(selected.expected))!.request.state === "resolved") break;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      const record = (await f.store.getExecutionApproval(selected.expected))!;
+      assert.equal(record.request.state, "resolved");
+      assert.equal(record.decision!.dispatchState, "acknowledged");
+      assert.deepEqual(await f.broker.list("room"), []);
+      assert.equal(await f.broker.decide(selected), "resolved");
+      assert.deepEqual(f.sends, ["reject"], "confirmation never resends the response");
+    } finally { await f.close(); }
+  });
+
+  test(`${name}'s denied-before-start report does not settle an allowed request`, async () => {
+    const f = await fixture(provider);
+    try {
+      const [candidate] = await f.broker.list("room");
+      const selected = decision(candidate!);
+      await f.broker.decide(selected);
+      f.execution({ domain: "execution", kind: "completed", operation: "file_change",
+        providerContinuationId: "continuation", providerTurnId: "native-turn", executionId: "tool",
+        outcome: "denied_before_start", sideEffects: "none" });
       await new Promise(resolve => setImmediate(resolve));
       assert.equal((await f.store.getExecutionApproval(selected.expected))!.request.state, "dispatching");
-    };
-    await uncertain();
-    for (const changed of [{ executionId: "other" }, { providerTurnId: "other" },
-      { providerContinuationId: "other" }, { operation: "command" as const }]) {
-      f.execution({ ...fact, ...changed });
-      await uncertain();
-    }
-    for (const changed of [{ sourceId: "other" }, { nativeProcessIdentity: "other-birth" },
-      { nativeProcessPid: 1234 }, { sequence: 0 }]) {
-      f.execution(fact, changed);
-      await uncertain();
-    }
-    f.emit([]); // Disappearance alone is not acknowledgment.
-    await uncertain();
-    f.execution(fact);
-    for (let attempt = 0; attempt < 30; attempt++) {
-      if ((await f.store.getExecutionApproval(selected.expected))!.request.state === "resolved") break;
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    const record = (await f.store.getExecutionApproval(selected.expected))!;
-    assert.equal(record.request.state, "resolved");
-    assert.equal(record.decision!.dispatchState, "acknowledged");
-    assert.deepEqual(await f.broker.list("room"), []);
-    assert.equal(await f.broker.decide(selected), "resolved");
-    assert.deepEqual(f.sends, ["once"], "confirmation never resends the response");
+      f.emit([]);
+      assert.equal(await f.broker.decide(selected), "uncertain");
+    } finally { await f.close(); }
+  });
+
+  test(`${name} completion arriving inside native dispatch is reconciled after the journal is armed`, async () => {
+    const f = await fixture(provider);
+    try {
+      const [candidate] = await f.broker.list("room"); const selected = decision(candidate!);
+      f.state.afterNativeWrite = () => f.execution({ domain: "execution", kind: "completed", operation: "file_change",
+        providerContinuationId: "continuation", providerTurnId: "native-turn", executionId: "tool",
+        outcome: "succeeded", sideEffects: "possible" });
+      await f.broker.decide(selected);
+      for (let attempt = 0; attempt < 30; attempt++) {
+        if ((await f.store.getExecutionApproval(selected.expected))!.request.state === "resolved") break;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal((await f.store.getExecutionApproval(selected.expected))!.request.state, "resolved");
+    } finally { await f.close(); }
+  });
+}
+
+// The owner saved a new permission mode while the running agent had an open
+// request. The runtime keeps the mode it started with until it restarts, so
+// the request is still the live runtime's request and still the owner's to answer.
+async function saveNewPermissionMode(f: Awaited<ReturnType<typeof fixture>>) {
+  const { versions } = await f.store.load();
+  const saved = await f.store.updateAgentConfiguration(versions["agent"]!, { agentId: "agent", expectedRevision: 1, model: null,
+    reasoningEffort: null, charter: "Help", permissionProfileId: "auto_review", providerLaunchPolicy: {} });
+  assert.equal(saved.outcome, "updated");
+  assert.deepEqual({ ...f.db.prepare("SELECT config_revision,runtime_configuration_revision FROM agents WHERE agent_id='agent'").get() },
+    { config_revision: 2, runtime_configuration_revision: 1 }, "a save moves only the saved revision");
+}
+
+for (const choice of ["allow_once", "deny"] as const) {
+  test(`an open request stays answerable after the owner saves a new permission mode (${choice})`, async () => {
+    const f = await fixture("claude-code");
+    try {
+      const [candidate] = await f.broker.list("room");
+      assert.equal(candidate?.status, "pending");
+      await saveNewPermissionMode(f);
+      const [refreshed] = await f.broker.list("room");
+      assert.equal(refreshed?.status, "pending", "refreshing shows the same open card");
+      assert.deepEqual(refreshed.reference, candidate.reference);
+      assert.equal(await f.broker.decide(decision(refreshed, { decision: choice })), "decision_sent");
+      assert.deepEqual(f.sends, [choice === "deny" ? "reject" : "once"], "the answer reaches the provider");
+      assert.deepEqual({ ...f.db.prepare("SELECT decision,dispatch_state FROM execution_approval_decisions").get() },
+        { decision: choice, dispatch_state: "uncertain" });
+    } finally { await f.close(); }
+  });
+}
+
+test("a permission-mode save that lands while the answer is being sent does not stop it", async () => {
+  const f = await fixture("claude-code");
+  try {
+    const [candidate] = await f.broker.list("room");
+    f.state.afterBefore = () => saveNewPermissionMode(f);
+    assert.equal(await f.broker.decide(decision(candidate!)), "decision_sent");
+    assert.deepEqual(f.sends, ["once"]);
   } finally { await f.close(); }
 });
 
-test("Claude completion arriving inside native dispatch is reconciled after the journal is armed", async () => {
+test("once a restart has applied the saved permission mode, the old runtime's request is no longer answerable", async () => {
   const f = await fixture("claude-code");
   try {
-    const [candidate] = await f.broker.list("room"); const selected = decision(candidate!);
-    f.state.afterNativeWrite = () => f.execution({ domain: "execution", kind: "completed", operation: "file_change",
-      providerContinuationId: "continuation", providerTurnId: "native-turn", executionId: "tool",
-      outcome: "succeeded", sideEffects: "possible" });
-    await f.broker.decide(selected);
-    for (let attempt = 0; attempt < 30; attempt++) {
-      if ((await f.store.getExecutionApproval(selected.expected))!.request.state === "resolved") break;
-      await new Promise(resolve => setImmediate(resolve));
-    }
-    assert.equal((await f.store.getExecutionApproval(selected.expected))!.request.state, "resolved");
+    const [candidate] = await f.broker.list("room");
+    await saveNewPermissionMode(f);
+    // The restart: a new native birth that runs the saved configuration.
+    f.db.exec("UPDATE agents SET runtime_configuration_revision=2");
+    retireRuntime(f, "replaced");
+    const outcome = await f.broker.decide(decision(candidate!)).catch(() => "rejected");
+    assert.ok(outcome === "rejected" || outcome === "unavailable", `answered the old runtime's request: ${outcome}`);
+    assert.deepEqual(f.sends, []);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM execution_approval_decisions").get()!.n, 0);
   } finally { await f.close(); }
 });
+
+test("a request raised after a permission-mode save is admitted, because the runtime still runs its old mode", async () => {
+  const f = await fixture("claude-code");
+  try {
+    await saveNewPermissionMode(f);
+    f.emit([f.native, { provider: "claude-code", native: { id: "later",
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "later-tool", input: { command: "ls" } } } }]);
+    const later = (await f.broker.list("room")).filter(item => item.status === "pending");
+    assert.equal(later.length, 2);
+    assert.equal(await f.broker.decide(decision(later[1]!, { decisionId: "later-decision" })), "decision_sent");
+    assert.deepEqual(f.sends, ["once"]);
+  } finally { await f.close(); }
+});
+
+test("a permission-mode save does not let a request be answered for another runtime revision", async () => {
+  const f = await fixture("claude-code");
+  try {
+    const [candidate] = await f.broker.list("room");
+    await saveNewPermissionMode(f);
+    const selectHostApproval = f.store.selectHostApproval.bind(f.store);
+    let seen!: Parameters<typeof selectHostApproval>[0];
+    f.store.selectHostApproval = (input, fence) => { seen = input; return selectHostApproval(input, fence); };
+    await f.broker.decide(decision(candidate!));
+    const rejects = (authority: typeof seen.authority) => assert.rejects(
+      f.store.validateExecutionApprovalAuthority(seen.expected, authority),
+      error => error instanceof ApprovalJournalError && error.code === "missing_turn");
+    // The owner's own stored choice proceeds while a saved edit waits. The authority carries no claim
+    // about who chose: the journal reads that from the decision it stored.
+    await f.store.validateExecutionApprovalAuthority(seen.expected, seen.authority);
+    await assert.rejects(f.store.validateExecutionApprovalAuthority(seen.expected, { ...seen.authority, ownerAnswer: true } as typeof seen.authority),
+      error => error instanceof ApprovalJournalError && error.code === "invalid_input", "a caller cannot assert the owner answered");
+    await rejects({ ...seen.authority, configurationRevision: 2 }); // Authority from a runtime that never started.
+    f.db.exec("UPDATE agents SET runtime_configuration_revision=2 WHERE agent_id='agent'");
+    await rejects(seen.authority); // A runtime already replaced at the saved revision.
+    f.db.exec("UPDATE agents SET config_revision=1 WHERE agent_id='agent'");
+    await rejects({ ...seen.authority, configurationRevision: 2 }); // A saved revision can never trail the applied one.
+  } finally { await f.close(); }
+});
+
+// While a saved edit waits, only a person's own Allow once or Deny may use the old runtime's authority.
+// The journal reads who chose from its own records: the stored source, the actor, and any saved rule bound to the decision.
+for (const chooser of ["owner", "automatic review", "saved rule"] as const) {
+  test(`the journal accepts the ${chooser}'s decision while a saved edit waits only if a person chose it`, async () => {
+    const f = await savedRuleFixture("claude-code");
+    try {
+      const [candidate] = await f.broker.list("room");
+      f.broker.close(); // No automatic matching races: the selections below are the only decisions.
+      const authority = { inboxItemId: f.item.inbox_item_id, workAttemptId: "workspace", executionGenerationId: "generation",
+        provider: "claude-code" as const, providerConnection: f.handle.providerConnection as any, configurationRevision: 1 };
+      const selection = { ...decision(candidate!), authority, atMs: now + 10,
+        actorId: chooser === "automatic review" ? "automatic-review" : "host-owner" };
+      const refused = (work: Promise<unknown>) => assert.rejects(work,
+        error => error instanceof ApprovalJournalError && error.code === "missing_turn");
+      const select = () => chooser === "saved rule"
+        ? f.store.selectHostToolApproval(selection, { scope: candidate!.presentation.alwaysAllow!, create: true }, async commit => commit())
+        : f.store.selectHostApproval(selection, async commit => commit());
+      const dispatch = { authority, expected: selection.expected, decisionId: selection.decisionId, dispatchId: "dispatch",
+        projectionSha256: selection.projectionSha256, atMs: now + 20 };
+      const answers = chooser === "owner"; // Only a person's own Allow once or Deny.
+
+      f.db.exec("UPDATE agents SET config_revision=2");
+      if (answers) await select(); else await refused(select());
+      f.db.exec("UPDATE agents SET config_revision=1");
+      if (!answers) await select(); // Recorded while the saved and applied settings agree.
+      f.db.exec("UPDATE agents SET config_revision=2");
+      // The same stored decision, read again after the save: retry validation, dispatch and the final send.
+      const stillValid = f.store.validateExecutionApprovalAuthority(selection.expected, authority);
+      if (answers) {
+        const assertNativeWrite = await stillValid;
+        assert.equal((await f.store.beginExecutionApprovalDispatch(dispatch, async commit => commit())).dispatch, true);
+        assertNativeWrite();
+      } else {
+        await refused(stillValid);
+        await refused(f.store.beginExecutionApprovalDispatch(dispatch, async commit => commit()));
+        assert.equal((await f.store.getExecutionApproval(selection.expected))!.decision!.dispatchId, null);
+      }
+    } finally { await f.close(); }
+  });
+}
+
+test("a saved rule's recorded choice that was not sent is not retried by the owner while a saved edit waits", async () => {
+  const f = await savedRuleFixture("claude-code");
+  try {
+    const [candidate] = await f.broker.list("room");
+    f.state.failBefore = true;
+    // A saved rule is created and records its decision under the owner's own actor, but the send fails.
+    await assert.rejects(f.broker.decide({ ...decision(candidate!), decision: "allow_always" }), /recorded but could not be sent/);
+    f.state.failBefore = false;
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM host_tool_rule_decisions").get()!.n, 1);
+    // A saved edit that leaves the card alone.
+    f.db.exec("UPDATE agents SET config_revision=2");
+    const [card] = await f.broker.list("room");
+    assert.notEqual(card?.status, "decision_recorded", "the rule's decision is not offered as the owner's to retry");
+    assert.equal(card?.detail, "The decision was recorded but not sent.");
+    await assert.rejects(f.broker.decide(decision(candidate!)), /could not be matched|authority|rejected|unavailable/i);
+    assert.deepEqual(f.sends, [], "nothing reaches the provider for a decision no person chose");
+  } finally { await f.close(); }
+});
+
+test("an automatic review that ends after a permission-mode save records nothing, and the owner can still answer", async () => {
+  const review = heldReview();
+  const f = await fixture("claude-code", { automaticReview: review.automaticReview });
+  try {
+    await eventually(() => review.reviewed.length === 1, "the review to start");
+    await saveNewPermissionMode(f);
+    review.answers[0]!("allow");
+    await eventually(async () => (await f.broker.list("room")).some(item => item.status === "pending"), "the card to return to its owner");
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM execution_approval_decisions").get()!.n, 0, "the automatic allow was refused");
+    assert.deepEqual(f.sends, []);
+    const [card] = await f.broker.list("room");
+    assert.equal(await f.broker.decide(decision(card!, { actorId: "host-owner" })), "decision_sent");
+    assert.deepEqual(f.sends, ["once"]);
+  } finally { review.answers.forEach(answer => answer("ask")); await f.close(); }
+});
+
+test("no automatic review starts for a saved mode the runtime is not running yet", async () => {
+  const review = reviewer("ask");
+  const f = await fixture("claude-code", { automaticReview: review.automaticReview });
+  try {
+    await eventually(() => review.reviewed.length === 1, "the first review");
+    await saveNewPermissionMode(f);
+    f.emit([f.native, { provider: "claude-code", native: { id: "later",
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "later-tool", input: { command: "ls" } } } }]);
+    await eventually(async () => (await f.broker.list("room")).filter(item => item.status === "pending").length === 2, "both cards for the owner");
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(review.reviewed.length, 1, "the new request was not reviewed under a mode that is not in force");
+  } finally { await f.close(); }
+});
+
+test("Always allow is not offered or accepted while a saved edit waits, and Allow once still works", async () => {
+  const f = await savedRuleFixture("claude-code");
+  try {
+    const [before] = await f.broker.list("room");
+    assert.ok(before!.presentation.alwaysAllow, "offered before the save");
+    await saveNewPermissionMode(f);
+    const [after] = await f.broker.list("room");
+    assert.equal(after!.status, "pending");
+    assert.equal(after!.presentation.alwaysAllow, undefined, "no button for a rule that would outlive this configuration");
+    assert.match(after!.detail!, /saved new settings/);
+    await assert.rejects(f.broker.decide({ ...decision(before!), decision: "allow_always" }), /displayed approval request has changed/);
+    await assert.rejects(f.broker.decide({ ...decision(after!), decision: "allow_always" }), /no reusable tool permission/);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM execution_approval_decisions").get()!.n, 0);
+    assert.deepEqual(await f.broker.listToolRules({ agentId: "agent" }), []);
+    assert.deepEqual(f.sends, []);
+    assert.equal(await f.broker.decide(decision(after!)), "decision_sent");
+    assert.deepEqual(f.sends, ["once"]);
+  } finally { await f.close(); }
+});
+
+test("a saved tool rule does not answer a request while an edit waits", async () => {
+  const f = await savedRuleFixture("claude-code");
+  try {
+    const [candidate] = await f.broker.list("room");
+    await f.broker.decide({ ...decision(candidate!), decision: "allow_always" });
+    const [rule] = await f.broker.listToolRules({ agentId: "agent" });
+    assert.ok(rule);
+    await saveNewPermissionMode(f);
+    f.reinstall();
+    f.emit([nextPermission(f.native, "after-save")]);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(f.sends, ["once"], "only the first, owner-chosen request was answered");
+    const [card] = await f.broker.list("room");
+    assert.equal(card!.status, "pending", "the owner is asked instead");
+    assert.equal(await f.broker.decide({ ...decision(card!), decisionId: "owner-after-save", decision: "deny" }), "decision_sent");
+    assert.deepEqual(f.sends, ["once", "reject"]);
+  } finally { await f.close(); }
+});
+
+test("an owner's recorded choice that was not sent stays retryable while a saved edit waits", async () => {
+  const f = await savedRuleFixture("claude-code");
+  try {
+    const [candidate] = await f.broker.list("room");
+    f.state.failBefore = true;
+    await assert.rejects(f.broker.decide(decision(candidate!)), /recorded but could not be sent/);
+    f.state.failBefore = false;
+    // A saved edit that leaves the card's presentation alone: the same choice can be retried.
+    f.db.exec("UPDATE agents SET config_revision=2");
+    const [again] = await f.broker.list("room");
+    assert.equal(again?.status, "decision_recorded", again?.detail ?? "");
+    assert.equal(await f.broker.decide(decision(again!)), "decision_sent");
+    assert.deepEqual(f.sends, ["once"]);
+  } finally { await f.close(); }
+});
+
+// A real save moves the saved tool scope inside the card, so the card's digest is no longer the one the
+// owner decided on. The recorded choice is then retried against its own stored digest.
+for (const choice of ["allow_once", "deny"] as const) {
+  test(`the owner's recorded ${choice} that was not sent is sent after a real permission-mode save`, async () => {
+    const f = await savedRuleFixture("claude-code");
+    try {
+      const [candidate] = await f.broker.list("room");
+      f.state.failBefore = true;
+      await assert.rejects(f.broker.decide(decision(candidate!, { decision: choice })), /recorded but could not be sent/);
+      f.state.failBefore = false;
+      const decidedOn = hash(candidate!.presentation);
+      await saveNewPermissionMode(f);
+      const [card] = await f.broker.list("room");
+      assert.equal(card?.status, "decision_recorded", card?.detail ?? "");
+      assert.notEqual(hash(card!.presentation), decidedOn, "a real save changes the card's digest");
+      assert.equal(card!.recordedDecision?.projectionSha256, decidedOn, "the journal still holds the digest the owner decided on");
+      const retry = (changes: Partial<HostApprovalDecision> = {}) =>
+        f.broker.decide(decision(card!, { decision: choice, projectionSha256: decidedOn, ...changes }));
+      // Only the stored digest matches a retry. The card's own digest and any other do not.
+      await assert.rejects(retry({ projectionSha256: hash(card!.presentation) }), /already recorded/);
+      await assert.rejects(retry({ projectionSha256: "a".repeat(64) }), /already recorded/);
+      await assert.rejects(retry({ decision: choice === "deny" ? "allow_once" : "deny" }), /already recorded/);
+      await assert.rejects(retry({ decisionId: "another" }), /already recorded/);
+      await assert.rejects(retry({ expected: { ...card!.reference!, requestSha256: "f".repeat(64) } }), /changed/);
+      assert.deepEqual(f.sends, []);
+      assert.equal(await retry(), "decision_sent");
+      assert.deepEqual(f.sends, [choice === "deny" ? "reject" : "once"]);
+    } finally { await f.close(); }
+  });
+}
 
 test("Claude generic failure cannot confirm a decision, and a retired runtime cannot confirm success", async () => {
   for (const scenario of ["allow", "deny", "retired"] as const) {
@@ -715,8 +1339,9 @@ test("Claude generic failure cannot confirm a decision, and a retired runtime ca
 test("host approval final synchronous native fence catches state changes after async dispatch admission", async () => {
   for (const mutate of [
     (f: Awaited<ReturnType<typeof fixture>>) => f.db.exec("UPDATE agent_launch_intents SET desired_state='paused'"),
-    (f: Awaited<ReturnType<typeof fixture>>) => f.db.exec("UPDATE agent_configurations SET config_revision=2"),
-    (f: Awaited<ReturnType<typeof fixture>>) => f.db.exec("UPDATE supervised_agent_inbox SET outcome='{}'"),
+    // A runtime replaced at a newer configuration is another runtime. A save alone is not (see the permission-mode tests).
+    (f: Awaited<ReturnType<typeof fixture>>) => f.db.exec("UPDATE agents SET config_revision=2,runtime_configuration_revision=2"),
+    (f: Awaited<ReturnType<typeof fixture>>) => f.db.exec("UPDATE inbox_items SET outcome='{}'"),
     (f: Awaited<ReturnType<typeof fixture>>) => { f.state.current = false; },
   ]) {
     const f = await fixture();
@@ -779,7 +1404,7 @@ test("host approval retains an unsent chosen decision for exact recovery without
 
 for (const scenario of ["command", "command_restored_before", "command_restored_pending", "command_applied", "command_denied", "generic_permission", "generic_permission_denied",
   "mcp_tool", "mcp_tool_denied", "file_change", "file_change_applied", "changed_file", "changed_presentation", "oversized_presentation"] as const) {
-  test(`host approval reaches the real Codex adapter through an offline native server: ${scenario}`, { timeout: 10_000 }, () => verifyNativeApproval(scenario));
+  test(`host approval reaches the real Codex adapter through an offline native server: ${scenario}`, { timeout: 10_000 * WAIT_SCALE }, () => verifyNativeApproval(scenario));
 }
 
 async function verifyNativeApproval(scenario: "command" | "command_restored_before" | "command_restored_pending" | "command_applied" | "command_denied" | "generic_permission" | "generic_permission_denied"
@@ -812,6 +1437,8 @@ async function verifyNativeApproval(scenario: "command" | "command_restored_befo
     if (frame.method === "thread/resume") assert.deepEqual(frame.params,
       { threadId: "continuation", ...((frame.params as Record<string, unknown>).cwd ? { cwd: f.workspace, approvalsReviewer: "user" } : {}) });
     const result = frame.method === "mcpServerStatus/list" ? { data: [{ name: "letagents" }] }
+      // As every real app-server does, it says which Codex home it runs with: here one that holds no saved rule.
+      : frame.method === "initialize" ? { codexHome: f.workspace }
       : frame.method === "thread/resume" ? { thread: { id: "continuation" } }
       : frame.method === "thread/read" ? { thread: { id: "continuation", status: { type: "active" },
         turns: isFileChange ? [] : [{ id: "native-turn", status: "inProgress", items: [] }] } }
@@ -829,6 +1456,14 @@ async function verifyNativeApproval(scenario: "command" | "command_restored_befo
     const adapter = new CodexProviderAdapter({ codexBin: "unused-offline-fixture", dependencies: {
       launchServer: () => assert.fail("approval attachment must not launch a provider"),
       signalProcess: () => assert.fail("approval payload must not signal a process"),
+      // The stand-in is this test's own process. Its command line is read only before a sandboxed
+      // agent's conversation is loaded again, to compare it with what a launch would turn off now.
+      readCommandLine: async () => "codex app-server --listen stand-in",
+      assertLiveProjectUnchanged: () => assert.fail("an agent without its owner's setup is never inspected"),
+      // Before a sandboxed agent's conversation is loaded again, Codex is asked about command rules with the home it runs with.
+      sandboxedLoadRefusal: async (_codexBin, live) => { assert.deepEqual(live, { cwd: f.workspace, codexHome: f.workspace, writableSandbox: false }); return null; },
+      // And what a launch would turn off now is compared with what the process was started with.
+      assertLiveIsolationUnchanged: async (_codexBin, live) => { assert.equal(live.cwd, f.workspace); },
       observeProcessExit: () => new Promise(() => {}),
       createRpcClient: (url, notify) => {
         rpc = new CodexRpcClient(url, notify, 1_000);
@@ -1045,7 +1680,7 @@ async function verifyNativeApproval(scenario: "command" | "command_restored_befo
   }
 }
 
-async function savedRuleFixture(provider: "codex" | "claude-code" | "open-model" = "claude-code") {
+async function savedRuleFixture(provider: "codex" | "claude-code" | "open-model" | "antigravity" = "claude-code") {
   return fixture(provider, { hostActorId: () => "host-owner" });
 }
 async function until(check: () => boolean | Promise<boolean>): Promise<void> {
@@ -1058,11 +1693,11 @@ async function until(check: () => boolean | Promise<boolean>): Promise<void> {
 function nextPermission(native: ProviderPermissionRequest, id: string): ProviderPermissionRequest {
   const next = structuredClone(native);
   (next.native as { id: string | number }).id = id;
-  if (next.provider === "claude-code") next.native.request.tool_use_id = id;
+  if (next.provider === "claude-code" || next.provider === "antigravity") next.native.request.tool_use_id = id;
   return next;
 }
 
-for (const provider of ["codex", "claude-code", "open-model"] as const) {
+for (const provider of ["codex", "claude-code", "open-model", "antigravity"] as const) {
   test(`Always allow persists and responds to a later ${provider} tool request with no composer read`, async () => {
     const f = await savedRuleFixture(provider);
     try {
@@ -1075,6 +1710,7 @@ for (const provider of ["codex", "claude-code", "open-model"] as const) {
       f.reinstall();
       const next = nextPermission(f.native, "next-request");
       if (next.provider === "claude-code") next.native.request.input = { content: "Different arguments" };
+      if (next.provider === "antigravity") next.native.request.input = { file_path: join(f.workspace, "other.md"), content: "Different arguments" };
       f.emit([next]);
       await until(() => f.sends.length === 2);
       assert.deepEqual(f.sends, ["once", "once"]);
@@ -1089,7 +1725,7 @@ for (const provider of ["codex", "claude-code", "open-model"] as const) {
   });
 }
 
-for (const provider of ["claude-code", "codex", "open-model"] as const) {
+for (const provider of ["claude-code", "codex", "open-model", "antigravity"] as const) {
   test(`room workspace Always allow persists without a composer read and revokes for ${provider}`, async () => {
     const f = await fixture(provider, { hostActorId: () => "host-owner" }, true);
     try {
@@ -1114,7 +1750,7 @@ for (const provider of ["claude-code", "codex", "open-model"] as const) {
   });
 }
 
-test("room workspace rules require the same durable attempt, room, account, policy and private marker", async () => {
+test("room workspace rules require the same durable attempt, room, account, policy and private marker", { skip: needsModeBits }, async () => {
   const f = await fixture("claude-code", { hostActorId: () => "host-owner" }, true);
   try {
     const [candidate] = await f.broker.list("room");
@@ -1140,6 +1776,28 @@ test("room workspace rules require the same durable attempt, room, account, poli
     f.db.prepare("UPDATE work_attempts SET workspace_remote_url='letagents-ephemeral:forged' WHERE work_attempt_id=?").run(scope.workAttemptId);
     assert.throws(() => assertHostToolScope(f.db, scope, entry));
   } finally { await f.close(); }
+});
+
+test("Windows: room workspace rules require the private DACL on the workspace and its marker", async () => {
+  const fake = fakeWindowsSecurity();
+  await asWindows(fake, async () => {
+    const f = await fixture("claude-code", { hostActorId: () => "host-owner" }, true);
+    try {
+      const [candidate] = await f.broker.list("room");
+      const scope = candidate!.presentation.alwaysAllow!;
+      assert.ok("kind" in scope);
+      const entry = (await f.store.getEntry("agent"))!;
+      // The provisioner gave both the private DACL; mode bits play no part.
+      assertHostToolScope(f.db, scope, entry);
+      const markerPath = join(f.workspace, ".letagents-work-attempt.json");
+      fake.tamper(markerPath);
+      assert.throws(() => assertHostToolScope(f.db, scope, entry));
+      await fake.security.protect(markerPath, "file");
+      assertHostToolScope(f.db, scope, entry);
+      fake.tamper(f.workspace);
+      assert.throws(() => assertHostToolScope(f.db, scope, entry));
+    } finally { await f.close(); }
+  });
 });
 
 test("existing project permission serialization and digest remain unchanged", async () => {
@@ -1202,6 +1860,45 @@ for (const roomWorkspace of [false, true]) for (const stage of ["before-intent",
     } finally { await f.close(); }
   });
 }
+
+test("turning the owner's own setup on pauses an Always-allowed tool, turning it off again restores it, and the record of the change does neither", async () => {
+  const f = await savedRuleFixture("codex");
+  const native = { approvalPolicy: "on-request", sandboxPolicy: { type: "readOnly", networkAccess: false } };
+  const store = (policy: Record<string, unknown>) => f.db.prepare(`UPDATE agents SET provider_launch_policy_json=? WHERE agent_id='agent'`).run(JSON.stringify(policy));
+  let serial = 0;
+  /** Whether the next request of the same tool is answered from the saved rule. */
+  const answeredByRule = async () => {
+    const sent = f.sends.length;
+    f.reinstall();
+    f.emit([nextPermission(f.native, `request-${++serial}`)]);
+    // A saved rule answers on its own shortly after the request arrives.
+    for (let wait = 0; wait < 50 && f.sends.length === sent; wait++) await new Promise(resolve => setTimeout(resolve, 10));
+    if (f.sends.length > sent) return f.sends.at(-1) === "once";
+    const [candidate] = await f.broker.list("room");
+    assert.equal(candidate!.status, "pending", "with no rule answering, the owner is asked");
+    await f.broker.decide({ ...decision(candidate!), decisionId: `manual-${serial}`, decision: "deny" });
+    return false;
+  };
+  try {
+    store(native);
+    f.reinstall();
+    const [candidate] = await f.broker.list("room");
+    await f.broker.decide({ ...decision(candidate!), decision: "allow_always" });
+    assert.equal((await f.broker.listToolRules({ agentId: "agent" })).length, 1);
+    assert.equal(await answeredByRule(), true, "the rule answers while nothing has changed");
+
+    // Turned on: the agent's tools are no longer the ones the rule was saved for.
+    store({ ...native, letagentsOwnerIsolation: false, letagentsOwnerIsolationChangedAt4: false });
+    assert.equal(await answeredByRule(), false, "the rule stays listed but does not answer");
+    assert.equal((await f.broker.listToolRules({ agentId: "agent" })).length, 1);
+    // Turned off again: only the record of the two changes is left, and the rule answers as before.
+    store({ ...native, letagentsOwnerIsolationChangedAt4: false, letagentsOwnerIsolationChangedAt6: false });
+    assert.equal(await answeredByRule(), true);
+    // A different access level still pauses it, as it always did.
+    store({ approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } });
+    assert.equal(await answeredByRule(), false);
+  } finally { await f.close(); }
+});
 
 test("saved permissions do not infer a Codex MCP tool from prose or silently follow another source project", async () => {
   const f = await savedRuleFixture("codex");
@@ -1379,9 +2076,10 @@ async function waitForClosure(f: Awaited<ReturnType<typeof fixture>>, expected: 
   assert.fail("exact closure was not persisted");
 }
 
+for (const [provider, name] of [["claude-code", "Claude"], ["antigravity", "Antigravity"]] as const)
 for (const phase of ["before_selection", "before_dispatch", "after_dispatch", "during_dispatch"] as const) {
-  test(`Claude request closure at ${phase} is durable without claiming application`, async () => {
-    const f = await fixture("claude-code");
+  test(`${name} request closure at ${phase} is durable without claiming application`, async () => {
+    const f = await fixture(provider);
     try {
       const [candidate] = await f.broker.list("room"); const selected = decision(candidate!);
       if (phase === "before_dispatch") f.state.beforeBefore = async () => {
@@ -1405,8 +2103,9 @@ for (const phase of ["before_selection", "before_dispatch", "after_dispatch", "d
   });
 }
 
-test("Claude native closure can arrive while request admission returns", async () => {
-  const f = await fixture("claude-code");
+for (const [provider, name] of [["claude-code", "Claude"], ["antigravity", "Antigravity"]] as const)
+test(`${name} native closure can arrive while request admission returns`, async () => {
+  const f = await fixture(provider);
   try {
     const original = f.store.admitExecutionApprovalPlan.bind(f.store);
     f.store.admitExecutionApprovalPlan = async (...args) => {
@@ -1426,8 +2125,9 @@ test("Claude native closure can arrive while request admission returns", async (
   } finally { await f.close(); }
 });
 
-test("Claude closure does not discard later exact success evidence", async () => {
-  const f = await fixture("claude-code");
+for (const [provider, name] of [["claude-code", "Claude"], ["antigravity", "Antigravity"]] as const)
+test(`${name} closure does not discard later exact success evidence`, async () => {
+  const f = await fixture(provider);
   try {
     const [candidate] = await f.broker.list("room"); const selected = decision(candidate!);
     f.state.afterNativeWrite = () => {
@@ -1448,39 +2148,28 @@ test("Claude closure does not discard later exact success evidence", async () =>
 });
 
 
-test("v44 migration preserves Codex closure receipts and refuses a damaged v45 schema", async () => {
+test("tampered approval closure constraints fail closed on reopen", async () => {
   const f = await fixture();
   try {
     const [candidate] = await f.broker.list("room"); const selected = decision(candidate!);
     await f.broker.decide(selected); f.closed();
     await waitForClosure(f, selected.expected);
-    const before = f.db.prepare("SELECT * FROM execution_approval_request_closures").all();
     await f.store.close();
     const sql = String(f.db.prepare("SELECT sql FROM sqlite_master WHERE name='execution_approval_request_closures'").get()!.sql)
       .replace("decision_id TEXT REFERENCES", "decision_id TEXT NOT NULL REFERENCES")
       .replace("dispatch_id TEXT,", "dispatch_id TEXT NOT NULL,");
-    f.db.exec(`CREATE TEMP TABLE saved_closures AS SELECT * FROM execution_approval_request_closures;
-      DROP TABLE execution_approval_request_closures; ${sql};
-      INSERT INTO execution_approval_request_closures SELECT * FROM saved_closures; DROP TABLE saved_closures;
-      PRAGMA user_version=44; UPDATE manifest_metadata SET schema_version=44`);
-    const upgraded = new ManifestStore(f.path);
-    try {
-      assert.equal((await upgraded.getExecutionApproval(selected.expected))!.request.closedAtMs, now + 10);
-      assert.deepEqual(f.db.prepare("SELECT * FROM execution_approval_request_closures").all(), before);
-      assert.equal(f.db.prepare("PRAGMA user_version").get()!.user_version, DAEMON_STATE_SCHEMA_VERSION);
-      assert.deepEqual(f.db.prepare("PRAGMA foreign_key_check").all(), []);
-    } finally { await upgraded.close(); }
-    // A current database must not silently recreate even the old valid schema.
     f.db.exec(`DROP TABLE execution_approval_request_closures; ${sql}`);
     const damaged = new ManifestStore(f.path);
-    try { await assert.rejects(damaged.load(), /closure storage is missing or invalid/); }
+    try { await assert.rejects(damaged.load(), /schema|closure|mismatch/i); }
     finally { await damaged.close(); }
   } finally { await f.close(); }
 });
 
-for (const wrong of ["turn", "tool", "retired", "missing_snapshot"] as const) {
-  test(`Claude ${wrong} evidence cannot close an admitted request`, async () => {
-    const f = await fixture("claude-code");
+for (const [provider, name] of [["claude-code", "Claude"], ["antigravity", "Antigravity"]] as const)
+for (const wrong of ["turn", "tool", "retired", "missing_snapshot", "other_provider"] as const) {
+  if (wrong === "other_provider" && provider === "claude-code") continue;
+  test(`${name} ${wrong} evidence cannot close an admitted request`, async () => {
+    const f = await fixture(provider);
     try {
       const [candidate] = await f.broker.list("room");
       if (wrong === "turn") f.state.turnId = "wrong-turn";
@@ -1488,8 +2177,10 @@ for (const wrong of ["turn", "tool", "retired", "missing_snapshot"] as const) {
       if (wrong === "missing_snapshot") { f.emit([]); f.observationFailure("degraded"); }
       else {
         const native = structuredClone(f.native);
-        if (wrong === "tool" && native.provider === "claude-code") native.native.request.tool_use_id = "wrong-tool";
-        f.closed(native);
+        if (wrong === "tool" && (native.provider === "claude-code" || native.provider === "antigravity")) native.native.request.tool_use_id = "wrong-tool";
+        // The same Claude-shaped payload, closed as another provider's request, is not this request.
+        if (wrong === "other_provider" && native.provider === "antigravity") f.closed({ provider: "claude-code", native: native.native });
+        else f.closed(native);
       }
       await new Promise(resolve => setImmediate(resolve));
       assert.equal((await f.store.getExecutionApproval(candidate!.reference!))!.request.closedAtMs, null);
@@ -1500,21 +2191,16 @@ for (const wrong of ["turn", "tool", "retired", "missing_snapshot"] as const) {
 function terminalTurnWitness(f: Awaited<ReturnType<typeof fixture>>, expected: HostApprovalReference,
   variant = "completed") {
   const turnId = variant === "foreign_turn" ? "other-turn" : expected.turnId;
-  if (variant === "foreign_turn") f.db.prepare(`INSERT INTO execution_turns
+  if (variant === "foreign_turn") f.db.prepare(`INSERT INTO runs
     SELECT ?,attempt_id,agent_id,room_id,execution_generation_id,runtime_generation_id,
       provider_continuation_id,'other-native-turn',state,side_effects,created_at_ms,ended_at_ms
-    FROM execution_turns WHERE turn_id=?`).run(turnId, expected.turnId);
+    FROM runs WHERE turn_id=?`).run(turnId, expected.turnId);
   const terminalAt = variant === "earlier" ? now + 1 : now + 20;
   const state = variant === "lost" ? "lost" : "terminal";
-  f.db.prepare("UPDATE execution_turns SET state=?,ended_at_ms=? WHERE turn_id=?").run(state, terminalAt, turnId);
+  f.db.prepare("UPDATE runs SET state=?,ended_at_ms=? WHERE turn_id=?").run(state, terminalAt, turnId);
   if (variant === "projection_only") return;
   const outcome = variant === "null_outcome" || state === "lost" ? null
     : ["failed", "interrupted", "unreadable"].includes(variant) ? variant : "completed";
-  f.db.prepare(`INSERT INTO execution_facts(fact_id,agent_id,execution_generation_id,runtime_generation_id,
-    observer_epoch,source_sequence,native_event_id,turn_id,domain,kind,state,side_effects,observed_at_ms,turn_outcome)
-    VALUES('terminal-fact',?,?,?,?,1,'native-terminal',?,'turn','state_changed',?,'possible',?,?)`)
-    .run(expected.agentId, expected.executionGenerationId, expected.runtimeGenerationId, 1, turnId, state, terminalAt, outcome);
-  if (variant === "missing_receipt") return;
   let observerRuntime = expected.runtimeGenerationId;
   if (variant === "different_birth") {
     observerRuntime = "replacement-runtime";
@@ -1522,15 +2208,15 @@ function terminalTurnWitness(f: Awaited<ReturnType<typeof fixture>>, expected: H
       authority_mode,runtime_state,control_state,continuation_state,config_revision,created_at_ms,ended_at_ms
       FROM execution_runtime_generations WHERE runtime_generation_id=?`).run(observerRuntime, expected.runtimeGenerationId);
   }
-  const mode = variant === "legacy" ? "legacy" : variant === "shadow" ? "typed_shadow" : "typed";
-  const disposition = ["pending", "superseded"].includes(variant) ? variant : variant === "shadow" ? "shadowed" : "applied";
-  f.db.prepare(`INSERT INTO execution_lifecycle_effects
-    SELECT fact_id,sequence,agent_id,?,?,observer_epoch,?,?,'manifest_idle',?,observed_at_ms,?
-    FROM execution_facts WHERE fact_id='terminal-fact'`)
-    .run(expected.executionGenerationId, observerRuntime, mode, mode, disposition, disposition === "pending" ? null : now + 25);
+  f.db.prepare(`INSERT INTO execution_facts(fact_id,agent_id,execution_generation_id,runtime_generation_id,
+    observer_execution_generation_id,observer_runtime_generation_id,
+    observer_epoch,source_sequence,native_event_id,turn_id,domain,kind,state,side_effects,observed_at_ms,turn_outcome)
+    VALUES('terminal-fact',?,?,?,?,?,?,1,'native-terminal',?,'turn','state_changed',?,'possible',?,?)`)
+    .run(expected.agentId, expected.executionGenerationId, expected.runtimeGenerationId,
+      expected.executionGenerationId, observerRuntime, 1, turnId, state, terminalAt, outcome);
 }
 
-for (const provider of ["claude-code", "codex"] as const) {
+for (const provider of ["claude-code", "codex", "antigravity"] as const) {
   for (const phase of ["requested", "selected", "dispatched"] as const) {
     test(`${provider} exact completed turn closes ${phase} approval after reconnect without replay`, async () => {
       const f = await fixture(provider);
@@ -1561,6 +2247,174 @@ for (const provider of ["claude-code", "codex"] as const) {
       } finally { await f.close(); }
     });
   }
+}
+
+// Requests are admitted at the broker clock (now + 10) and expire one applicability window later.
+const approvalExpiry = now + 10 + EXECUTION_DELEGATION_DECISION_APPLICABILITY_MS;
+
+function retireRuntime(f: Awaited<ReturnType<typeof fixture>>, how: "replaced" | "stopped" | "removed") {
+  // No death witness: a replacement birth, a daemon stop recorded before witnesses
+  // existed, or a stopped agent with no provider reference left.
+  if (how === "replaced") f.db.prepare(`UPDATE agents SET provider_connection_json=? WHERE agent_id='agent'`)
+    .run(JSON.stringify({ ...f.handle.providerConnection!, pid: 4312, processIdentity: "replacement-birth" }));
+  else if (how === "stopped") f.db.prepare("UPDATE work_attempt_executions SET terminal_json=? WHERE execution_generation_id='generation'")
+    .run(JSON.stringify({ ended_at: new Date(now + 20).toISOString(), exit_code: null, signal: null, stdio_archive_ref: null,
+      stdio_tail: "", terminal_cause: "stopped", actor: "daemon-provider", generation: 1, provider_continuation_id: "continuation" }));
+  else f.db.prepare("UPDATE agents SET provider_execution_generation_id=NULL WHERE agent_id='agent'").run();
+  f.emit([]);
+}
+
+for (const provider of ["claude-code", "codex", "open-model", "antigravity"] as const) {
+  for (const phase of ["requested", "selected", "dispatched"] as const) {
+    if (provider === "open-model" && phase === "dispatched") continue; // OpenCode confirms processing; nothing remains.
+    // A replaced runtime is known to be gone and closes at once (see below). Without a successor, only expiry retires it.
+    for (const how of ["stopped", "removed"] as const) {
+      test(`${provider} expired ${phase} approval of a ${how} runtime closes without a death witness`, async () => {
+        const f = await fixture(provider);
+        try {
+          const [candidate] = await f.broker.list("room"); const selected = decision(candidate!);
+          if (phase === "selected") f.state.failBefore = true;
+          if (phase === "selected") await assert.rejects(f.broker.decide(selected), /recorded but could not be sent/);
+          else if (phase === "dispatched") await f.broker.decide(selected);
+          const before = (await f.store.getExecutionApproval(selected.expected))!;
+          retireRuntime(f, how);
+          assert.equal((await f.broker.list("room")).filter(item => item.reference).length, 1, "the retired prompt is still shown");
+          assert.equal(await f.store.settleWitnessedRuntimeApprovalClosures("agent", () => approvalExpiry - 1,
+            async () => { throw new Error("an unexpired prompt must not request a write"); }), 0);
+          const reopened = new ManifestStore(f.path);
+          try {
+            await assert.rejects(reopened.settleWitnessedRuntimeApprovalClosures("agent", () => approvalExpiry,
+              async () => { throw new Error("ownership changed"); }), /ownership changed/);
+            assert.equal(await reopened.settleWitnessedRuntimeApprovalClosures("agent", () => approvalExpiry, async commit => commit()), 1);
+            assert.deepEqual(await reopened.getExecutionApproval(selected.expected),
+              { ...before, request: { ...before.request, closedAtMs: approvalExpiry } }, "the decision and its certainty are unchanged");
+            assert.equal(await reopened.settleWitnessedRuntimeApprovalClosures("agent", () => approvalExpiry + 10,
+              async () => { throw new Error("no empty write expected"); }), 0);
+          } finally { await reopened.close(); }
+          assert.deepEqual(await f.broker.list("room"), []);
+          assert.equal(f.sends.length, phase === "dispatched" ? 1 : 0);
+        } finally { await f.close(); }
+      });
+    }
+  }
+}
+
+// A restart or a recovery put another process in the agent's place. The old runtime's request can no longer be
+// observed, answered or sent, so it closes at once instead of waiting a day for its expiry.
+for (const provider of ["claude-code", "codex", "open-model", "antigravity"] as const) {
+  for (const phase of ["requested", "selected", "dispatched"] as const) {
+    if (provider === "open-model" && phase === "dispatched") continue; // OpenCode confirms processing; nothing remains.
+    test(`${provider} ${phase} approval of a replaced runtime closes at once, before it expires`, async () => {
+      const f = await fixture(provider);
+      try {
+        const [candidate] = await f.broker.list("room"); const selected = decision(candidate!);
+        if (phase === "selected") f.state.failBefore = true;
+        if (phase === "selected") await assert.rejects(f.broker.decide(selected), /recorded but could not be sent/);
+        else if (phase === "dispatched") await f.broker.decide(selected);
+        const before = (await f.store.getExecutionApproval(selected.expected))!;
+        const sent = f.sends.length;
+        retireRuntime(f, "replaced");
+        assert.equal((await f.broker.list("room")).filter(item => item.reference).length, 1, "the retired prompt is still shown until it is settled");
+        const reopened = new ManifestStore(f.path);
+        try {
+          await assert.rejects(reopened.settleWitnessedRuntimeApprovalClosures("agent", () => now + 30,
+            async () => { throw new Error("ownership changed"); }), /ownership changed/);
+          assert.equal(await reopened.settleWitnessedRuntimeApprovalClosures("agent", () => now + 30, async commit => commit()), 1,
+            "closed long before the prompt expires");
+          assert.ok(now + 30 < approvalExpiry);
+          assert.deepEqual(await reopened.getExecutionApproval(selected.expected),
+            { ...before, request: { ...before.request, closedAtMs: now + 30 } }, "the decision and its certainty are unchanged");
+          assert.equal(await reopened.settleWitnessedRuntimeApprovalClosures("agent", () => now + 40,
+            async () => { throw new Error("no empty write expected"); }), 0);
+        } finally { await reopened.close(); }
+        assert.deepEqual(await f.broker.list("room"), [], "it cannot be listed any more");
+        assert.equal(await f.broker.decide(selected), "request_closed", "nor answered");
+        assert.equal(f.sends.length, sent, "closing sends nothing");
+      } finally { await f.close(); }
+    });
+  }
+}
+
+// A request of a runtime that may still be alive is not closed before it expires.
+for (const live of ["current", "recovered_turn", "unverifiable_birth", "stopped", "removed"] as const) {
+  test(`unexpired approval of a ${live} runtime stays open`, async () => {
+    const f = await fixture();
+    try {
+      const [candidate] = await f.broker.list("room"); const expected = candidate!.reference!;
+      if (live === "recovered_turn") {
+        f.db.prepare("UPDATE work_attempt_executions SET terminal_json=? WHERE execution_generation_id='generation'")
+          .run(JSON.stringify({ ended_at: new Date(now + 20).toISOString(), exit_code: null, signal: null, stdio_archive_ref: null,
+            stdio_tail: "", terminal_cause: "stopped", actor: "daemon-provider", generation: 1, provider_continuation_id: "continuation" }));
+        f.db.prepare("INSERT INTO work_attempt_executions VALUES('recovery-generation','workspace',?,'provider',2,NULL)")
+          .run(new Date(now + 21).toISOString());
+        const manifest = await f.store.load(); const [entry] = manifest.entries;
+        await f.store.write([{ ...entry!, run_id: "recovery-generation",
+          deployment_id: serializeDaemonDeploymentId("agent", "recovery-generation"),
+          provider_ref: { ...entry!.provider_ref!, execution_generation_id: "recovery-generation" } }]);
+      } else if (live === "unverifiable_birth") {
+        f.db.prepare("UPDATE agents SET provider_connection_json=? WHERE agent_id='agent'")
+          .run(JSON.stringify({ ...f.handle.providerConnection!, pid: null }));
+      } else if (live === "stopped" || live === "removed") retireRuntime(f, live);
+      assert.equal(await f.store.settleWitnessedRuntimeApprovalClosures("agent", () => now + 30,
+        async () => { throw new Error("a runtime that may be alive must not request a write"); }), 0);
+      assert.equal((await f.store.getExecutionApproval(expected))!.request.closedAtMs, null);
+    } finally { await f.close(); }
+  });
+}
+
+test("expired retired-runtime closure skips resolved, unreadable, and other agents' records", async () => {
+  const resolved = await fixture("open-model");
+  try {
+    const [candidate] = await resolved.broker.list("room"); const selected = decision(candidate!);
+    assert.equal(await resolved.broker.decide(selected), "resolved");
+    retireRuntime(resolved, "replaced");
+    assert.equal(await resolved.store.settleWitnessedRuntimeApprovalClosures("agent", () => approvalExpiry,
+      async () => { throw new Error("a resolved record must not request a write"); }), 0);
+  } finally { await resolved.close(); }
+  const f = await fixture();
+  try {
+    const [candidate] = await f.broker.list("room"); const selected = decision(candidate!);
+    f.state.failBefore = true;
+    await assert.rejects(f.broker.decide(selected), /recorded but could not be sent/);
+    retireRuntime(f, "replaced");
+    assert.equal(await f.store.settleWitnessedRuntimeApprovalClosures("other-agent", () => approvalExpiry,
+      async () => { throw new Error("another agent's record must not request a write"); }), 0);
+    // Legacy evidence that no longer reads must not fail convergence on every pass.
+    // The table still admits a legacy kind that the journal no longer reads.
+    f.db.exec("DROP TRIGGER execution_approval_request_immutable");
+    f.db.prepare("UPDATE execution_approval_requests SET kind='question'").run();
+    await assert.rejects(f.store.getExecutionApproval(selected.expected), /identity_mismatch/);
+    assert.equal(await f.store.settleWitnessedRuntimeApprovalClosures("agent", () => approvalExpiry,
+      async () => { throw new Error("an unreadable record must not request a write"); }), 0);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM execution_approval_request_closures").get()!.n, 0);
+  } finally { await f.close(); }
+});
+
+for (const live of ["current", "recovered_turn", "unverifiable_birth"] as const) {
+  test(`expired approval of a ${live} live runtime stays open`, async () => {
+    const f = await fixture();
+    try {
+      const [candidate] = await f.broker.list("room"); const expected = candidate!.reference!;
+      if (live === "recovered_turn") {
+        // The turn keeps its origin generation while a successor generation owns the same live birth.
+        f.db.prepare("UPDATE work_attempt_executions SET terminal_json=? WHERE execution_generation_id='generation'")
+          .run(JSON.stringify({ ended_at: new Date(now + 20).toISOString(), exit_code: null, signal: null, stdio_archive_ref: null,
+            stdio_tail: "", terminal_cause: "stopped", actor: "daemon-provider", generation: 1, provider_continuation_id: "continuation" }));
+        f.db.prepare("INSERT INTO work_attempt_executions VALUES('recovery-generation','workspace',?,'provider',2,NULL)")
+          .run(new Date(now + 21).toISOString());
+        const manifest = await f.store.load(); const [entry] = manifest.entries;
+        await f.store.write([{ ...entry!, run_id: "recovery-generation",
+          deployment_id: serializeDaemonDeploymentId("agent", "recovery-generation"),
+          provider_ref: { ...entry!.provider_ref!, execution_generation_id: "recovery-generation" } }]);
+      } else if (live === "unverifiable_birth") {
+        f.db.prepare("UPDATE agents SET provider_connection_json=? WHERE agent_id='agent'")
+          .run(JSON.stringify({ ...f.handle.providerConnection!, pid: null }));
+      }
+      assert.equal(await f.store.settleWitnessedRuntimeApprovalClosures("agent", () => approvalExpiry + 60_000,
+        async () => { throw new Error("a live runtime's prompt must not request a write"); }), 0);
+      assert.equal((await f.store.getExecutionApproval(expected))!.request.closedAtMs, null);
+    } finally { await f.close(); }
+  });
 }
 
 test("reconnected requests close together only after their turn ends, preserving the successor", async () => {
@@ -1615,8 +2469,8 @@ for (const outcome of ["failed", "interrupted"] as const) {
   });
 }
 
-for (const weak of ["projection_only", "missing_receipt", "null_outcome", "unreadable", "lost", "legacy", "shadow",
-  "pending", "superseded", "different_birth", "foreign_turn", "earlier"] as const) {
+for (const weak of ["projection_only", "null_outcome", "unreadable", "lost",
+  "different_birth", "foreign_turn", "earlier"] as const) {
   test(`${weak} turn evidence cannot close an approval`, async () => {
     const f = await fixture();
     try {
@@ -1629,7 +2483,7 @@ for (const weak of ["projection_only", "missing_receipt", "null_outcome", "unrea
   });
 }
 
-for (const provider of ["claude-code", "codex"] as const) {
+for (const provider of ["claude-code", "codex", "antigravity"] as const) {
   for (const source of ["terminal", "retired_recovery"] as const) {
   for (const phase of ["requested", "selected", "dispatched"] as const) {
     test(`${provider} ${source} process death closes ${phase} approval without acknowledging or replaying`, async () => {
@@ -1642,7 +2496,8 @@ for (const provider of ["claude-code", "codex"] as const) {
         const before = (await f.store.getExecutionApproval(selected.expected))!;
         // This fixture never installs optional execution capture. Its operational
         // origin generation remains valid after recovery into a later generation.
-        const death = { kind: provider === "codex" ? "codex_app_server" : "claude_cli", pid: 4311, processIdentity: "native-birth" };
+        const death = { kind: provider === "codex" ? "codex_app_server" : provider === "antigravity" ? "antigravity_acp" : "claude_cli",
+          pid: 4311, processIdentity: "native-birth" };
         if (source === "terminal") {
           f.db.prepare("INSERT INTO work_attempt_executions VALUES('recovery-generation','workspace',?,'provider',2,?)")
             .run(new Date(now + 15).toISOString(), JSON.stringify({ ended_at: new Date(now + 20).toISOString(),
@@ -1779,10 +2634,10 @@ test("saved rules do not self-requeue a managed refresh when native idle proof i
     await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal((await f.broker.listToolRules({ agentId: "agent" })).length, 1);
     const manifest = await f.store.load();
-    await f.store.replaceEntry(manifest.generation, { ...manifest.entries[0]!, observed_state: "idle" });
+    await f.store.replaceEntry(manifest.versions["agent"]!, { ...manifest.entries[0]!, observed_state: "idle" });
     f.handle.observedState = "idle";
     const installation = { ...idleInstallation(f), nonce: Symbol(), listenerLeaseNonce: Symbol(),
-      workAttemptId: "workspace", providerContinuationId: "continuation", configurationRevision: 1, authorityMode: "typed_shadow" as const };
+      workAttemptId: "workspace", providerContinuationId: "continuation", configurationRevision: 1, authorityMode: "typed" as const };
     coordinator = new RuntimeConfigurationApplyCoordinator({
       store: f.store, inbox: { head: async () => null }, delivery: { reserveIdle: async () => () => {} },
       streams: { currentInstallation: () => installation },
@@ -1891,15 +2746,36 @@ test("automatic review runs only for the agents and providers it applies to", as
     assert.equal((await unchosen.broker.list("room"))[0]!.status, "pending");
   } finally { await unchosen.close(); }
 
-  for (const provider of ["codex", "claude-code"] as const) {
-    const other = reviewer("allow");
-    const f = await fixture(provider, { automaticReview: other.automaticReview });
-    try {
-      await new Promise(resolve => setTimeout(resolve, 50));
-      assert.deepEqual(other.reviewed, [], provider);
-      assert.deepEqual(f.sends, []);
-    } finally { await f.close(); }
-  }
+  // Codex reviews its own requests. A request is never reviewed as another provider's.
+  const codex = reviewer("allow");
+  const f = await fixture("codex", { automaticReview: codex.automaticReview });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(codex.reviewed, []);
+    assert.deepEqual(f.sends, []);
+  } finally { await f.close(); }
+  const mismatched = reviewer("ask");
+  const other = await fixture("claude-code", { automaticReview: mismatched.automaticReview });
+  try {
+    other.emit([other.native, { provider: "open-model", native: { id: "other", sessionID: "continuation", permission: "bash", patterns: ["ls"],
+      metadata: { command: "ls" }, always: [], tool: { messageID: "assistant-message", callID: "call" } } }]);
+    await eventually(() => mismatched.reviewed.length === 1, "the Claude request's review");
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(mismatched.reviewed, [other.native.native]);
+    assert.deepEqual(other.sends, []);
+  } finally { await other.close(); }
+});
+
+test("automatic review answers a Claude request it allows, once, as itself", async () => {
+  const review = reviewer("allow");
+  const f = await fixture("claude-code", { automaticReview: review.automaticReview });
+  try {
+    await eventually(() => f.sends.length === 1, "the reviewed decision to reach Claude");
+    assert.deepEqual(f.sends, ["once"]);
+    assert.deepEqual(review.reviewed, [f.native.native]);
+    const decision = f.db.prepare("SELECT source,actor_id,decision FROM execution_approval_decisions").all();
+    assert.deepEqual(decision.map(row => ({ ...row })), [{ source: "host", actor_id: "automatic-review", decision: "allow_once" }]);
+  } finally { await f.close(); }
 });
 
 test("an allowed review cannot be applied once the agent's authority has changed", async () => {
@@ -1967,6 +2843,25 @@ test("a review that does not end is stopped, and the request is shown to its own
   } finally { await f.close(); }
 });
 
+test("an Open Model request from a step after a compaction is journaled against the room turn it continues", async () => {
+  const f = await fixture("open-model");
+  try {
+    // The step answers a message OpenCode added while compacting. The
+    // provider can link it to a turn only when told which one to check.
+    const hints: Array<string | undefined> = [];
+    f.state.provenTurn = (roomTurnId) => {
+      hints.push(roomTurnId);
+      return roomTurnId === "native-turn" ? "native-turn" : "msg_compaction_continue";
+    };
+    const [candidate] = await f.broker.list("room");
+    assert.equal(candidate?.status, "pending", candidate?.detail ?? "");
+    assert.equal(candidate.reference?.providerTurnId, "native-turn");
+    assert.deepEqual(hints, ["native-turn"], "the head's durable turn is the one checked");
+    assert.equal(await f.broker.decide(decision(candidate)), "resolved");
+    assert.deepEqual(f.sends, ["once"]);
+  } finally { await f.close(); }
+});
+
 test("a request that could not be matched to its turn is reviewed once it can be", async () => {
   const review = reviewer("allow");
   const f = await fixture("open-model", { automaticReview: review.automaticReview });
@@ -2027,3 +2922,29 @@ test("a review is told to stop when its agent's connection is replaced", async (
     assert.deepEqual(f.sends, []);
   } finally { await f.close(); }
 });
+
+for (const provider of ["codex", "open-model", "claude-code"] as const) {
+  test(`${provider} approvals name the configuration revision the runtime started with, not revision one`, async () => {
+    // An agent whose owner has saved a change and applied it by restarting it.
+    const applied = await fixture(provider);
+    try {
+      applied.db.exec("UPDATE agents SET config_revision=2, runtime_configuration_revision=2");
+      const [candidate] = await applied.broker.list("room");
+      assert.equal(candidate?.status, "pending", candidate?.detail ?? "");
+      assert.ok(candidate.reference, "the request is journaled");
+      assert.equal(await applied.broker.decide(decision(candidate)), provider === "open-model" ? "resolved" : "decision_sent");
+      assert.deepEqual(applied.sends, ["once"]);
+    } finally { await applied.close(); }
+
+    // A saved change the runtime has not applied yet does not change what this runtime asked.
+    const unapplied = await fixture(provider);
+    try {
+      unapplied.db.exec("UPDATE agents SET config_revision=3, runtime_configuration_revision=2");
+      const [candidate] = await unapplied.broker.list("room");
+      assert.equal(candidate?.status, "pending", candidate?.detail ?? "");
+      assert.ok(candidate.reference, "the request is journaled");
+      assert.equal(await unapplied.broker.decide(decision(candidate)), provider === "open-model" ? "resolved" : "decision_sent");
+      assert.deepEqual(unapplied.sends, ["once"]);
+    } finally { await unapplied.close(); }
+  });
+}

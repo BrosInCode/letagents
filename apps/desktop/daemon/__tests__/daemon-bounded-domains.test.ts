@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { DAEMON_RPC_METHOD_NAMES } from "#daemon-contract/index.js";
 
-const mainSource = read("../main.ts");
+// The entry point and the daemon class modules it re-exports from ./main/.
+const mainFiles = ["../main.ts", ...readdirSync(new URL("../main/", import.meta.url)).filter((name) => name.endsWith(".ts")).sort().map((name) => `../main/${name}`)];
+const mainSource = mainFiles.map(read).join("\n");
 const routerSource = read("../control-request-router.ts");
 const cloudSource = read("../cloud-http.ts");
 const daemonReadModelSource = read("../daemon-read-model.ts");
-const deliveryCutoverExecutionSource = read("../delivery-cutover-execution-coordinator.ts");
 const desiredStateSource = read("../desired-state-coordinator.ts");
 const manifestTransitionSource = read("../manifest-transition-coordinator.ts");
 const nativeActivityPublicationSource = read("../native-activity-publication-coordinator.ts");
@@ -23,14 +25,11 @@ const expectedControlMethods = [
   "daemon.negotiate",
   "daemon.prepare_handoff",
   "daemon.status",
-  "lane.activate_legacy",
-  "lane.release_legacy",
-  "lane.reserve_legacy",
   "local_board.mutate",
   "local_board.watch",
-  "manifest.append_activity",
   "manifest.compare_and_set_desired_state",
   "manifest.control_turn",
+  "manifest.get_entry",
   "manifest.list",
   "manifest.put",
   "manifest.resolve_turn_control",
@@ -39,14 +38,10 @@ const expectedControlMethods = [
   "manifest.update_workplace_liveness",
   "manifest.watch_state",
   "supervisor.acknowledge_room_move_source_revocation",
-  "supervisor.activate_custodial_polling",
   "supervisor.apply_agent_configuration",
-  "supervisor.authorize_custodial_polling",
   "supervisor.bind_worker_session",
   "supervisor.bootstrap_room_ingress",
   "supervisor.borrow_worker_credential",
-  "supervisor.cancel_delivery_drain",
-  "supervisor.cancel_polling_activation",
   "supervisor.checkpoint_worker_cursor",
   "supervisor.commit_room_move",
   "supervisor.complete_bounded_effect",
@@ -54,17 +49,14 @@ const expectedControlMethods = [
   "supervisor.get_agent_configuration",
   "supervisor.get_agent_inspector_detail",
   "supervisor.get_current_room_move",
-  "supervisor.get_delivery_drain",
-  "supervisor.get_polling_activation",
   "supervisor.get_room_move",
+  "supervisor.get_rpc_effect",
   "supervisor.host_approval_challenge",
   "supervisor.host_approval_request",
   "supervisor.install_host_grant",
   "supervisor.install_open_model_credential",
   "supervisor.install_worker_credential",
   "supervisor.prepare_bounded_effect",
-  "supervisor.prepare_custodial_forward",
-  "supervisor.prepare_delivery_drain",
   "supervisor.prepare_room_move",
   "supervisor.purge_agent",
   "supervisor.recover_agent_runtime",
@@ -77,17 +69,22 @@ const expectedControlMethods = [
   "supervisor.update_agent_configuration",
   "supervisor.verify_worker_session",
   "supervisor.watch_agent_stream",
+  "supervisor.watch_background_commands",
 ].sort();
 
 test("the daemon entrypoint delegates control-protocol parsing to one router", () => {
   assert.equal(matches(mainSource, /request\.method\s*===/g).length, 0);
   assert.equal(matches(mainSource, /createDaemonControlRequestHandler\s*\(/g).length, 1);
 
-  const actualMethods = matches(routerSource, /request\.method\s*===\s*"([^"]+)"/g)
+  assert.deepEqual([...DAEMON_RPC_METHOD_NAMES], expectedControlMethods);
+  assert.match(routerSource, /parseDaemonRpcParams\s*\(/);
+  assert.match(routerSource, /isDaemonRpcMethod\s*\(/);
+  const actualHandlers = matches(routerSource, /^\s*"([a-z0-9_.]+)"\s*:/mg)
     .map((match) => match[1])
+    .filter((method) => method.includes("."))
     .filter((method, index, methods) => methods.indexOf(method) === index)
     .sort();
-  assert.deepEqual(actualMethods, expectedControlMethods);
+  assert.deepEqual(actualHandlers, expectedControlMethods);
 });
 
 test("cloud requests are isolated from the daemon authority owner", () => {
@@ -107,12 +104,9 @@ test("daemon policy and projection domains remain extracted", () => {
     "daemon-error-policy",
     "daemon-read-model",
     "daemon-state-watch",
-    "delivery-cutover-coordinator",
-    "delivery-cutover-execution-coordinator",
     "desired-state-coordinator",
     "entry-concurrency-gate",
     "execution-delegation-coordinator",
-    "legacy-lane-coordinator",
     "lifecycle-administration-coordinator",
     "manifest-administration-coordinator",
     "manifest-transition-coordinator",
@@ -134,13 +128,10 @@ test("daemon policy and projection domains remain extracted", () => {
     "worker-authority-coordinator",
     "worker-runtime-custody",
   ]) {
-    assert.match(mainSource, new RegExp(`from "\\./${moduleName}\\.js"`));
+    assert.match(mainSource, new RegExp(`from "\\.\\.?/${moduleName}\\.js"`));
   }
   assert.match(roomAgentProjectionSource, /from "\.\/manifest-view-projection\.js"/);
   assert.match(daemonReadModelSource, /from "\.\/room-agent-state-projection\.js"/);
-  assert.match(deliveryCutoverExecutionSource, /controlExactTurn/);
-  assert.match(mainSource, /startDelivery: \(entryId\) => this\.startSupervisedDelivery\(entryId, "wake"\)/,
-    "cutover cancellation wakes an existing A without refreshing or aborting its loop");
   assert.equal(matches(mainSource, /\.controlExactTurn\s*\(/g).length, 0);
   assert.match(desiredStateSource, /compareAndSet/);
   assert.equal(matches(mainSource, /private async setDesiredState\s*\(/g).length, 0);
@@ -189,7 +180,37 @@ test("daemon policy and projection domains remain extracted", () => {
   // composition; retries, storage ownership and handoff policy remain extracted.
   // 1657 -> 1660: automatic permission review composition; the rules, the
   // edit and command decisions, and the server call stay in their own modules.
-  assert.ok(mainSource.split("\n").length < 1_660, "main.ts must remain a thin composition root");
+  // 1660 -> 1662: exact-binding confirmation ports; the bind latch and its
+  // retry policy stay in worker-authority-coordinator.ts.
+  // 1662 -> 1677: daemon-wide convergence pacer composition and user-action
+  // priority marks; limits, queueing and priority stay in convergence-pacer.ts.
+  // 1677 -> 1678: the live activity summary port; the line, its path stripping
+  // and its throttle stay in live-activity-summary-relay.ts.
+  // 1678 -> 1900: main.ts split into ./main/ modules (one class chain, no behavior
+  // change); the budget now counts every file of the composition root, and the
+  // split added only file headers, imports, layer declarations and abstract parts.
+  // 1900 -> 1903: the live launch progress port and its notify; the tracking
+  // stays in launch-progress.ts.
+  // 1903 -> 1907: the bundled runtime check kicked off at start; the verification,
+  // its memo and its retry stay in letagents-mcp-runtime.ts behind the provider port.
+  // 1907 -> 1909: the latest-value live feed ports; pacing and replacement stay in
+  // agent-stream-registry.ts.
+  // 1909 -> 1917: the background command ports (state view, watch, signed stop);
+  // the list and its watch stay in agent-stream-registry.ts, the stop rules in
+  // background-command-stop.ts.
+  // 1917 -> 1919: the Stop mark and lost-end ports; the mark stays in provider-live-display.ts,
+  // the lost end in agent-stream-registry.ts.
+  // 1919 -> 1928: legacy state reset notice and workspaceRoot composition wiring;
+  // backup move-aside and notice persistence stay in daemon-state-database/connection.ts.
+  assert.ok(mainSource.split("\n").length < 1_928, "main.ts must remain a thin composition root");
+  for (const file of mainFiles) assert.ok(read(file).split("\n").length < 600, `${file} must stay under 600 lines`);
+});
+
+test("convergence-policy remains a pure, zero-I/O module with no clocks, timers, or process access", () => {
+  const source = read("../convergence-policy.ts");
+  assert.doesNotMatch(source, /from\s+["']node:/, "convergence-policy must not import Node built-ins");
+  assert.doesNotMatch(source, /\bDate\b|\bsetTimeout\b|\bsetInterval\b|\bsetImmediate\b|\bfetch\b|\bMath\.random\b|\bprocess\./,
+    "convergence-policy must not access clocks, timers, randomness, network, or process globals");
 });
 
 function read(relativePath: string): string {

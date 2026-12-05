@@ -1,6 +1,7 @@
+import { activityUnread } from '../../../../shared/ui/activity/unread';
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { computed, effectScope, ref, type Ref } from "vue";
+import { computed, effectScope, ref, watch, type Ref } from "vue";
 
 import type {
   DesktopAccountRoomEntry,
@@ -24,28 +25,9 @@ import type {
   WorkerSnapshot,
 } from "../../electron/ipc-types";
 import type { RoomEntry, SidebarEntry } from "../src/components/desktop/types";
-import {
-  buildRoomStreamDeliveryRepair,
-  useDesktopAppData,
-} from "../src/composables/useDesktopAppData";
+import { SERVER_LIST_PENDING_MESSAGE } from "../../../../shared/local-room-identity.mjs";
+import { useDesktopAppData } from "../src/composables/useDesktopAppData";
 import type { RecentRootRoom } from "../src/domain/sidebar-rooms";
-
-it("builds managed-agent repairs only from authoritative snapshot deltas", () => {
-  const existingTask = { ...taskSummary("task_1"), updatedAt: "2026-08-11T10:00:00.000Z" };
-  const updatedTask = { ...existingTask, updatedAt: "2026-08-11T10:01:00.000Z" };
-  const repair = buildRoomStreamDeliveryRepair(
-    roomSnapshot("focus_a", {
-      messages: [roomMessage("msg_1", "existing")],
-      tasks: [existingTask],
-    }),
-    roomSnapshot("focus_a", {
-      messages: [roomMessage("msg_1", "existing"), roomMessage("msg_2", "missed target")],
-      tasks: [updatedTask, { ...taskSummary("task_2"), updatedAt: "2026-08-11T10:02:00.000Z" }],
-    }),
-  );
-  assert.deepEqual(repair.messages.map((message) => message.id), ["msg_2"]);
-  assert.deepEqual(repair.tasks.map((task) => task.id), ["task_1", "task_2"]);
-});
 
 describe("useDesktopAppData selected focus room snapshots", () => {
   it("shows an optimistic snapshot only for uncached focus room loads", async () => {
@@ -293,7 +275,94 @@ describe("useDesktopAppData handleRoomStreamEvent refresh gating", () => {
     assert.deepEqual(harness.getSnapshotRequests, ["focus_a"]);
   });
 
-  it("hands authoritative gap deltas back to managed-agent delivery once", async () => {
+  it("reads only the stream-fed sources after a gap in a loaded room and keeps its other sections", async () => {
+    const harness = createHarness();
+    const loaded = {
+      ...focusSnapshot([roomMessage("msg_1", "Existing")]),
+      tasks: [taskSummary("task_1")],
+      participants: [{ participantKey: "river" }],
+      participantHiddenCount: 2,
+      presence: [{ actorLabel: "agent:river" }],
+      recentActivity: [{ id: "agent:river" }],
+      focusRooms: [focusRoomInfo("focus_child", "Child")],
+      boardSettings: { managerMode: "intent_required", activeManager: null, pendingIntentCount: 3 },
+    } as unknown as DesktopRoomSnapshot;
+    harness.nextSelectedSnapshot = Promise.resolve(loaded);
+
+    await withDesktopBridge(harness.windowBridge, async () => {
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      assert.deepEqual(harness.getSnapshotOptions, [undefined], "opening a room reads every source");
+      // What the main process answers to a stream-fed read: the poll-only sections are empty placeholders.
+      harness.nextSelectedSnapshot = Promise.resolve({
+        ...focusSnapshot([roomMessage("msg_1", "Existing"), roomMessage("msg_2", "Missed")]),
+        tasks: [taskSummary("task_1"), taskSummary("task_2")],
+        unloadedSources: ["focusRooms", "participants", "presence", "activityHistory", "boardSettings"],
+      } as DesktopRoomSnapshot);
+      harness.state.handleRoomStreamEvent({
+        type: "open", roomIdentifier: "focus_a", checkpoint: "msg_2", gap: true, verified: true, deliveryRepairToken: 7,
+      });
+      await flushAsync();
+      await flushAsync();
+    });
+
+    assert.deepEqual(harness.getSnapshotOptions.at(-1), { sources: "stream_fed" });
+    const shown = harness.selectedSnapshot.value!;
+    assert.deepEqual(shown.messages.map((message) => message.id), ["msg_1", "msg_2"]);
+    assert.deepEqual(shown.tasks.map((task) => task.id), ["task_1", "task_2"]);
+    assert.deepEqual(shown.participants, loaded.participants);
+    assert.equal(shown.participantHiddenCount, 2);
+    assert.deepEqual(shown.presence, loaded.presence);
+    assert.deepEqual(shown.recentActivity, loaded.recentActivity);
+    assert.deepEqual(shown.focusRooms, loaded.focusRooms);
+    assert.deepEqual(shown.boardSettings, loaded.boardSettings);
+    assert.equal(shown.unloadedSources, undefined, "the room on screen is a complete snapshot again");
+    assert.deepEqual(harness.deliveryRepairs.map((entry) => entry.repair), [{ token: 7 }]);
+    assert.deepEqual(harness.metadataRefreshCalls, [], "no second read is needed");
+  });
+
+  it("reads the whole room after a gap when the room on screen was never fully read", async () => {
+    const harness = createHarness();
+    // The placeholder a room shows while its first read runs, or after that read failed.
+    harness.selectedSnapshot.value = {
+      ...focusSnapshot(),
+      unloadedSources: ["focusRooms", "tasks", "participants", "presence", "reasoning", "activityHistory", "roomArtifacts", "boardSettings", "messages", "githubEvents"],
+    } as DesktopRoomSnapshot;
+
+    await withDesktopBridge(harness.windowBridge, async () => {
+      await harness.state.syncSelectedRoomStream("focus_a");
+      harness.state.handleRoomStreamEvent({ type: "open", roomIdentifier: "focus_a", checkpoint: null, gap: true, verified: false });
+      await flushAsync();
+    });
+
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_a"]);
+    assert.deepEqual(harness.getSnapshotOptions, [undefined]);
+    assert.equal(harness.selectedSnapshot.value!.unloadedSources, undefined);
+  });
+
+  it("asks for a full read when the room on screen changed under a stream-fed read", async () => {
+    const harness = createHarness();
+    await withDesktopBridge(harness.windowBridge, async () => {
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      let resolveRead!: (snapshot: DesktopRoomSnapshot) => void;
+      harness.nextSelectedSnapshot = new Promise<DesktopRoomSnapshot>((resolve) => { resolveRead = resolve; });
+      harness.state.handleRoomStreamEvent({ type: "open", roomIdentifier: "focus_a", checkpoint: null, gap: true, verified: false });
+      await flushAsync();
+      assert.deepEqual(harness.getSnapshotOptions.at(-1), { sources: "stream_fed" });
+      // While the read runs, the room on screen stops being a complete snapshot.
+      harness.selectedSnapshot.value = { ...harness.selectedSnapshot.value!, unloadedSources: ["participants"] };
+      resolveRead({
+        ...focusSnapshot([roomMessage("msg_2", "Missed")]),
+        unloadedSources: ["focusRooms", "participants", "presence", "activityHistory", "boardSettings"],
+      } as DesktopRoomSnapshot);
+      await flushAsync();
+      await flushAsync();
+    });
+
+    assert.deepEqual(harness.metadataRefreshCalls, [0], "the full room read fills what the partial read could not");
+    assert.deepEqual(harness.selectedSnapshot.value!.messages.map((message) => message.id), ["msg_2"]);
+  });
+
+  it("acknowledges the authoritative gap snapshot to the room stream once", async () => {
     const harness = createHarness();
     const priorTask = { ...taskSummary("task_1"), updatedAt: "2026-08-11T10:00:00.000Z" };
     harness.selectedSnapshot.value = roomSnapshot("focus_a", {
@@ -334,12 +403,10 @@ describe("useDesktopAppData handleRoomStreamEvent refresh gating", () => {
 
     assert.equal(harness.deliveryRepairs.length, 1);
     assert.equal(harness.deliveryRepairs[0]?.roomIdentifier, "focus_a");
-    assert.equal(harness.deliveryRepairs[0]?.repair.token, 41);
-    assert.deepEqual(harness.deliveryRepairs[0]?.repair.messages.map((message) => message.id), ["msg_2"]);
-    assert.deepEqual(harness.deliveryRepairs[0]?.repair.tasks.map((task) => task.id), ["task_1", "task_2"]);
+    assert.deepEqual(harness.deliveryRepairs[0]?.repair, { token: 41 });
   });
 
-  it("retries a rejected managed-agent handoff with the same baseline and token", async () => {
+  it("retries a rejected gap acknowledgement with the same token", async () => {
     const harness = createHarness({ deliveryRepairRetryMs: 1 });
     harness.selectedSnapshot.value = focusSnapshot([roomMessage("msg_1", "Existing")]);
     harness.nextSelectedSnapshot = Promise.resolve(focusSnapshot([
@@ -361,14 +428,8 @@ describe("useDesktopAppData handleRoomStreamEvent refresh gating", () => {
     });
 
     assert.deepEqual(
-      harness.deliveryRepairs.map(({ repair }) => ({
-        token: repair.token,
-        messages: repair.messages.map((message) => message.id),
-      })),
-      [
-        { token: 42, messages: ["msg_2"] },
-        { token: 42, messages: ["msg_2"] },
-      ],
+      harness.deliveryRepairs.map(({ repair }) => repair),
+      [{ token: 42 }, { token: 42 }],
     );
   });
 
@@ -396,11 +457,7 @@ describe("useDesktopAppData handleRoomStreamEvent refresh gating", () => {
       await waitForDesktop(() => harness.deliveryRepairs.length === 1);
     });
 
-    assert.equal(harness.deliveryRepairs[0]?.repair.token, 43);
-    assert.deepEqual(
-      harness.deliveryRepairs[0]?.repair.messages.map((message) => message.id),
-      ["msg_2"],
-    );
+    assert.deepEqual(harness.deliveryRepairs[0]?.repair, { token: 43 });
     assert.equal(harness.getSnapshotRequests.length, 2);
   });
 
@@ -1016,6 +1073,36 @@ describe("useDesktopAppData handleRoomStreamEvent refresh gating", () => {
     assert.deepEqual(harness.getSnapshotRequests, []);
   });
 
+  it("counts every canonical delivery through bootstrap, replay, catchup and account changes", async () => {
+    const harness = createHarness();
+    harness.authStatus.value = { authenticated: true, account: { id: "viewer-a" }, apiUrl: "https://example.test" } as DesktopAuthStatus;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      const initial = deferred<DesktopRoomSnapshot>();
+      harness.nextSelectedSnapshot = initial.promise;
+      const loading = harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      await flushAsync();
+      for (const [id, eventType] of [["run", "workflow_run"], ["review", "pull_request_review_comment"], ["thread", "pull_request_review_thread"]] as const) {
+        harness.state.handleRoomStreamEvent({ type: "github_event", roomIdentifier: "focus_a", event: { ...githubRoomEvent(id), eventType } });
+      }
+      assert.equal(activityUnread.count("focus_a"), 3);
+      const snapshot = focusSnapshot();
+      snapshot.githubEvents = { roomIdentifier: "focus_a", githubRoomIdentifier: null, hasMore: false,
+        events: [githubRoomEvent("historic"), githubRoomEvent("run")] };
+      initial.resolve(snapshot);
+      await loading;
+      assert.equal(activityUnread.count("focus_a"), 3, "buffer replay and initial history do not lose or duplicate arrivals");
+      harness.state.handleRoomStreamEvent({ type: "github_event", roomIdentifier: "focus_a", event: githubRoomEvent("run") });
+      assert.equal(activityUnread.count("focus_a"), 3);
+      activityUnread.acknowledge("focus_a", ["review"]);
+      assert.equal(activityUnread.count("focus_a"), 2);
+      harness.state.handleRefreshRoom({ ...snapshot, githubEvents: { ...snapshot.githubEvents!, events: [githubRoomEvent("historic"), githubRoomEvent("run"), githubRoomEvent("catchup")] } });
+      assert.equal(activityUnread.count("focus_a"), 3, "new IDs in a successful latest-page repair count even when old by wall clock");
+      harness.authStatus.value = { authenticated: true, account: { id: "viewer-b" }, apiUrl: "https://example.test" } as DesktopAuthStatus;
+      harness.state.handleRoomStreamEvent({ type: "github_event", roomIdentifier: "focus_a", event: githubRoomEvent("old-stream") });
+      assert.equal(activityUnread.count("focus_a"), 0, "old account stream cannot populate the new account's badge");
+    });
+  });
+
   it("applies a github_event to the snapshot without scheduling a full refresh", () => {
     const harness = createHarness();
     harness.selectedSnapshot.value = focusSnapshot();
@@ -1316,11 +1403,17 @@ function createHarness(options: {
   deliveryRepairRetryMs?: number;
   snapshotTimeoutMs?: number;
   openedRoom?: DesktopRepoRoomSelection;
+  selectedRootRoomIdentifier?: string;
+  currentParentRoom?: () => RoomEntry;
+  reconcileActiveEntry?: () => void;
+  syncRoomStream?: (roomIdentifier: string | null, afterMessageId?: string | null) => Promise<void>;
 } = {}): {
   accountRooms: Ref<DesktopAccountRoomEntry[]>;
   authStatus: Ref<DesktopAuthStatus | null>;
   activeEntry: Ref<SidebarEntry>;
   getSnapshotRequests: Array<string | null>;
+  /** The options of each snapshot read, in order; undefined for a full read. */
+  getSnapshotOptions: Array<unknown>;
   deliveryRepairs: Array<{ roomIdentifier: string; repair: DesktopRoomDeliveryRepair }>;
   deliveryRepairFailures: number;
   getArtifactsRequests: Array<string>;
@@ -1336,6 +1429,7 @@ function createHarness(options: {
   rootRoomSnapshot: Ref<DesktopRoomSnapshot | null>;
   selectedSnapshot: Ref<DesktopRoomSnapshot | null>;
   sessionGeneration: Ref<number>;
+  selectedRootRoomIdentifier: Ref<string | null>;
   settingsAccountRooms: Ref<DesktopAccountRoomEntry[]>;
   state: ReturnType<typeof useDesktopAppData>;
   windowBridge: object;
@@ -1353,7 +1447,9 @@ function createHarness(options: {
   const authStatus = ref<DesktopAuthStatus | null>(null);
   const settingsAccountRooms = ref<DesktopAccountRoomEntry[]>([]);
   const sessionGeneration = ref(0);
+  const selectedRootRoomIdentifier = ref<string | null>(options.selectedRootRoomIdentifier || "room_parent");
   const getSnapshotRequests: Array<string | null> = [];
+  const getSnapshotOptions: Array<unknown> = [];
   const deliveryRepairs: Array<{ roomIdentifier: string; repair: DesktopRoomDeliveryRepair }> = [];
   const getArtifactsRequests: Array<string> = [];
   const metadataRefreshCalls: Array<number | undefined> = [];
@@ -1376,11 +1472,11 @@ function createHarness(options: {
     activeEntry,
     appInfo: ref<DesktopAppInfo | null>(null),
     authStatus,
-    currentParentRoom: computed(() => parentEntry()),
+    currentParentRoom: computed(() => options.currentParentRoom?.() ?? parentEntry()),
     diagnostics: ref<DiagnosticsSnapshot | null>(null),
     loading: ref(false),
     mcpInstallState: ref<DesktopMcpInstallState | null>(null),
-    reconcileActiveEntry: () => undefined,
+    reconcileActiveEntry: () => options.reconcileActiveEntry?.(),
     rememberRootRoomSnapshot: () => undefined,
     recentRootRooms: ref<RecentRootRoom[]>(options.openedRoom ? [{
       identifier: "room_parent", kind: "project", rootPath: options.openedRoom.repoPath,
@@ -1394,12 +1490,12 @@ function createHarness(options: {
     },
     sessionGeneration,
     selectedMcpTargetIds: ref<DesktopMcpInstallTargetId[]>([]),
-    selectedRootRoomIdentifier: ref("room_parent"),
+    selectedRootRoomIdentifier,
     selectedSnapshot,
     settingsAccountRooms,
     deliveryRepairRetryMs: options.deliveryRepairRetryMs,
     snapshotTimeoutMs: options.snapshotTimeoutMs,
-    syncRoomStream: async () => harness.nextStreamReady,
+    syncRoomStream: options.syncRoomStream ?? (async () => harness.nextStreamReady),
     workers: ref<WorkerSnapshot[]>([]),
   });
 
@@ -1415,6 +1511,7 @@ function createHarness(options: {
       harness.deliveryRepairFailures = value;
     },
     getSnapshotRequests,
+    getSnapshotOptions,
     getArtifactsRequests,
     metadataRefreshCalls,
     listAccountRoomsCalls,
@@ -1458,6 +1555,7 @@ function createHarness(options: {
     rootRoomSnapshot,
     selectedSnapshot,
     sessionGeneration,
+    selectedRootRoomIdentifier,
     settingsAccountRooms,
     state,
     windowBridge: {
@@ -1486,8 +1584,9 @@ function createHarness(options: {
               }
             };
           },
-          getSnapshot: async (roomIdentifier: string | null): Promise<DesktopRoomSnapshot> => {
+          getSnapshot: async (roomIdentifier: string | null, snapshotOptions?: unknown): Promise<DesktopRoomSnapshot> => {
             getSnapshotRequests.push(roomIdentifier);
+            getSnapshotOptions.push(snapshotOptions);
             return harness.nextSelectedSnapshot;
           },
           listAccountRooms: async (
@@ -1566,6 +1665,177 @@ it("keeps watcher statistics when room refresh finishes later and when reopening
     await harness.state.refresh();
     assert.deepEqual(harness.repoStatus.value, watchedStatus);
     assert.equal(harness.rootRoomSnapshot.value?.roomIdentifier, "room_parent");
+  });
+});
+
+describe("useDesktopAppData root room refresh", () => {
+  it("restores an alias-only selection after the API renames its project, without a folder or workspace fallback", async () => {
+    const canonical = "github.com/brosincode/letagents";
+    const harness = createHarness({ selectedRootRoomIdentifier: "sky-lake" });
+    harness.rootRoomSnapshot.value = null;
+    harness.activeEntry.value = { ...parentEntry(), roomIdentifier: canonical };
+    harness.nextAccountRooms = [accountRoomEntry(canonical, { displayName: "letagents", name: "sky-lake" })];
+    const canonicalSnapshot = roomSnapshot(canonical);
+    canonicalSnapshot.room!.displayName = "letagents";
+    const bridge = harness.windowBridge as { letagentsDesktop: { room: {
+      getSnapshot: (identifier: string | null) => Promise<DesktopRoomSnapshot>;
+    } } };
+    bridge.letagentsDesktop.room.getSnapshot = async (identifier) => {
+      harness.getSnapshotRequests.push(identifier);
+      if (identifier === "sky-lake") {
+        const missing = nonReadySnapshot(identifier, "unavailable");
+        missing.access.httpStatus = 404;
+        return missing;
+      }
+      assert.equal(identifier, canonical, "must not fall back to another workspace room");
+      return canonicalSnapshot;
+    };
+    await withDesktopBridge(harness.windowBridge, () => harness.state.refresh());
+    assert.deepEqual(harness.getSnapshotRequests, ["sky-lake", canonical]);
+    assert.equal(harness.rootRoomSnapshot.value?.roomIdentifier, canonical);
+    assert.equal(harness.selectedSnapshot.value?.roomIdentifier, canonical);
+    assert.equal(harness.rootRoomSnapshot.value?.room?.displayName, "letagents");
+  });
+
+  it("reads a folder-derived server room again after the account list answered, instead of staying unavailable", async () => {
+    const id = "local-autodownloader-7d47027e95";
+    const harness = createHarness({ selectedRootRoomIdentifier: id });
+    harness.rootRoomSnapshot.value = null;
+    harness.activeEntry.value = { ...parentEntry(), roomIdentifier: id };
+    harness.nextAccountRooms = [accountRoomEntry(id, { displayName: "fern-river" })];
+    const bridge = harness.windowBridge as { letagentsDesktop: { room: {
+      getSnapshot: (identifier: string | null) => Promise<DesktopRoomSnapshot>;
+    } } };
+    bridge.letagentsDesktop.room.getSnapshot = async (identifier) => {
+      harness.getSnapshotRequests.push(identifier);
+      // The first read ran before the room list answered: no local record, retryable.
+      return harness.getSnapshotRequests.length === 1 ? nonReadySnapshot(identifier!, "unavailable") : roomSnapshot(id);
+    };
+    await withDesktopBridge(harness.windowBridge, () => harness.state.refresh());
+    assert.deepEqual(harness.getSnapshotRequests.slice(0, 2), [id, id]);
+    assert.equal(harness.rootRoomSnapshot.value?.access.status, "ready");
+  });
+
+  it("reads a root room that waits for the room list again when a list answer arrives, once", async () => {
+    const id = "local-autodownloader-7d47027e95";
+    const harness = createHarness({ selectedRootRoomIdentifier: id });
+    harness.activeEntry.value = { ...parentEntry(), roomIdentifier: id };
+    const waiting = nonReadySnapshot(id, "unavailable");
+    waiting.access.message = SERVER_LIST_PENDING_MESSAGE;
+    harness.rootRoomSnapshot.value = waiting;
+    harness.nextAccountRooms = [accountRoomEntry(id, { displayName: "fern-river" })];
+    const bridge = harness.windowBridge as { letagentsDesktop: { room: {
+      getSnapshot: (identifier: string | null) => Promise<DesktopRoomSnapshot>;
+    } } };
+    let online = false;
+    bridge.letagentsDesktop.room.getSnapshot = async (identifier) => {
+      harness.getSnapshotRequests.push(identifier);
+      if (online) return roomSnapshot(id);
+      const again = nonReadySnapshot(identifier!, "unavailable");
+      again.access.message = SERVER_LIST_PENDING_MESSAGE;
+      return again;
+    };
+    await withDesktopBridge(harness.windowBridge, async () => {
+      // Offline: the answer holds only this device's rooms, so nothing is read again, tick after tick.
+      harness.nextAccountRooms = [accountRoomEntry("local_5c489963", { source: "local" })];
+      for (let tick = 0; tick < 3; tick += 1) await harness.state.refreshAccountRooms();
+      assert.equal(harness.getSnapshotRequests.length, 0);
+      assert.equal(harness.listAccountRoomsCalls.length, 3, "one list call per tick, no full refresh");
+      // The network is back and the list answers: the waiting room is read again.
+      online = true;
+      harness.nextAccountRooms = [accountRoomEntry(id, { displayName: "fern-river" })];
+      await harness.state.refreshAccountRooms();
+      const reads = harness.getSnapshotRequests.filter((request) => request === id).length;
+      assert.ok(reads >= 1);
+      assert.equal(harness.rootRoomSnapshot.value?.access.status, "ready");
+      // The room is ready now: the next list answer reads nothing.
+      const before = harness.getSnapshotRequests.length;
+      await harness.state.refreshAccountRooms();
+      assert.equal(harness.getSnapshotRequests.length, before);
+    });
+  });
+
+  it("opens the room without waiting for a slow folder Git status, and applies the status when it comes", async () => {
+    // A cold Git read of a repository with hundreds of worktrees took over 15 s.
+    // The room had arrived in a second, but the first load waited for both and
+    // timed out as "This room didn't load".
+    const harness = createHarness({ selectedRootRoomIdentifier: "room_parent", snapshotTimeoutMs: 4_000 });
+    harness.rootRoomSnapshot.value = null;
+    harness.activeEntry.value = parentEntry();
+    let answerStatus: (status: RepoStatus) => void = () => undefined;
+    const bridge = harness.windowBridge as { letagentsDesktop: { repos: { getStatus: () => Promise<RepoStatus> } } };
+    bridge.letagentsDesktop.repos.getStatus = () => new Promise((resolve) => { answerStatus = resolve; });
+
+    await withDesktopBridge(harness.windowBridge, async () => {
+      const started = Date.now();
+      await harness.state.refresh();
+      assert.ok(Date.now() - started < 2_500, "the room waits one short grace for Git, not one per caller");
+      assert.ok(harness.rootRoomSnapshot.value, "the root room loaded");
+      assert.equal(harness.selectedSnapshot.value?.access.status, "ready", "the room shows, not an error");
+      assert.equal(harness.repoStatus.value, null, "no folder details yet");
+      answerStatus({ ...repoStatusFixture(), branch: "late-branch" });
+      await flushAsync();
+    });
+    assert.equal(harness.repoStatus.value?.branch, "late-branch", "the late Git status is applied to the same room");
+  });
+
+  it("keeps live tasks, reasoning and artifacts when a board action refreshes the root room", async () => {
+    const harness = createHarness();
+    harness.activeEntry.value = parentEntry();
+    harness.rootRoomSnapshot.value = roomSnapshot("room_parent", {
+      tasks: [
+        { ...taskSummary("task_1"), status: "merged" },
+        { ...taskSummary("task_2"), status: "in_progress" },
+      ],
+    });
+
+    await withDesktopBridge(harness.windowBridge, async () => {
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      harness.getSnapshotRequests.length = 0;
+      harness.metadataRefreshCalls.length = 0;
+      harness.nextArtifacts = [sharedArtifact("artifact:pr:1")];
+      harness.state.handleRoomStreamEvent({
+        type: "task_update",
+        roomIdentifier: "room_parent",
+        task: { ...taskSummary("task_2"), status: "merged" },
+      });
+      harness.state.handleRoomStreamEvent({
+        type: "reasoning_update",
+        roomIdentifier: "room_parent",
+        session: reasoningSession("reason_live"),
+      });
+      harness.state.handleRoomStreamEvent({
+        type: "artifact_update",
+        roomIdentifier: "room_parent",
+        artifact: sharedArtifact("artifact:pr:1"),
+      });
+      await flushAsync();
+      // Board "Mark Done" hands back the saved task, then asks for a refresh.
+      harness.state.upsertSelectedTask({ ...taskSummary("task_1"), status: "done" });
+      harness.state.handleRefreshRoom();
+      await flushAsync();
+    });
+
+    const selected = harness.selectedSnapshot.value;
+    assert.deepEqual(selected?.tasks.map((task) => `${task.id}:${task.status}`), ["task_1:done", "task_2:merged"]);
+    assert.deepEqual(selected?.reasoningSessions.map((session) => session.id), ["reason_live"]);
+    assert.deepEqual(selected?.roomArtifacts.map((artifact) => artifact.identityKey), ["artifact:pr:1"]);
+    // The full server read owns the refresh; the root copy is left as it was.
+    assert.deepEqual(harness.metadataRefreshCalls, [0]);
+    assert.deepEqual(harness.rootRoomSnapshot.value?.tasks.map((task) => task.status), ["merged", "in_progress"]);
+  });
+
+  it("still reloads a focus room's own snapshot when it is refreshed", async () => {
+    const harness = createHarness();
+    harness.selectedSnapshot.value = focusSnapshot([]);
+
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.state.handleRefreshRoom();
+      await flushAsync();
+    });
+
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_a"]);
+    assert.deepEqual(harness.metadataRefreshCalls, [0]);
   });
 });
 
@@ -1668,12 +1938,16 @@ function deferred<T>(): {
 }
 
 function parentEntry(): RoomEntry {
+  return parentEntryFor("room_parent", "Parent Room");
+}
+
+function parentEntryFor(roomIdentifier: string, title = roomIdentifier): RoomEntry {
   return {
-    id: "room:parent:room_parent",
+    id: `room:parent:${roomIdentifier}`,
     type: "room",
     kind: "parent",
-    roomIdentifier: "room_parent",
-    title: "Parent Room",
+    roomIdentifier,
+    title,
     meta: "Room",
     sectionLabel: "Room",
     headline: "Parent Room",
@@ -1940,3 +2214,1373 @@ function canceledOpenRoom(): DesktopRepoRoomSelection {
     warning: null,
   };
 }
+
+
+type SimulatedHandshake = "gap" | "clean" | "timeout";
+
+/**
+ * Drives the data layer the way the app does: App watchers start the stream
+ * for the selected room and reload the selection when the entry changes. The
+ * fake main process sends the frames in the order measured in the real app
+ * (transport open; verified gap with a repair token; verified gap:false) and
+ * resolves startStream only after them. Starting another room stops the old
+ * stream and releases its waiters, as `stopActiveRoomStream` does.
+ */
+function createSwitchSimulation(options: {
+  handshake: SimulatedHandshake;
+  coldStart?: { storedEntry: RoomEntry };
+}) {
+  const timeline: string[] = [];
+  let mainStream: { room: string; ready: Promise<void>; release: () => void } | null = null;
+  let repairTokens = 100;
+  let restoredEntry = false;
+  const current = { harness: null as ReturnType<typeof createHarness> | null };
+  const emit = (event: Parameters<ReturnType<typeof useDesktopAppData>["handleRoomStreamEvent"]>[0]) => {
+    current.harness!.state.handleRoomStreamEvent(event);
+  };
+  const harness = createHarness({
+    currentParentRoom: () => parentEntryFor(current.harness?.rootRoomSnapshot.value?.roomIdentifier || "room_parent"),
+    reconcileActiveEntry: () => {
+      if (!options.coldStart || restoredEntry) return;
+      restoredEntry = true;
+      current.harness!.activeEntry.value = options.coldStart.storedEntry;
+    },
+    syncRoomStream: async (roomIdentifier) => {
+      if (!roomIdentifier) {
+        mainStream?.release();
+        mainStream = null;
+        return;
+      }
+      if (roomIdentifier !== mainStream?.room) {
+        mainStream?.release();
+        const ready = deferred<void>();
+        const stream = { room: roomIdentifier, ready: ready.promise, release: () => ready.resolve() };
+        mainStream = stream;
+        timeline.push(`start:${roomIdentifier}`);
+        void (async () => {
+          await flushAsync();
+          if (mainStream !== stream) return;
+          emit({ type: "open", roomIdentifier, checkpoint: null, gap: false, verified: false });
+          await flushAsync();
+          if (mainStream !== stream) return;
+          if (options.handshake === "gap") {
+            const token = ++repairTokens;
+            timeline.push(`gap:${roomIdentifier}:${token}`);
+            emit({ type: "open", roomIdentifier, checkpoint: null, gap: true, verified: true, deliveryRepairToken: token });
+            emit({ type: "open", roomIdentifier, checkpoint: null, gap: false, verified: true, deliveryRepairToken: undefined });
+          } else if (options.handshake === "clean") {
+            emit({ type: "open", roomIdentifier, checkpoint: null, gap: false, verified: true });
+          } else {
+            emit({ type: "open", roomIdentifier, checkpoint: null, gap: true, verified: false });
+          }
+          timeline.push(`ready:${roomIdentifier}`);
+          stream.release();
+        })();
+      }
+      await mainStream.ready;
+    },
+  });
+  current.harness = harness;
+  const bridge = harness.windowBridge as { letagentsDesktop: { room: {
+    getSnapshot: (identifier: string | null, snapshotOptions?: unknown) => Promise<DesktopRoomSnapshot>;
+  } } };
+  const simulation = {
+    harness,
+    timeline,
+    emit,
+    /** Replaces the default read; the default answers after one task. */
+    read: null as null | ((roomIdentifier: string) => Promise<DesktopRoomSnapshot>),
+    async settle(): Promise<void> {
+      for (let index = 0; index < 30; index += 1) await flushAsync();
+    },
+    snapshotRequests(roomIdentifier: string): number {
+      return harness.getSnapshotRequests.filter((identifier) => identifier === roomIdentifier).length;
+    },
+    /** Stops the watchers and the pending repair retries, so a failed test cannot keep the process alive. */
+    dispose(): void {
+      scope.stop();
+      harness.state.invalidateSession();
+    },
+  };
+  bridge.letagentsDesktop.room.getSnapshot = async (identifier, snapshotOptions) => {
+    const roomIdentifier = identifier || "room_parent";
+    harness.getSnapshotRequests.push(identifier);
+    harness.getSnapshotOptions.push(snapshotOptions);
+    timeline.push(`read:${roomIdentifier}`);
+    if (simulation.read) return simulation.read(roomIdentifier);
+    await flushAsync();
+    return simulatedSnapshot(roomIdentifier);
+  };
+  const repairStreamDelivery = (harness.windowBridge as { letagentsDesktop: { room: {
+    repairStreamDelivery?: (roomIdentifier: string, repair: DesktopRoomDeliveryRepair) => Promise<void>;
+  } } }).letagentsDesktop.room;
+  const descriptor = Object.getOwnPropertyDescriptor(repairStreamDelivery, "repairStreamDelivery");
+  Object.defineProperty(repairStreamDelivery, "repairStreamDelivery", {
+    configurable: true,
+    get() {
+      const repair = descriptor?.get?.call(repairStreamDelivery);
+      return repair && (async (roomIdentifier: string, value: DesktopRoomDeliveryRepair) => {
+        timeline.push(`ack:${roomIdentifier}:${value.token}`);
+        return repair(roomIdentifier, value);
+      });
+    },
+  });
+
+  if (options.coldStart) {
+    harness.rootRoomSnapshot.value = null;
+    harness.selectedSnapshot.value = null;
+  } else {
+    harness.rootRoomSnapshot.value = simulatedSnapshot("room_parent");
+    harness.selectedSnapshot.value = simulatedSnapshot("room_parent");
+  }
+  harness.activeEntry.value = parentEntry();
+
+  const scope = effectScope();
+  scope.run(() => {
+    const selectedRoomIdentifier = computed(() => {
+      const snapshot = harness.selectedSnapshot.value;
+      if (!snapshot || snapshot.access.status !== "ready") return null;
+      return snapshot.room?.identifier || snapshot.roomIdentifier || null;
+    });
+    watch(selectedRoomIdentifier, (roomIdentifier) => {
+      void harness.state.syncSelectedRoomStream(roomIdentifier).catch(() => undefined);
+    });
+    watch(() => harness.selectedSnapshot.value?.messages.at(-1)?.id || null, () => {
+      if (selectedRoomIdentifier.value) {
+        void harness.state.syncSelectedRoomStream(selectedRoomIdentifier.value).catch(() => undefined);
+      }
+    });
+    watch(harness.activeEntry, (next, previous) => {
+      if (!harness.rootRoomSnapshot.value || next.id === previous?.id) return;
+      void harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value).catch(() => undefined);
+    });
+  });
+
+  return simulation;
+}
+
+/** Starts the simulation in room_parent with its stream connected and its reads forgotten. */
+async function connectedSwitchSimulation(handshake: SimulatedHandshake) {
+  const simulation = createSwitchSimulation({ handshake });
+  await withDesktopBridge(simulation.harness.windowBridge, async () => {
+    await simulation.harness.state.syncSelectedRoomStream("room_parent");
+    await simulation.settle();
+  });
+  simulation.harness.getSnapshotRequests.length = 0;
+  simulation.harness.getSnapshotOptions.length = 0;
+  simulation.harness.deliveryRepairs.length = 0;
+  simulation.timeline.length = 0;
+  return simulation;
+}
+
+function simulatedSnapshot(roomIdentifier: string): DesktopRoomSnapshot {
+  if (roomIdentifier.startsWith("focus_")) {
+    return roomSnapshot(roomIdentifier, {
+      kind: "focus",
+      parentRoomId: "room_parent",
+      messages: [roomMessage(`msg_${roomIdentifier}`, roomIdentifier)],
+    });
+  }
+  return roomSnapshot(roomIdentifier, {
+    focusRooms: roomIdentifier === "room_parent"
+      ? [focusRoomInfo("focus_a", "Focus A"), focusRoomInfo("focus_b", "Focus B")]
+      : [],
+    messages: [roomMessage(`msg_${roomIdentifier}`, roomIdentifier)],
+  });
+}
+
+function acks(harness: ReturnType<typeof createHarness>): string[] {
+  return harness.deliveryRepairs.map(({ roomIdentifier, repair }) => `${roomIdentifier}:${repair.token}`);
+}
+
+describe("useDesktopAppData snapshot reads per room switch", () => {
+  it("reads a switched-to focus room once in the measured handshake order and acknowledges its gap", async () => {
+    const simulation = await connectedSwitchSimulation("gap");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = focusEntry("focus_b", "Focus B");
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_b"]);
+    assert.deepEqual(simulation.timeline, [
+      "start:focus_b", "gap:focus_b:102", "ready:focus_b", "read:focus_b", "ack:focus_b:102",
+    ]);
+    assert.equal(harness.selectedSnapshot.value?.roomIdentifier, "focus_b");
+  });
+
+  it("reads a switched-to focus room once when the stream connects without a gap", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = focusEntry("focus_b", "Focus B");
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_b"]);
+    assert.deepEqual(acks(harness), []);
+  });
+
+  it("starts a parent room read at the click, before its stream is ready, and reads once without a gap", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = parentEntryFor("room_b");
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(harness.getSnapshotRequests, ["room_b"]);
+    assert.ok(simulation.timeline.indexOf("read:room_b") < simulation.timeline.indexOf("start:room_b"));
+    assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_room_b"]);
+  });
+
+  it("closes a parent room's connect gap with one read that starts after the gap, keeping the early read", async () => {
+    const simulation = await connectedSwitchSimulation("gap");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = parentEntryFor("room_b");
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    // The first read starts at the click; the gap's token can only be closed
+    // by a read that starts after it (see the PR: the data to prove an early
+    // read covers non-message sources does not exist yet).
+    assert.equal(simulation.timeline[0], "read:room_b");
+    assert.deepEqual(harness.getSnapshotRequests, ["room_b", "room_b"]);
+    assert.deepEqual(acks(harness), ["room_b:102"]);
+    const gapAt = simulation.timeline.indexOf("gap:room_b:102");
+    assert.ok(simulation.timeline.lastIndexOf("read:room_b") > gapAt);
+  });
+
+  for (const handshake of ["gap", "clean"] as const) {
+    const label = handshake === "gap" ? "with a connect gap" : "without a connect gap";
+
+    it(`reads the stored root once and the active parent room once per gap at cold start ${label}`, async () => {
+      const simulation = createSwitchSimulation({ handshake, coldStart: { storedEntry: parentEntryFor("room_b") } });
+      const { harness } = simulation;
+      await withDesktopBridge(harness.windowBridge, async () => {
+        await harness.state.refresh();
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.equal(simulation.snapshotRequests("room_parent"), 1);
+      assert.equal(simulation.snapshotRequests("room_b"), handshake === "gap" ? 2 : 1);
+      assert.equal(harness.selectedSnapshot.value?.roomIdentifier, "room_b");
+    });
+
+    it(`reads the parent and a stored focus room once each at cold start ${label}`, async () => {
+      const simulation = createSwitchSimulation({ handshake, coldStart: { storedEntry: focusEntry("focus_a", "Focus A") } });
+      const { harness } = simulation;
+      await withDesktopBridge(harness.windowBridge, async () => {
+        await harness.state.refresh();
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(harness.getSnapshotRequests, ["room_parent", "focus_a"]);
+      assert.equal(harness.selectedSnapshot.value?.roomIdentifier, "focus_a");
+      assert.deepEqual(acks(harness), handshake === "gap" ? ["room_parent:101", "focus_a:102"] : []);
+    });
+
+    it(`reads the room once at cold start when root and active room are the same ${label}`, async () => {
+      const simulation = createSwitchSimulation({ handshake, coldStart: { storedEntry: parentEntry() } });
+      const { harness } = simulation;
+      await withDesktopBridge(harness.windowBridge, async () => {
+        await harness.state.refresh();
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(harness.getSnapshotRequests, ["room_parent"]);
+      assert.deepEqual(acks(harness), handshake === "gap" ? ["room_parent:101"] : []);
+    });
+  }
+
+  it("does not reuse a read that started before a newer barrier for the same room", async () => {
+    const harness = createHarness();
+    harness.selectedSnapshot.value = null;
+    const firstRead = deferred<DesktopRoomSnapshot>();
+    harness.nextSelectedSnapshot = firstRead.promise;
+
+    await withDesktopBridge(harness.windowBridge, async () => {
+      const first = harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      await flushAsync();
+      assert.deepEqual(harness.getSnapshotRequests, ["focus_a"]);
+
+      harness.nextSelectedSnapshot = Promise.resolve(roomSnapshot("focus_a", {
+        kind: "focus", parentRoomId: "room_parent", tasks: [taskSummary("task_fresh")],
+      }));
+      const second = harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      await second;
+      firstRead.resolve(focusSnapshot());
+      await first;
+    });
+
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_a", "focus_a"]);
+    assert.deepEqual(harness.selectedSnapshot.value?.tasks.map((task) => task.id), ["task_fresh"]);
+  });
+
+  it("does not acknowledge a focus room gap reported after its read started; reads again for it", async () => {
+    // A clean connect, so no other recovery read hides an early acknowledgement.
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    const firstRead = deferred<DesktopRoomSnapshot>();
+    simulation.read = () => firstRead.promise;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = focusEntry("focus_b", "Focus B");
+      await simulation.settle();
+      assert.deepEqual(harness.getSnapshotRequests, ["focus_b"]);
+
+      // The connection drops and returns during the read; the server reports a new gap.
+      simulation.emit({ type: "open", roomIdentifier: "focus_b", checkpoint: null, gap: false, verified: false });
+      simulation.emit({ type: "open", roomIdentifier: "focus_b", checkpoint: null, gap: true, verified: true, deliveryRepairToken: 999 });
+      simulation.timeline.push("reconnect-gap:999");
+      simulation.read = null;
+      firstRead.resolve(simulatedSnapshot("focus_b"));
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(acks(harness), ["focus_b:999"]);
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_b", "focus_b"]);
+    assert.ok(simulation.timeline.lastIndexOf("read:focus_b") > simulation.timeline.indexOf("reconnect-gap:999"));
+  });
+
+  it("does not acknowledge a parent room gap reported after its read started; reads again for it", async () => {
+    const simulation = await connectedSwitchSimulation("gap");
+    const { harness } = simulation;
+    const pendingReads: Array<ReturnType<typeof deferred<DesktopRoomSnapshot>>> = [];
+    simulation.read = () => {
+      const read = deferred<DesktopRoomSnapshot>();
+      pendingReads.push(read);
+      return read.promise;
+    };
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = parentEntryFor("room_b");
+      await simulation.settle();
+
+      simulation.emit({ type: "open", roomIdentifier: "room_b", checkpoint: null, gap: false, verified: false });
+      simulation.emit({ type: "open", roomIdentifier: "room_b", checkpoint: null, gap: true, verified: true, deliveryRepairToken: 999 });
+      simulation.timeline.push("reconnect-gap:999");
+      simulation.read = null;
+      for (const read of pendingReads) read.resolve(simulatedSnapshot("room_b"));
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(acks(harness), ["room_b:999"]);
+    const ackAt = simulation.timeline.indexOf("ack:room_b:999");
+    const reconnectAt = simulation.timeline.indexOf("reconnect-gap:999");
+    assert.ok(simulation.timeline.slice(reconnectAt, ackAt).includes("read:room_b"));
+    assert.equal(harness.selectedSnapshot.value?.roomIdentifier, "room_b");
+  });
+
+  it("switching X -> Y -> X never acknowledges the new X stream's gap from a read that started before it", async () => {
+    const simulation = await connectedSwitchSimulation("gap");
+    const { harness } = simulation;
+    const firstX = deferred<DesktopRoomSnapshot>();
+    let xReads = 0;
+    simulation.read = async (roomIdentifier) => {
+      if (roomIdentifier === "room_x" && ++xReads === 1) return firstX.promise;
+      await flushAsync();
+      return simulatedSnapshot(roomIdentifier);
+    };
+    await withDesktopBridge(harness.windowBridge, async () => {
+      const calls = [];
+      harness.activeEntry.value = parentEntryFor("room_x");
+      calls.push(harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value));
+      calls.push(harness.state.syncSelectedRoomStream("room_x"));
+      harness.activeEntry.value = parentEntryFor("room_y");
+      calls.push(harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value));
+      calls.push(harness.state.syncSelectedRoomStream("room_y"));
+      harness.activeEntry.value = parentEntryFor("room_x");
+      calls.push(harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value));
+      calls.push(harness.state.syncSelectedRoomStream("room_x"));
+      await simulation.settle();
+      firstX.resolve(simulatedSnapshot("room_x"));
+      await Promise.allSettled(calls);
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.equal(harness.selectedSnapshot.value?.roomIdentifier, "room_x");
+    for (const ack of acks(harness)) {
+      const [room, token] = ack.split(":");
+      const gapAt = simulation.timeline.indexOf(`gap:${room}:${token}`);
+      const ackAt = simulation.timeline.indexOf(`ack:${room}:${token}`);
+      assert.ok(
+        simulation.timeline.slice(gapAt, ackAt).includes(`read:${room}`),
+        `${ack} must come from a read that started after its gap`,
+      );
+    }
+    assert.deepEqual(acks(harness).filter((ack) => ack.startsWith("room_x:")).length, 1);
+  });
+
+  it("recovers a cold-start parent room whose first read fails when its stream reports a gap", async () => {
+    const simulation = createSwitchSimulation({ handshake: "gap", coldStart: { storedEntry: parentEntryFor("room_b") } });
+    const { harness } = simulation;
+    let failed = false;
+    simulation.read = async (roomIdentifier) => {
+      await flushAsync();
+      if (roomIdentifier === "room_b" && !failed) {
+        failed = true;
+        throw new Error("network down");
+      }
+      return simulatedSnapshot(roomIdentifier);
+    };
+    await withDesktopBridge(harness.windowBridge, async () => {
+      await harness.state.refresh().catch(() => undefined);
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.equal(harness.selectedSnapshot.value?.roomIdentifier, "room_b");
+    assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_room_b"]);
+    assert.equal(harness.state.selectedSnapshotLoading.value, false);
+  });
+
+  it("reads a focus room again and acknowledges its gap when the first barrier read fails", async () => {
+    const simulation = await connectedSwitchSimulation("gap");
+    const { harness } = simulation;
+    let reads = 0;
+    simulation.read = async (roomIdentifier) => {
+      reads += 1;
+      await flushAsync();
+      if (roomIdentifier === "focus_b" && reads === 1) throw new Error("focus_b snapshot timed out");
+      return simulatedSnapshot(roomIdentifier);
+    };
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = focusEntry("focus_b", "Focus B");
+      await simulation.settle();
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_b", "focus_b"]);
+    assert.deepEqual(acks(harness), ["focus_b:102"]);
+    assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_focus_b"]);
+    assert.equal(harness.state.selectedSnapshotLoading.value, false);
+  });
+
+  it("reads the root room again and acknowledges its gap when the cold-start root read fails", async () => {
+    const simulation = createSwitchSimulation({ handshake: "gap", coldStart: { storedEntry: parentEntry() } });
+    const { harness } = simulation;
+    let reads = 0;
+    simulation.read = async (roomIdentifier) => {
+      reads += 1;
+      await flushAsync();
+      if (reads === 1) throw new Error("root snapshot timed out");
+      return simulatedSnapshot(roomIdentifier);
+    };
+    await withDesktopBridge(harness.windowBridge, async () => {
+      await assert.rejects(harness.state.refresh(), /timed out/);
+      await simulation.settle();
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(harness.getSnapshotRequests, ["room_parent", "room_parent"]);
+    assert.deepEqual(acks(harness), ["room_parent:101"]);
+    assert.equal(harness.selectedSnapshot.value?.roomIdentifier, "room_parent");
+  });
+
+  // Stream events and gap reads change only the room on screen. The root copy
+  // keeps the board of its last full read. Until 2026-11 a full reload every
+  // 15 seconds (an accident of the stream's keep-alive) hid that difference.
+  describe("the main room on screen against its kept copy", () => {
+    const withTask = (roomIdentifier: string, status: string): DesktopRoomSnapshot => ({
+      ...simulatedSnapshot(roomIdentifier),
+      tasks: [{ ...taskSummary("task_1"), status }],
+    } as DesktopRoomSnapshot);
+    const shownTasks = (harness: ReturnType<typeof createHarness>) =>
+      harness.selectedSnapshot.value?.tasks.map((task) => `${task.id}:${task.status}`);
+    const settingsEntry = {
+      id: "settings", type: "system", title: "Settings", description: "", sectionLabel: "",
+    } as unknown as SidebarEntry;
+    const taskDone = { type: "task_update", roomIdentifier: "room_parent", task: { ...taskSummary("task_1"), status: "done" } } as const;
+
+    /** room_parent on screen, its stream connected and its first read done, with the task in progress. */
+    async function mainRoomWithTaskInProgress() {
+      const simulation = createSwitchSimulation({ handshake: "gap" });
+      const { harness } = simulation;
+      harness.rootRoomSnapshot.value = withTask("room_parent", "in_progress");
+      harness.selectedSnapshot.value = withTask("room_parent", "in_progress");
+      let server = "in_progress";
+      simulation.read = async (roomIdentifier) => {
+        await flushAsync();
+        return roomIdentifier === "room_parent" ? withTask("room_parent", server) : simulatedSnapshot(roomIdentifier);
+      };
+      await withDesktopBridge(harness.windowBridge, async () => {
+        await harness.state.syncSelectedRoomStream("room_parent");
+        await simulation.settle();
+      });
+      harness.getSnapshotRequests.length = 0;
+      harness.getSnapshotOptions.length = 0;
+      return { simulation, harness, setServer: (status: string) => { server = status; } };
+    }
+
+    it("keeps what the stream changed across a visit to Settings, with no read", async () => {
+      const { simulation, harness, setServer } = await mainRoomWithTaskInProgress();
+      await withDesktopBridge(harness.windowBridge, async () => {
+        setServer("done");
+        simulation.emit(taskDone);
+        await simulation.settle();
+        assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+        harness.activeEntry.value = settingsEntry;
+        await simulation.settle();
+        assert.deepEqual(shownTasks(harness), ["task_1:done"], "Settings keeps the room as the stream left it");
+        harness.activeEntry.value = parentEntry();
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(shownTasks(harness), ["task_1:done"], "the return shows the room, not its older copy");
+      assert.deepEqual(harness.getSnapshotRequests, [], "the stream kept the room current: nothing is read");
+      assert.equal(harness.state.selectedSnapshotLoading.value, false);
+    });
+
+    it("reads the whole room once on the return from a focus room, because the copy is older than the stream", async () => {
+      const { simulation, harness, setServer } = await mainRoomWithTaskInProgress();
+      await withDesktopBridge(harness.windowBridge, async () => {
+        setServer("done");
+        simulation.emit(taskDone);
+        await simulation.settle();
+        harness.activeEntry.value = focusEntry("focus_b", "Focus B");
+        await simulation.settle();
+        harness.getSnapshotRequests.length = 0;
+        harness.getSnapshotOptions.length = 0;
+        harness.activeEntry.value = parentEntry();
+        await simulation.settle();
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+      assert.deepEqual(harness.getSnapshotRequests, ["room_parent"], "the new connection asks for one room read");
+      assert.deepEqual(harness.getSnapshotOptions, [undefined],
+        "a full one: nothing read the copy's people, presence or board settings while the focus room was open");
+    });
+
+    it("reads only the stream-fed sources at a later gap of the same stream", async () => {
+      const { simulation, harness } = await mainRoomWithTaskInProgress();
+      await withDesktopBridge(harness.windowBridge, async () => {
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: true, verified: true, deliveryRepairToken: 150 });
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(harness.getSnapshotRequests, ["room_parent"]);
+      assert.deepEqual(harness.getSnapshotOptions, [{ sources: "stream_fed" }]);
+      assert.deepEqual(acks(harness).at(-1), "room_parent:150");
+    });
+
+    it("shows a root that was just read, also over a complete room on screen", async () => {
+      const { simulation, harness, setServer } = await mainRoomWithTaskInProgress();
+      await withDesktopBridge(harness.windowBridge, async () => {
+        // The app reloads (sign-in, manual reload): the root is read again and must win.
+        setServer("done");
+        await harness.state.refresh();
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+      assert.deepEqual(harness.rootRoomSnapshot.value?.tasks.map((task) => task.status), ["done"]);
+    });
+
+    it("shows the copy when the room on screen is not a complete room", async () => {
+      const { simulation, harness } = await mainRoomWithTaskInProgress();
+      await withDesktopBridge(harness.windowBridge, async () => {
+        // A room whose read left sources out cannot stand in for the copy.
+        harness.selectedSnapshot.value = { ...withTask("room_parent", "unknown"), unloadedSources: ["tasks"] } as DesktopRoomSnapshot;
+        harness.activeEntry.value = settingsEntry;
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(shownTasks(harness), ["task_1:in_progress"]);
+      assert.equal(harness.selectedSnapshot.value?.unloadedSources, undefined);
+    });
+  });
+
+  // A read must go on screen together with the stream events it raced: the
+  // events are held back while it runs and applied over it. Until 2026-11 a
+  // full reload every 15 seconds repaired every read that broke this rule.
+  describe("a read goes on screen with the events that arrived while it ran", () => {
+    const withTask = (roomIdentifier: string, status: string): DesktopRoomSnapshot => ({
+      ...simulatedSnapshot(roomIdentifier),
+      tasks: [{ ...taskSummary("task_1"), status }],
+    } as DesktopRoomSnapshot);
+    const shownTasks = (harness: ReturnType<typeof createHarness>) =>
+      harness.selectedSnapshot.value?.tasks.map((task) => `${task.id}:${task.status}`);
+    const taskDone = (roomIdentifier: string) =>
+      ({ type: "task_update", roomIdentifier, task: { ...taskSummary("task_1"), status: "done" } }) as const;
+    const liveMessage = { type: "message", roomIdentifier: "room_parent", message: roomMessage("msg_live", "arrived during the read"), live: true } as const;
+
+    for (const mode of ["at a cold start", "on a reload with the room on screen"] as const) {
+      it(`keeps a task change and a message that arrive during the app's root read, ${mode}`, async () => {
+        const simulation = mode === "at a cold start"
+          ? createSwitchSimulation({ handshake: "gap", coldStart: { storedEntry: parentEntry() } })
+          : await connectedSwitchSimulation("gap");
+        const { harness } = simulation;
+        if (mode !== "at a cold start") {
+          harness.rootRoomSnapshot.value = withTask("room_parent", "in_progress");
+          harness.selectedSnapshot.value = withTask("room_parent", "in_progress");
+        }
+        const read = deferred<DesktopRoomSnapshot>();
+        simulation.read = () => read.promise;
+        await withDesktopBridge(harness.windowBridge, async () => {
+          const refreshing = harness.state.refresh();
+          await simulation.settle();
+          // The server has answered the read's /tasks and /messages. Then the stream delivers both.
+          simulation.emit(taskDone("room_parent"));
+          simulation.emit(liveMessage);
+          await simulation.settle();
+          read.resolve(withTask("room_parent", "in_progress"));
+          await refreshing;
+          await simulation.settle();
+        });
+        simulation.dispose();
+
+        assert.deepEqual(shownTasks(harness), ["task_1:done"], "the held-back change is applied over the read");
+        assert.ok(messageIds(harness.selectedSnapshot.value).includes("msg_live"), "the held-back message is on screen");
+        assert.deepEqual(harness.getSnapshotRequests, ["room_parent"], "one read: the events need no second one");
+      });
+    }
+
+    it("does not put the read of a room switch over the newer read that its connection asked for", async () => {
+      const simulation = await connectedSwitchSimulation("gap");
+      const { harness } = simulation;
+      const reads: Array<ReturnType<typeof deferred<DesktopRoomSnapshot>>> = [];
+      simulation.read = () => { const next = deferred<DesktopRoomSnapshot>(); reads.push(next); return next.promise; };
+      await withDesktopBridge(harness.windowBridge, async () => {
+        harness.activeEntry.value = parentEntryFor("room_b");
+        await simulation.settle();
+        assert.equal(reads.length, 2, "the switch's own read, and the read the new connection asked for");
+        // The connection's read began later and ends first.
+        reads[1]!.resolve(withTask("room_b", "in_progress"));
+        await simulation.settle();
+        simulation.emit(taskDone("room_b"));
+        await simulation.settle();
+        assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+        // The switch's own read began at the click; it ends last, with what the server held then.
+        reads[0]!.resolve(withTask("room_b", "in_progress"));
+        await simulation.settle();
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(shownTasks(harness), ["task_1:done"], "the older read does not go over the newer room");
+      assert.equal(harness.rootRoomSnapshot.value?.roomIdentifier, "room_b", "the room is still the new root");
+      assert.equal(harness.state.selectedSnapshotLoading.value, false);
+    });
+
+    it("shows the read of a room switch when it ends first, and applies the connection's read over it", async () => {
+      const simulation = await connectedSwitchSimulation("gap");
+      const { harness } = simulation;
+      const reads: Array<ReturnType<typeof deferred<DesktopRoomSnapshot>>> = [];
+      simulation.read = () => { const next = deferred<DesktopRoomSnapshot>(); reads.push(next); return next.promise; };
+      await withDesktopBridge(harness.windowBridge, async () => {
+        harness.activeEntry.value = parentEntryFor("room_b");
+        await simulation.settle();
+        reads[0]!.resolve(withTask("room_b", "in_progress"));
+        await simulation.settle();
+        assert.deepEqual(shownTasks(harness), ["task_1:in_progress"]);
+        reads[1]!.resolve(withTask("room_b", "done"));
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+      assert.deepEqual(acks(harness), ["room_b:102"]);
+    });
+
+    it("reads the whole room for an explicit refresh through the stream, and applies what arrived meanwhile", async () => {
+      const simulation = await connectedSwitchSimulation("gap");
+      const { harness } = simulation;
+      harness.selectedSnapshot.value = withTask("room_parent", "in_progress");
+      const read = deferred<DesktopRoomSnapshot>();
+      simulation.read = () => read.promise;
+      let handled: boolean | null = null;
+      await withDesktopBridge(harness.windowBridge, async () => {
+        const reading = harness.state.readSelectedRoomThroughStream("room_parent").then((value) => { handled = value; });
+        await simulation.settle();
+        assert.deepEqual(harness.getSnapshotRequests, ["room_parent"]);
+        assert.deepEqual(harness.getSnapshotOptions, [undefined], "an explicit refresh reads every source");
+        // An agent finishes the task while the read runs; the read answers with the older state.
+        simulation.emit(taskDone("room_parent"));
+        await simulation.settle();
+        read.resolve(withTask("room_parent", "in_progress"));
+        await reading;
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.equal(handled, true);
+      assert.deepEqual(shownTasks(harness), ["task_1:done"], "the last event of the task is not lost under the read");
+      assert.deepEqual(harness.rootRoomSnapshot.value?.tasks.map((task) => task.status), ["in_progress"],
+        "the kept copy takes the read, as the explicit refresh always renewed it");
+      assert.deepEqual(harness.getSnapshotRequests, ["room_parent"]);
+    });
+
+    it("queues an explicit refresh behind a read that already holds the events back, as one full read", async () => {
+      const simulation = await connectedSwitchSimulation("gap");
+      const { harness } = simulation;
+      const reads: Array<ReturnType<typeof deferred<DesktopRoomSnapshot>>> = [];
+      simulation.read = () => { const next = deferred<DesktopRoomSnapshot>(); reads.push(next); return next.promise; };
+      await withDesktopBridge(harness.windowBridge, async () => {
+        // A gap read is in flight (it would read only the stream-fed sources).
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: true, verified: true, deliveryRepairToken: 300 });
+        await simulation.settle();
+        assert.equal(reads.length, 1);
+        // The person asks for a refresh twice while it runs: both are one read, after the gap read.
+        assert.equal(await harness.state.readSelectedRoomThroughStream("room_parent"), true);
+        assert.equal(await harness.state.readSelectedRoomThroughStream("room_parent"), true);
+        assert.equal(reads.length, 1, "no second read beside the one in flight");
+        reads[0]!.resolve({ ...withTask("room_parent", "in_progress"), unloadedSources: ["focusRooms", "participants", "presence", "activityHistory", "boardSettings"] } as DesktopRoomSnapshot);
+        await simulation.settle();
+        assert.equal(reads.length, 2, "the refresh follows the gap read");
+        reads[1]!.resolve(withTask("room_parent", "done"));
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(harness.getSnapshotOptions.slice(-2), [{ sources: "stream_fed" }, undefined]);
+      assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+      assert.equal(reads.length, 2);
+    });
+
+    it("closes a repair token that arrived during an explicit refresh with one more read", async () => {
+      const simulation = await connectedSwitchSimulation("gap");
+      const { harness } = simulation;
+      harness.selectedSnapshot.value = withTask("room_parent", "in_progress");
+      const reads: Array<ReturnType<typeof deferred<DesktopRoomSnapshot>>> = [];
+      simulation.read = () => { const next = deferred<DesktopRoomSnapshot>(); reads.push(next); return next.promise; };
+      await withDesktopBridge(harness.windowBridge, async () => {
+        // The person moves a card: the refresh reads the room, with no repair owed.
+        const refreshing = harness.state.readSelectedRoomThroughStream("room_parent");
+        await simulation.settle();
+        assert.equal(reads.length, 1);
+        // The connection drops and returns with no cursor to continue from: the main process asks for a room read.
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: false, verified: false });
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: true, verified: true, deliveryRepairToken: 500 });
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: false, verified: true });
+        await simulation.settle();
+        // The refresh read began before that connection, so it cannot answer for it.
+        reads[0]!.resolve(withTask("room_parent", "in_progress"));
+        await refreshing;
+        await simulation.settle();
+        assert.equal(reads.length, 2, "the token that arrived during the read gets a read of its own");
+        reads[1]!.resolve(withTask("room_parent", "done"));
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+      assert.deepEqual(acks(harness), ["room_parent:500"]);
+      assert.equal(reads.length, 2);
+    });
+
+    it("starts one read, not two, when a refresh is queued and a repair token arrives during the same read", async () => {
+      const simulation = await connectedSwitchSimulation("gap");
+      const { harness } = simulation;
+      harness.selectedSnapshot.value = withTask("room_parent", "in_progress");
+      const reads: Array<ReturnType<typeof deferred<DesktopRoomSnapshot>>> = [];
+      simulation.read = () => { const next = deferred<DesktopRoomSnapshot>(); reads.push(next); return next.promise; };
+      await withDesktopBridge(harness.windowBridge, async () => {
+        const refreshing = harness.state.readSelectedRoomThroughStream("room_parent");
+        await simulation.settle();
+        // While that read runs: a second refresh is asked for, and a new connection asks for a room read.
+        assert.equal(await harness.state.readSelectedRoomThroughStream("room_parent"), true);
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: true, verified: true, deliveryRepairToken: 600 });
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: false, verified: true });
+        await simulation.settle();
+        reads[0]!.resolve(withTask("room_parent", "in_progress"));
+        await refreshing;
+        await simulation.settle();
+        // The queued refresh is the read that follows. It begins after the token came, so it closes the token too.
+        assert.equal(reads.length, 2, "one read serves the queued refresh and the token");
+        reads[1]!.resolve(withTask("room_parent", "done"));
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.equal(reads.length, 2);
+      assert.deepEqual(harness.getSnapshotOptions.slice(-1), [undefined], "it is the full read that the refresh asked for");
+      assert.deepEqual(acks(harness), ["room_parent:600"]);
+      assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+    });
+
+    it("reads once more after the app's root read when a refresh was asked for while it ran", async () => {
+      const simulation = createSwitchSimulation({ handshake: "gap", coldStart: { storedEntry: parentEntry() } });
+      const { harness } = simulation;
+      const reads: Array<ReturnType<typeof deferred<DesktopRoomSnapshot>>> = [];
+      simulation.read = () => { const next = deferred<DesktopRoomSnapshot>(); reads.push(next); return next.promise; };
+      await withDesktopBridge(harness.windowBridge, async () => {
+        // A room is on screen from an earlier start, and the app reads its root again.
+        harness.rootRoomSnapshot.value = withTask("room_parent", "in_progress");
+        harness.selectedSnapshot.value = withTask("room_parent", "in_progress");
+        const refreshing = harness.state.refresh();
+        await simulation.settle();
+        assert.equal(reads.length, 1);
+        // While the root read holds the events back, a tab asks for fresh data.
+        assert.equal(await harness.state.readSelectedRoomThroughStream("room_parent"), true);
+        assert.equal(reads.length, 1, "queued behind the read in flight");
+        reads[0]!.resolve(withTask("room_parent", "in_progress"));
+        await refreshing;
+        await simulation.settle();
+        assert.equal(reads.length, 2, "the release of the root read starts the queued full read");
+        reads[1]!.resolve(withTask("room_parent", "done"));
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+      assert.deepEqual(harness.getSnapshotOptions.slice(-1), [undefined]);
+    });
+
+    it("asks for a real read of the main room after an action outside the stream, also from Settings", async () => {
+      const settingsEntry = {
+        id: "settings", type: "system", title: "Settings", description: "", sectionLabel: "",
+      } as unknown as SidebarEntry;
+      const simulation = await connectedSwitchSimulation("gap");
+      const { harness } = simulation;
+      await withDesktopBridge(harness.windowBridge, async () => {
+        // The main room is on screen: showing it again reads nothing, so the full refresh is asked for.
+        await harness.state.refreshActiveRoom();
+        assert.deepEqual(harness.metadataRefreshCalls, [0]);
+        // Settings is on screen and the main room is behind it: the same.
+        harness.activeEntry.value = settingsEntry;
+        await simulation.settle();
+        await harness.state.refreshActiveRoom();
+        assert.deepEqual(harness.metadataRefreshCalls, [0, 0]);
+        assert.deepEqual(harness.getSnapshotRequests, [], "the full refresh is the read; this call makes none of its own");
+        // A focus room has a read of its own.
+        harness.activeEntry.value = focusEntry("focus_b", "Focus B");
+        await simulation.settle();
+        harness.getSnapshotRequests.length = 0;
+        await harness.state.refreshActiveRoom();
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(harness.getSnapshotRequests, ["focus_b"]);
+      assert.deepEqual(harness.metadataRefreshCalls, [0, 0]);
+    });
+
+    it("leaves the explicit refresh to its caller when no stream of the room runs", async () => {
+      const harness = createHarness();
+      harness.selectedSnapshot.value = focusSnapshot();
+      await withDesktopBridge(harness.windowBridge, async () => {
+        // No stream was started for this room.
+        assert.equal(await harness.state.readSelectedRoomThroughStream("focus_a"), false);
+        await harness.state.syncSelectedRoomStream("focus_a");
+        assert.equal(await harness.state.readSelectedRoomThroughStream("another_room"), false, "another room than the stream's");
+      });
+      assert.deepEqual(harness.getSnapshotRequests, []);
+    });
+
+    it("closes a repair token that arrived during a gap read with one more read", async () => {
+      const simulation = await connectedSwitchSimulation("gap");
+      const { harness } = simulation;
+      const reads: Array<ReturnType<typeof deferred<DesktopRoomSnapshot>>> = [];
+      simulation.read = () => { const next = deferred<DesktopRoomSnapshot>(); reads.push(next); return next.promise; };
+      await withDesktopBridge(harness.windowBridge, async () => {
+        // A connection starts with no cursor to send: token 200, and its room read begins.
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: true, verified: true, deliveryRepairToken: 200 });
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: false, verified: true });
+        await simulation.settle();
+        // It drops, the task is finished while no connection is up, and the next connection starts.
+        // The main process asks again with a new token: the read in flight began before this connection.
+        simulation.emit({ type: "error", roomIdentifier: "room_parent", message: "Room stream disconnected." });
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: false, verified: false });
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: true, verified: true, deliveryRepairToken: 201 });
+        simulation.emit({ type: "open", roomIdentifier: "room_parent", checkpoint: null, gap: false, verified: true });
+        await simulation.settle();
+        reads[0]!.resolve(withTask("room_parent", "in_progress"));
+        await simulation.settle();
+        assert.equal(reads.length, 2, "the first read cannot close the newer token");
+        reads[1]!.resolve(withTask("room_parent", "done"));
+        await simulation.settle();
+      });
+      simulation.dispose();
+
+      assert.deepEqual(shownTasks(harness), ["task_1:done"]);
+      assert.deepEqual(acks(harness), ["room_parent:201"]);
+    });
+  });
+
+  it("an explicit room refresh never joins a selection read already in flight", async () => {
+    const harness = createHarness();
+    harness.selectedSnapshot.value = focusSnapshot();
+    const firstRead = deferred<DesktopRoomSnapshot>();
+    harness.nextSelectedSnapshot = firstRead.promise;
+
+    await withDesktopBridge(harness.windowBridge, async () => {
+      const first = harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      harness.nextSelectedSnapshot = Promise.resolve(focusSnapshot([roomMessage("msg_new", "after refresh")]));
+      harness.state.handleRefreshRoom();
+      await flushAsync();
+      firstRead.resolve(focusSnapshot());
+      await first.catch(() => undefined);
+      await flushAsync();
+    });
+
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_a", "focus_a"]);
+    assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_new"]);
+  });
+
+  it("reads again after a handshake timeout when the verified boundary arrives during the read", async () => {
+    const simulation = await connectedSwitchSimulation("timeout");
+    const { harness } = simulation;
+    const firstRead = deferred<DesktopRoomSnapshot>();
+    simulation.read = () => firstRead.promise;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = focusEntry("focus_b", "Focus B");
+      await simulation.settle();
+      assert.deepEqual(harness.getSnapshotRequests, ["focus_b"]);
+      simulation.emit({ type: "open", roomIdentifier: "focus_b", checkpoint: null, gap: false, verified: true });
+      simulation.read = null;
+      firstRead.resolve(simulatedSnapshot("focus_b"));
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_b", "focus_b"]);
+  });
+
+  it("still reads again for a real gap after the stream connected", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = parentEntryFor("room_b");
+      await simulation.settle();
+      harness.getSnapshotRequests.length = 0;
+      harness.deliveryRepairs.length = 0;
+
+      simulation.emit({
+        type: "open", roomIdentifier: "room_b", checkpoint: "msg_room_b",
+        gap: true, verified: true, deliveryRepairToken: 7,
+      });
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(harness.getSnapshotRequests, ["room_b"]);
+    assert.deepEqual(acks(harness), ["room_b:7"]);
+  });
+
+  it("removes deleted messages when a live gap returns an authoritative empty snapshot", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = parentEntryFor("room_b");
+      await simulation.settle();
+      assert.ok(harness.selectedSnapshot.value!.messages.length);
+      serveRooms(simulation, { room_b: async () => ({ ...simulatedSnapshot("room_b"), messages: [], threadMessages: [] }) });
+      simulation.emit({ type: "open", roomIdentifier: "room_b", checkpoint: null, gap: true, verified: true, deliveryRepairToken: 101 });
+      await simulation.settle();
+      assert.deepEqual(harness.selectedSnapshot.value!.messages, []);
+    });
+    simulation.dispose();
+  });
+
+  it("refreshes deleted focus-room content without changing the selected root", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      const root = harness.rootRoomSnapshot.value;
+      const selected = harness.selectedRootRoomIdentifier.value;
+      const id = harness.selectedSnapshot.value!.roomIdentifier!;
+      serveRooms(simulation, { [id]: async () => ({ ...simulatedSnapshot(id), messages: [], threadMessages: [] }) });
+      harness.state.handleContentDeleted(id);
+      await simulation.settle();
+      assert.deepEqual(harness.selectedSnapshot.value!.messages, []);
+      assert.equal(harness.rootRoomSnapshot.value?.roomIdentifier, root?.roomIdentifier);
+      assert.equal(harness.selectedRootRoomIdentifier.value, selected);
+    });
+    simulation.dispose();
+  });
+
+  it("drops an open room's content when another client deletes the room", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      const id = harness.selectedSnapshot.value!.roomIdentifier!;
+      const previous = simulatedSnapshot(id);
+      serveRooms(simulation, { [id]: async () => ({ ...previous, messages: [], tasks: [], room: null,
+        access: { ...previous.access, status: "unavailable", code: "ROOM_DELETED", httpStatus: 410 } }) });
+      simulation.emit({ type: "open", roomIdentifier: id, checkpoint: null, gap: true, verified: true, deliveryRepairToken: 102 });
+      await simulation.settle();
+      assert.equal(harness.selectedSnapshot.value!.access.code, "ROOM_DELETED");
+      assert.deepEqual(harness.selectedSnapshot.value!.messages, []);
+      assert.deepEqual(harness.selectedSnapshot.value!.tasks, []);
+    });
+    simulation.dispose();
+  });
+
+  it("still reads again when the stream reconnects after a gap", async () => {
+    const simulation = await connectedSwitchSimulation("gap");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.activeEntry.value = focusEntry("focus_a", "Focus A");
+      await simulation.settle();
+      harness.getSnapshotRequests.length = 0;
+
+      // The transport dropped and came back; the server could not resume it.
+      simulation.emit({ type: "open", roomIdentifier: "focus_a", checkpoint: "msg_focus_a", gap: false, verified: false });
+      simulation.emit({ type: "open", roomIdentifier: "focus_a", checkpoint: "msg_focus_a", gap: true, verified: false });
+      await simulation.settle();
+    });
+    simulation.dispose();
+
+    assert.deepEqual(harness.getSnapshotRequests, ["focus_a"]);
+  });
+});
+
+/**
+ * Opens `entry` the way the app does and returns the selected snapshot as it
+ * stood right after the click, before any IPC answered.
+ */
+async function openRoom(
+  simulation: ReturnType<typeof createSwitchSimulation>,
+  entry: RoomEntry,
+): Promise<{ messages: string[]; loading: boolean }> {
+  const { harness } = simulation;
+  harness.activeEntry.value = entry;
+  // The app's entry watcher makes the same call in this task; it joins this one.
+  void harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value).catch(() => undefined);
+  const atClick = {
+    messages: messageIds(harness.selectedSnapshot.value),
+    loading: harness.state.selectedSnapshotLoading.value,
+  };
+  await simulation.settle();
+  return atClick;
+}
+
+function serveRooms(
+  simulation: ReturnType<typeof createSwitchSimulation>,
+  rooms: Record<string, DesktopRoomSnapshot | (() => Promise<DesktopRoomSnapshot>)>,
+): void {
+  simulation.read = async (roomIdentifier) => {
+    const served = rooms[roomIdentifier];
+    if (typeof served === "function") return served();
+    await flushAsync();
+    return served ?? simulatedSnapshot(roomIdentifier);
+  };
+}
+
+describe("useDesktopAppData return to a room shown earlier", () => {
+  it("paints a parent room's last snapshot at the click and replaces it with the fresh one", async () => {
+    const simulation = await connectedSwitchSimulation("gap");
+    const { harness } = simulation;
+    serveRooms(simulation, {
+      room_b: roomSnapshot("room_b", { messages: [roomMessage("msg_1", "old"), roomMessage("msg_2", "deleted later")] }),
+    });
+    const freshReads: Array<ReturnType<typeof deferred<DesktopRoomSnapshot>>> = [];
+    const fresh = () => roomSnapshot("room_b", { messages: [roomMessage("msg_1", "old"), roomMessage("msg_3", "new")] });
+    try {
+      await withDesktopBridge(harness.windowBridge, async () => {
+        // First visit: unchanged, the room starts empty while it loads.
+        const firstVisit = await openRoom(simulation, parentEntryFor("room_b"));
+        assert.deepEqual(firstVisit, { messages: [], loading: true });
+        assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_1", "msg_2"]);
+        await openRoom(simulation, parentEntry());
+        harness.getSnapshotRequests.length = 0;
+        harness.deliveryRepairs.length = 0;
+        simulation.timeline.length = 0;
+
+        serveRooms(simulation, {
+          room_b: () => {
+            const read = deferred<DesktopRoomSnapshot>();
+            freshReads.push(read);
+            return read.promise;
+          },
+        });
+        const atClick = await openRoom(simulation, parentEntryFor("room_b"));
+        // Painted before any IPC answered; still loading, so nothing acts on it as fresh.
+        assert.deepEqual(atClick, { messages: ["msg_1", "msg_2"], loading: true });
+        assert.ok(freshReads.length >= 1);
+        assert.equal(harness.state.selectedSnapshotLoading.value, true);
+
+        // A live message and an own confirmed send arrive while the reads run.
+        simulation.emit({ type: "message", roomIdentifier: "room_b", message: roomMessage("msg_4", "live"), live: true });
+        harness.state.handleMessageSent(roomMessage("msg_5", "my send"));
+        for (const read of freshReads.splice(0)) read.resolve(fresh());
+        await simulation.settle();
+        for (const read of freshReads.splice(0)) read.resolve(fresh());
+        await simulation.settle();
+      });
+    } finally {
+      // A failed assertion must not leave reads and repair retries running.
+      for (const read of freshReads.splice(0)) read.resolve(fresh());
+      simulation.dispose();
+    }
+
+    // msg_2 came only from the cache and is gone; msg_4 and msg_5 are kept once each.
+    assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_1", "msg_3", "msg_4", "msg_5"]);
+    assert.equal(harness.state.selectedSnapshotLoading.value, false);
+    // The stream handshake is the same as on a first visit: two reads, one
+    // acknowledgement, from a read that started after its gap.
+    assert.equal(simulation.snapshotRequests("room_b"), 2);
+    assert.equal(acks(harness).length, 1);
+    const [room, token] = acks(harness)[0]!.split(":");
+    assert.ok(simulation.timeline.slice(
+      simulation.timeline.indexOf(`gap:${room}:${token}`),
+      simulation.timeline.indexOf(`ack:${room}:${token}`),
+    ).includes("read:room_b"));
+  });
+
+  it("keeps the cached rows when the return read fails, and replaces them on the next fresh read", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    serveRooms(simulation, { room_b: roomSnapshot("room_b", { messages: [roomMessage("msg_1", "old"), roomMessage("msg_2", "gone")] }) });
+    try {
+      await withDesktopBridge(harness.windowBridge, async () => {
+        await openRoom(simulation, parentEntryFor("room_b"));
+        await openRoom(simulation, parentEntry());
+        serveRooms(simulation, { room_b: async () => { throw new Error("room_b snapshot timed out"); } });
+        const atClick = await openRoom(simulation, parentEntryFor("room_b"));
+        assert.deepEqual(atClick.messages, ["msg_1", "msg_2"]);
+        // A passing failure keeps what was shown, as a focus room did before.
+        assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_1", "msg_2"]);
+        assert.equal(harness.state.selectedSnapshotLoading.value, false);
+
+        // The stream's next gap read is fresh: it replaces the cached rows.
+        serveRooms(simulation, { room_b: roomSnapshot("room_b", { messages: [roomMessage("msg_1", "old"), roomMessage("msg_3", "new")] }) });
+        simulation.emit({ type: "open", roomIdentifier: "room_b", checkpoint: null, gap: true, verified: false });
+        await simulation.settle();
+      });
+    } finally {
+      simulation.dispose();
+    }
+
+    assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_1", "msg_3"]);
+  });
+
+  // MorrowStorm's order on 060590354: a read that rejects kept the entry, so it painted again.
+  it("does not paint a parent room from the cache again after its fresh read rejected", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    try {
+      await withDesktopBridge(harness.windowBridge, async () => {
+        await openRoom(simulation, parentEntryFor("room_b"));
+        await openRoom(simulation, parentEntry());
+        serveRooms(simulation, { room_b: async () => { throw new Error("room_b snapshot timed out"); } });
+        assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, ["msg_room_b"]);
+        assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_room_b"], "the rows on screen stay");
+        await openRoom(simulation, parentEntry());
+        // The first-visit path runs: an empty room while it loads.
+        assert.deepEqual(await openRoom(simulation, parentEntryFor("room_b")), { messages: [], loading: true });
+        serveRooms(simulation, {});
+        await openRoom(simulation, parentEntry());
+        await openRoom(simulation, parentEntryFor("room_b"));
+        await openRoom(simulation, parentEntry());
+        // Not blocked: a ready read adds the room again.
+        assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, ["msg_room_b"]);
+      });
+    } finally {
+      simulation.dispose();
+    }
+  });
+
+  it("does not paint a focus room from the cache again after its fresh read rejected", async () => {
+    const harness = createHarness();
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.nextSelectedSnapshot = Promise.resolve(focusSnapshot([roomMessage("msg_1", "Focus A")]));
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      harness.activeEntry.value = parentEntry();
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+
+      harness.nextSelectedSnapshot = Promise.reject(new Error("focus_a snapshot timed out"));
+      harness.nextSelectedSnapshot.catch(() => undefined);
+      harness.activeEntry.value = focusEntry("focus_a", "Focus A");
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value).catch(() => undefined);
+      assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_1"], "the rows on screen stay");
+
+      harness.activeEntry.value = parentEntry();
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      const pending = deferred<DesktopRoomSnapshot>();
+      harness.nextSelectedSnapshot = pending.promise;
+      harness.activeEntry.value = focusEntry("focus_a", "Focus A");
+      const reopen = harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      assert.deepEqual(messageIds(harness.selectedSnapshot.value), [], "no cached paint after a failed read");
+      assert.equal(harness.state.selectedSnapshotLoading.value, true);
+      pending.resolve(focusSnapshot([roomMessage("msg_2", "fresh")]));
+      await reopen;
+    });
+  });
+
+  it("keeps a focus room's cached rows when its fresh read answers 503, as before the cache", async () => {
+    const harness = createHarness();
+    await withDesktopBridge(harness.windowBridge, async () => {
+      harness.nextSelectedSnapshot = Promise.resolve(focusSnapshot([roomMessage("msg_1", "Focus A")]));
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+      harness.activeEntry.value = parentEntry();
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+
+      const failed = nonReadySnapshot("focus_a", "unavailable");
+      failed.access.httpStatus = 503;
+      harness.nextSelectedSnapshot = Promise.resolve(failed);
+      harness.activeEntry.value = focusEntry("focus_a", "Focus A");
+      await harness.state.refreshSelectedSnapshot(harness.rootRoomSnapshot.value);
+    });
+
+    assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_1"]);
+    assert.equal(harness.selectedSnapshot.value?.access.status, "ready");
+  });
+
+  it("empties the cache on sign-out and on an account change", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    const signedIn = (id: string) => ({ authenticated: true, apiUrl: "https://letagents.chat", account: { id } }) as DesktopAuthStatus;
+    harness.authStatus.value = signedIn("acct_1");
+    await withDesktopBridge(harness.windowBridge, async () => {
+      await openRoom(simulation, parentEntryFor("room_b"));
+      await openRoom(simulation, parentEntry());
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, ["msg_room_b"]);
+      await openRoom(simulation, parentEntry());
+
+      harness.authStatus.value = signedIn("acct_2");
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, []);
+      await openRoom(simulation, parentEntry());
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, ["msg_room_b"]);
+      await openRoom(simulation, parentEntry());
+
+      harness.state.invalidateSession();
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, []);
+    });
+    simulation.dispose();
+  });
+
+  for (const status of ["forbidden", "membership_required", "unavailable"] as const) {
+    it(`drops a room whose fresh read is ${status} and does not paint it from the cache again`, async () => {
+      const simulation = await connectedSwitchSimulation("clean");
+      const { harness } = simulation;
+      await withDesktopBridge(harness.windowBridge, async () => {
+        await openRoom(simulation, parentEntryFor("room_b"));
+        await openRoom(simulation, parentEntry());
+        const refused = nonReadySnapshot("room_b", status);
+        if (status === "unavailable") refused.access.httpStatus = 503;
+        serveRooms(simulation, { room_b: refused });
+        assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, ["msg_room_b"]);
+        if (status === "unavailable") {
+          // A passing failure keeps the rows on screen, but the room is no longer kept.
+          assert.deepEqual(messageIds(harness.selectedSnapshot.value), ["msg_room_b"]);
+        } else {
+          // A refusal removes the cached rows at once and shows the refusal.
+          assert.deepEqual(messageIds(harness.selectedSnapshot.value), []);
+          assert.equal(harness.selectedSnapshot.value?.access.status, status);
+        }
+        await openRoom(simulation, parentEntry());
+        assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, []);
+        await openRoom(simulation, parentEntry());
+        serveRooms(simulation, {});
+        assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, []);
+        await openRoom(simulation, parentEntry());
+        // A ready read lets the room be kept again.
+        assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, ["msg_room_b"]);
+      });
+      simulation.dispose();
+    });
+  }
+
+  it("drops a room that leaves the account's room list (left, removed, archived or deleted)", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    harness.accountRooms.value = [accountRoomEntry("room_b"), accountRoomEntry("room_c")];
+    await withDesktopBridge(harness.windowBridge, async () => {
+      await openRoom(simulation, parentEntryFor("room_b"));
+      await openRoom(simulation, parentEntryFor("room_c"));
+      await openRoom(simulation, parentEntry());
+      harness.accountRooms.value = [accountRoomEntry("room_c")];
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, []);
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_c"))).messages, ["msg_room_c"]);
+    });
+    simulation.dispose();
+  });
+
+  // MorrowStorm's probe on 013609987: a queued stream update after the room
+  // left the account's room list wrote the entry again.
+  it("does not store a room again from a stream update that comes after the room left the room list", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    harness.accountRooms.value = [accountRoomEntry("room_b")];
+    let atClick: { messages: string[]; loading: boolean } | null = null;
+    try {
+      await withDesktopBridge(harness.windowBridge, async () => {
+        await openRoom(simulation, parentEntryFor("room_b"));
+        harness.nextAccountRooms = [];
+        await harness.state.refreshAccountRooms();
+        simulation.emit({ type: "message", roomIdentifier: "room_b", message: roomMessage("msg_7", "late"), live: true });
+        assert.ok(messageIds(harness.selectedSnapshot.value).includes("msg_7"), "the late update reached the room on screen");
+        await openRoom(simulation, parentEntry());
+        serveRooms(simulation, { room_b: nonReadySnapshot("room_b", "forbidden") });
+        atClick = await openRoom(simulation, parentEntryFor("room_b"));
+      });
+    } finally {
+      simulation.dispose();
+    }
+    assert.deepEqual(atClick!.messages, [], "no cached messages paint for a removed room");
+    assert.equal(harness.selectedSnapshot.value?.access.status, "forbidden");
+  });
+
+  it("keeps a dropped room out through late updates until a fresh read is ready", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    harness.accountRooms.value = [accountRoomEntry("room_b")];
+    try {
+      await withDesktopBridge(harness.windowBridge, async () => {
+        await openRoom(simulation, parentEntryFor("room_b"));
+        harness.accountRooms.value = [];
+        // Late updates of every kind on the room still shown: none may store it.
+        simulation.emit({ type: "message", roomIdentifier: "room_b", message: roomMessage("msg_7", "late"), live: true });
+        harness.state.handleMessageSent(roomMessage("msg_8", "my send"));
+        harness.state.upsertSelectedTask(taskSummary("task_late"));
+        await simulation.settle();
+        await openRoom(simulation, parentEntry());
+        assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, []);
+        // That return's read was ready: the room may be kept again.
+        await openRoom(simulation, parentEntry());
+        assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, ["msg_room_b"]);
+      });
+    } finally {
+      simulation.dispose();
+    }
+  });
+
+  it("drops a room whose storage changes to local and keeps local rooms on their uncached path", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    const local = roomSnapshot("room_b", { messages: [roomMessage("msg_1", "local")] });
+    local.storage = { ...local.storage, effectiveMode: "local", overrideMode: "local" };
+    await withDesktopBridge(harness.windowBridge, async () => {
+      await openRoom(simulation, parentEntryFor("room_b"));
+      harness.state.handleRefreshRoom(local);
+      await openRoom(simulation, parentEntry());
+      serveRooms(simulation, { room_b: local });
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, []);
+      await openRoom(simulation, parentEntry());
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_b"))).messages, []);
+    });
+    simulation.dispose();
+  });
+
+  it("keeps the 8 most recently shown rooms", async () => {
+    const simulation = await connectedSwitchSimulation("clean");
+    const { harness } = simulation;
+    await withDesktopBridge(harness.windowBridge, async () => {
+      for (let index = 1; index <= 9; index += 1) await openRoom(simulation, parentEntryFor(`room_${index}`));
+      // room_parent and room_1 are the oldest of the ten rooms shown.
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_2"))).messages, ["msg_room_2"]);
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_1"))).messages, []);
+      assert.deepEqual((await openRoom(simulation, parentEntryFor("room_9"))).messages, ["msg_room_9"]);
+    });
+    simulation.dispose();
+  });
+});

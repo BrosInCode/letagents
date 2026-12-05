@@ -46,6 +46,8 @@ export function formatActivationReason(reason: string): string {
       return "Continuing your conversation";
     case "jev_routed":
       return "Chosen by conversation routing";
+    case "wake_rule":
+      return "Its wake rule fired";
     case "self_message":
       return "Published by this agent";
     case "system_event":
@@ -141,7 +143,10 @@ export function registerMessageInfoRoute(
         });
       }
     }
-    const seenByPeople = Array.from(humanReadersMap.values());
+    // Who read a message is for its sender alone, as in a phone chat.
+    const requesterIsPublisher = Boolean(targetMessage.publisher_account_id)
+      && targetMessage.publisher_account_id === (req.sessionAccount?.account_id ?? null);
+    const seenByPeople = requesterIsPublisher ? Array.from(humanReadersMap.values()) : [];
 
     // 2. Fetch routed agent receipts
     const receipts = await db

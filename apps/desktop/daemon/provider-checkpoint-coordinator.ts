@@ -1,5 +1,5 @@
+import { RoomLatencyTrace } from "./room-latency-trace.js";
 import type { WorkDurabilityStore } from "./durability-store.js";
-import { deliveryDrainBlocksRuntime } from "./delivery-drain.js";
 import type { ManifestStore } from "./manifest-store.js";
 import {
   sameProviderActionConnectionSnapshot,
@@ -20,14 +20,11 @@ import type {
 import type { SupervisedAgentInboxStore } from "./supervised-agent-inbox-store.js";
 import type { WorkerBindingStore } from "./worker-binding-store.js";
 import type { PreparedRuntime } from "./execution-capture-coordinator.js";
-import { lifecycleAuthorityModeForProvider } from "./lifecycle-authority-mode.js";
 
 type ProviderCheckpointAuthority = {
   isHandoffScheduled: () => boolean;
   assertCurrent: () => Promise<void>;
   currentDaemonGeneration: () => number;
-  currentManifestGeneration: () => number;
-  acceptManifestGeneration: (generation: number) => void;
   fenceCommit: (commit: () => Promise<void>) => Promise<void>;
   fenceAdmittedTransitionCommit: (commit: () => Promise<void>) => Promise<void>;
 };
@@ -48,7 +45,7 @@ export type ProviderCheckpointCoordinatorOptions = {
     entry: NonNullable<Awaited<ReturnType<ManifestStore["getEntry"]>>>;
     handle: ProviderActionHandle,
     executionGenerationId: string,
-    authorityMode?: ReturnType<typeof lifecycleAuthorityModeForProvider> | null;
+    authorityMode?: "typed" | null;
   }) => void;
 };
 
@@ -112,11 +109,12 @@ export class ProviderCheckpointCoordinator {
         throw new DaemonFenceLostError("Cursor prepared turn changed during daemon handoff.");
       }
       await this.authority.assertCurrent();
-      const current = await this.store.getEntry(agent.agentId);
+      const loaded = await this.store.getEntryWithVersion(agent.agentId);
+      const current = loaded?.entry;
       const live = this.liveHandles.get(agent.agentId);
       const binding = await this.bindings.get(agent.agentId);
       const currentCredential = binding ? await this.bindings.credentialFor(binding) : null;
-      if (!current
+      if (!current || !loaded
         || live !== agent.handle
         || current.room_id !== agent.roomId
         || current.desired_state !== "running"
@@ -149,7 +147,7 @@ export class ProviderCheckpointCoordinator {
       agent.handle.appliedConfigurationRevision = configurationRevision;
       try {
         const checkpoint = await this.store.checkpointCursorPreparedTurn(
-          this.authority.currentManifestGeneration(),
+          loaded.version,
           {
             agentId: agent.agentId,
             roomId: agent.roomId,
@@ -165,12 +163,11 @@ export class ProviderCheckpointCoordinator {
             expectedProviderConnection: expectedConnection,
             providerConnection,
             configurationRevision: configurationRevision!,
-            requestedAuthorityMode: lifecycleAuthorityModeForProvider("cursor", "daemon_inbox"),
+            requestedAuthorityMode: "typed",
             observedAt: new Date(this.nowMs()).toISOString(),
           },
           (commit) => this.authority.fenceCommit(commit),
         );
-        this.authority.acceptManifestGeneration(checkpoint.generation);
         agent.providerConnection = providerConnection;
         this.activateCommittedCursorRuntime?.({ entry: checkpoint.entry, handle: agent.handle,
           executionGenerationId: agent.executionGenerationId, authorityMode: checkpoint.authorityMode });
@@ -211,8 +208,6 @@ export class ProviderCheckpointCoordinator {
           && recoveredLive.workAttemptId === agent.workAttemptId
           && recoveredLive.providerContinuationId === providerContinuationId
           && sameProviderActionConnectionSnapshot(recoveredLive.providerConnection, providerConnection)) {
-          const manifest = await this.store.load();
-          this.authority.acceptManifestGeneration(manifest.generation);
           agent.providerConnection = providerConnection;
           const authorityMode = await this.store.readRuntimeLifecycleAuthority({
             agentId: agent.agentId,
@@ -259,12 +254,18 @@ export class ProviderCheckpointCoordinator {
         providerContinuationId,
         providerConnection,
       );
+    // A periodic bearer rotation keeps the same worker session, so it must not
+    // fence a wrapper this lane already admitted. Refusing that wrapper's init
+    // or idle checkpoint makes the adapter reap a released native turn.
+    const credentialAuthorizes = (credential: string | null): boolean => credential === agent.bearer
+      || (completingAdmittedCursorState && Boolean(credential));
     await this.serializeEntry(agent.agentId, () => this.serializeManifest(async () => {
       if (this.authority.isHandoffScheduled() && !completingAdmittedCursorState) {
         throw new DaemonFenceLostError("Cursor provider state changed during daemon handoff.");
       }
       await this.authority.assertCurrent();
-      const current = await this.store.getEntry(agent.agentId);
+      const loaded = await this.store.getEntryWithVersion(agent.agentId);
+      const current = loaded?.entry;
       const live = this.liveHandles.get(agent.agentId);
       const binding = await this.bindings.get(agent.agentId);
       const currentCredential = binding ? await this.bindings.credentialFor(binding) : null;
@@ -281,7 +282,7 @@ export class ProviderCheckpointCoordinator {
           providerConnection,
         ));
       const inbox = await this.inbox.get(inboxItemId);
-      if (!current || live !== agent.handle
+      if (!current || !loaded || live !== agent.handle
         || current.room_id !== agent.roomId
         || current.desired_state !== "running"
         || current.provider !== "cursor"
@@ -302,7 +303,7 @@ export class ProviderCheckpointCoordinator {
         || binding.work_attempt_id !== agent.workAttemptId
         || binding.execution_generation_id !== agent.executionGenerationId
         || binding.agent_session_id !== agent.agentSessionId
-        || currentCredential !== agent.bearer
+        || !credentialAuthorizes(currentCredential)
         || live.workAttemptId !== agent.workAttemptId
         || live.providerContinuationId !== providerContinuationId
         || !sameProviderActionConnectionSnapshot(live.providerConnection, providerConnection)
@@ -319,7 +320,7 @@ export class ProviderCheckpointCoordinator {
         if (current.provider_ref.provider_continuation_id !== providerContinuationId
           || !sameProviderActionConnectionSnapshot(current.provider_ref.provider_connection, providerConnection)) {
           const checkpoint = await this.store.checkpointCursorProviderState(
-            this.authority.currentManifestGeneration(),
+            loaded.version,
             {
               agentId: agent.agentId,
               roomId: agent.roomId,
@@ -340,7 +341,6 @@ export class ProviderCheckpointCoordinator {
               ? this.authority.fenceAdmittedTransitionCommit(commit)
               : this.authority.fenceCommit(commit),
           );
-          this.authority.acceptManifestGeneration(checkpoint.generation);
           committedEntry = checkpoint.entry;
         }
         this.activateCommittedCursorRuntime?.({ entry: committedEntry, handle: agent.handle,
@@ -398,7 +398,7 @@ export class ProviderCheckpointCoordinator {
           && recoveredBinding.work_attempt_id === agent.workAttemptId
           && recoveredBinding.execution_generation_id === agent.executionGenerationId
           && recoveredBinding.agent_session_id === agent.agentSessionId
-          && recoveredCredential === agent.bearer
+          && credentialAuthorizes(recoveredCredential)
           && recoveredLive === agent.handle
           && recoveredLive.workAttemptId === agent.workAttemptId
           && recoveredLive.providerContinuationId === providerContinuationId
@@ -409,8 +409,6 @@ export class ProviderCheckpointCoordinator {
             providerContinuationId,
             providerConnection,
           )) {
-          const manifest = await this.store.load();
-          this.authority.acceptManifestGeneration(manifest.generation);
           this.activateCommittedCursorRuntime?.({ entry: persisted, handle: agent.handle,
             executionGenerationId: agent.executionGenerationId,
             ...(isIdleCursorConnection(providerConnection) ? { authorityMode: null } : {}) });
@@ -428,53 +426,62 @@ export class ProviderCheckpointCoordinator {
     authority: SupervisedDeliveryAuthority,
     scope: SupervisedAuthorityScope = "settled_provider_state",
   ): Promise<boolean> {
-    if (this.authority.isHandoffScheduled()) return false;
-    if (deliveryDrainBlocksRuntime(await this.store.unresolvedDeliveryDrain(authority.agentId))) return false;
+    const timing = new RoomLatencyTrace("authority");
     try {
-      await this.authority.assertCurrent();
-    } catch {
-      return false;
-    }
-    if (authority.daemonGeneration !== this.authority.currentDaemonGeneration()) return false;
-    const entry = await this.store.getEntry(authority.agentId);
-    const handle = this.liveHandles.get(authority.agentId);
-    if (!entry
-      || entry.id !== authority.agentId
-      || entry.room_id !== authority.roomId
-      || entry.desired_state !== "running"
-      || entry.delivery_mode !== "daemon_inbox"
-      || entry.provider !== authority.provider
-      || entry.work_attempt_id !== authority.workAttemptId
-      || entry.provider_ref?.work_attempt_id !== authority.workAttemptId
-      || entry.provider_ref?.execution_generation_id !== authority.executionGenerationId) return false;
-    const binding = await this.bindings.get(authority.agentId);
-    if (!binding
-      || binding.entry_id !== authority.agentId
-      || binding.room_id !== authority.roomId
-      || binding.api_url !== authority.apiUrl
-      || binding.work_attempt_id !== authority.workAttemptId
-      || binding.execution_generation_id !== authority.executionGenerationId
-      || binding.agent_session_id !== authority.agentSessionId) return false;
-    if ((await this.bindings.credentialFor(binding)) !== authority.bearer) return false;
-    // Ingress authority deliberately survives loss of provider execution. A
-    // bounded turn requires the exact live handle in addition to this route.
-    if (!authority.handle) return true;
-    if (!handle
-      || handle !== authority.handle
-      || handle.workAttemptId !== authority.workAttemptId) return false;
-    if (scope === "lane_lease") return true;
-    if (["failed", "stopping", "stopped"].includes(entry.observed_state)
-      || ["failed", "stopping", "stopped"].includes(handle.observedState)) return false;
-    if (handle.pid !== (authority.providerConnection?.pid ?? null)) return false;
-    return entry.provider_ref?.provider_continuation_id === authority.providerContinuationId
-      && sameProviderActionConnectionSnapshot(
-        entry.provider_ref?.provider_connection ?? null,
-        authority.providerConnection,
-      )
-      && handle.providerContinuationId === authority.providerContinuationId
-      && sameProviderActionConnectionSnapshot(
-        handle.providerConnection ?? null,
-        authority.providerConnection,
-      );
+      if (this.authority.isHandoffScheduled()) return false;
+      try {
+        await this.authority.assertCurrent();
+      } catch {
+        return false;
+      } finally {
+        timing.mark("generation");
+      }
+      if (authority.daemonGeneration !== this.authority.currentDaemonGeneration()) return false;
+      // Authority uses runtime/configuration fields, never retained output payloads.
+      const entry = await this.store.getEntry(authority.agentId, "summary");
+      timing.mark("manifest");
+      const handle = this.liveHandles.get(authority.agentId);
+      if (!entry
+        || entry.id !== authority.agentId
+        || entry.room_id !== authority.roomId
+        || entry.desired_state !== "running"
+        || entry.delivery_mode !== "daemon_inbox"
+        || entry.provider !== authority.provider
+        || entry.work_attempt_id !== authority.workAttemptId
+        || entry.provider_ref?.work_attempt_id !== authority.workAttemptId
+        || entry.provider_ref?.execution_generation_id !== authority.executionGenerationId) return false;
+      const binding = await this.bindings.get(authority.agentId);
+      timing.mark("binding");
+      if (!binding
+        || binding.entry_id !== authority.agentId
+        || binding.room_id !== authority.roomId
+        || binding.api_url !== authority.apiUrl
+        || binding.work_attempt_id !== authority.workAttemptId
+        || binding.execution_generation_id !== authority.executionGenerationId
+        || binding.agent_session_id !== authority.agentSessionId) return false;
+      const credential = await this.bindings.credentialFor(binding);
+      timing.mark("credential_lookup");
+      if (credential !== authority.bearer) return false;
+      // Ingress authority deliberately survives loss of provider execution. A
+      // bounded turn requires the exact live handle in addition to this route.
+      if (!authority.handle) return true;
+      if (!handle
+        || handle !== authority.handle
+        || handle.workAttemptId !== authority.workAttemptId) return false;
+      if (scope === "lane_lease") return true;
+      if (["failed", "stopping", "stopped"].includes(entry.observed_state)
+        || ["failed", "stopping", "stopped"].includes(handle.observedState)) return false;
+      if (handle.pid !== (authority.providerConnection?.pid ?? null)) return false;
+      return entry.provider_ref?.provider_continuation_id === authority.providerContinuationId
+        && sameProviderActionConnectionSnapshot(
+          entry.provider_ref?.provider_connection ?? null,
+          authority.providerConnection,
+        )
+        && handle.providerContinuationId === authority.providerContinuationId
+        && sameProviderActionConnectionSnapshot(
+          handle.providerConnection ?? null,
+          authority.providerConnection,
+        );
+    } finally { timing.finish(); }
   }
 }

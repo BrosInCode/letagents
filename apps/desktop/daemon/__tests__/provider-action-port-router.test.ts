@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
-import { createConnection } from "node:net";
+import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -9,7 +9,9 @@ import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 
 import {
+  antigravityApprovalKind,
   ProviderActionPortRouter,
+  providerFromConnection,
   type NativeProviderAdapter,
 } from "../provider-action-port-router.js";
 import type {
@@ -19,7 +21,15 @@ import type {
   ProviderActionTerminal,
 } from "../provider-action-port.js";
 import { SupervisorDaemon } from "../main.js";
-import { DAEMON_PROTOCOL_VERSION, type DaemonManifestEntry } from "../types.js";
+import type { DaemonManifestEntry } from "../types.js";
+import { daemonSocketRequest } from "../../electron/__tests__/daemon-socket-request.js";
+import { removeTestDirectory } from "../../electron/__tests__/harness.js";
+import { testNamedDaemonEndpoint } from "../../electron/__tests__/platform.js";
+import {
+  OpenModelProviderAdapter,
+  type OpenModelProviderAdapterDependencies,
+} from "#provider-runtime/agents/open-model-provider-adapter.js";
+import type { ProviderProcessExit } from "#provider-runtime/agents/provider-evidence.js";
 
 const TEST_PROVIDER_TURN_AUTHORITY = {
   work_attempt_id: "attempt-native-resolution",
@@ -27,15 +37,58 @@ const TEST_PROVIDER_TURN_AUTHORITY = {
   provider_continuation_id: "thread-native-resolution",
 } as const;
 import { devMcpServerEntryFromEnv } from "../dev-spawn-options.js";
-import { WorkerBindingStore } from "../worker-binding-store.js";
 import { ManifestStore } from "../manifest-store.js";
 import { SupervisedAgentInboxStore } from "../supervised-agent-inbox-store.js";
 import type { NativeExecutionObservation, NativeTurnBoundary } from "../../shared/execution-protocol.js";
-import type { ProviderPermissionObservation } from "../../shared/provider-permissions.js";
+import type { ClaudeNativePermissionRequest, ProviderPermissionObservation, ProviderPermissionRequest } from "../../shared/provider-permissions.js";
+import { noWorkLeaseHttp, runtimeReadySubscription, testDaemonEndpoint, WAIT_SCALE } from "./helpers/daemon-fixture.js";
+import { connectDaemon } from "../../../../shared/daemon-endpoint.mjs";
 
 const execFileAsync = promisify(execFile);
 
-async function eventually(predicate: () => Promise<boolean>, label: string, timeoutMs = 4_000): Promise<void> {
+const ownedTestDeliveryHttp = {
+  latest: async () => ({ messages: [] }),
+  poll: async ({ signal }: { signal: AbortSignal }) => new Promise<{ messages: never[] }>((resolve) => {
+    if (signal.aborted) resolve({ messages: [] });
+    else signal.addEventListener("abort", () => resolve({ messages: [] }), { once: true });
+  }),
+  publish: async () => {},
+};
+
+const ownedTestGrantHttp = {
+  ...noWorkLeaseHttp,
+  createWorkerSession: async ({ agentInstanceId }: { agentInstanceId: string }) => ({
+    sessionId: `session_${agentInstanceId.replace(/:/g, "_")}`,
+    bearer: `bearer_${agentInstanceId}`,
+    bearerId: `bearer_id_${agentInstanceId}`,
+    expiresAt: "2099-01-01T00:00:00.000Z",
+  }),
+};
+
+async function installOwnedTestGrant(socketPath: string, entryId: string, roomId: string): Promise<void> {
+  const generation = ((await daemonRequest(socketPath, "daemon.status")).result as { generation: number }).generation;
+  const installed = await daemonRequest(socketPath, "supervisor.install_host_grant", {
+    entry_id: entryId,
+    room_id: roomId,
+    agent_key: `owner/${entryId}`,
+    grant_id: `grant_${entryId}_${generation}`,
+    supervisor_grant: `grant-secret-${entryId}`,
+    grant_generation: generation,
+    api_url: "http://127.0.0.1:9",
+    daemon_generation: generation,
+    host_id: "host-test",
+    installation_id: "installation-test",
+    grant_expires_at: "2099-01-01T00:00:00.000Z",
+  });
+  assert.equal(installed.ok, true, installed.error);
+  const bootstrapped = await daemonRequest(socketPath, "supervisor.bootstrap_room_ingress", {
+    entry_id: entryId,
+    daemon_generation: generation,
+  });
+  assert.equal(bootstrapped.ok, true, bootstrapped.error);
+}
+
+async function eventually(predicate: () => Promise<boolean>, label: string, timeoutMs = 4_000 * WAIT_SCALE): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
@@ -45,22 +98,10 @@ async function eventually(predicate: () => Promise<boolean>, label: string, time
 }
 
 async function daemonRequest(socketPath: string, method: string, params?: unknown): Promise<{ ok: boolean; result?: unknown; error?: string }> {
-  return new Promise((resolve, reject) => {
-    const socket = createConnection(socketPath);
-    let body = "";
-    socket.setEncoding("utf8");
-    socket.once("error", reject);
-    socket.on("data", (chunk) => {
-      body += chunk;
-      if (!body.includes("\n")) return;
-      socket.end();
-      resolve(JSON.parse(body.slice(0, body.indexOf("\n"))));
-    });
-    socket.once("connect", () => socket.write(`${JSON.stringify({ version: DAEMON_PROTOCOL_VERSION, id: "router-test", method, params })}\n`));
-  });
+  return daemonSocketRequest(socketPath, method, params);
 }
 
-type FakeProvider = "codex" | "claude-code" | "open-model";
+type FakeProvider = "codex" | "claude-code" | "open-model" | "antigravity";
 
 test("restoration preserves permission ownership while replacement retires it", async () => {
   const adapter = fakeAdapter("codex", []);
@@ -75,21 +116,32 @@ test("restoration preserves permission ownership while replacement retires it", 
   await router.observePermissions(handle, event => events.push(event), new AbortController().signal);
   const snapshot = { type: "snapshot" as const, connectionId: "socket-1", requests: [native] };
   listeners[0]!(snapshot);
+  const toldRecorded: string[] = [];
   adapter.repairContinuation = async nativeHandle => {
     listeners[0]!(snapshot); // Pending requests can arrive while restoration awaits the provider.
     return { handle: nativeHandle, outcome: "rematerialized", previousProviderContinuationId: request.expectedProviderContinuationId,
-      replacementProviderContinuationId: request.expectedProviderContinuationId };
+      replacementProviderContinuationId: request.expectedProviderContinuationId, notices: ["said while restoring"],
+      noticesRecorded: () => { toldRecorded.push("restoring"); } };
   };
   const restored = await router.repairContinuation(handle, request, { checkpointReplacement: async () => {} });
   listeners[0]!(snapshot);
   assert.equal(restored.handle, handle);
+  // The provider's owner-visible lines of a repair reach the daemon in its result.
+  assert.deepEqual(restored.notices, ["said while restoring"]);
+  // So does the way to tell the provider that they are recorded. The router does not call it.
+  assert.deepEqual(toldRecorded, []);
+  restored.noticesRecorded!();
   assert.deepEqual(events.map(event => event.type), ["snapshot", "snapshot", "snapshot"]);
   adapter.repairContinuation = async nativeHandle => {
     nativeHandle.providerContinuationId = "replacement";
     return { handle: nativeHandle, outcome: "replaced", previousProviderContinuationId: request.expectedProviderContinuationId,
-      replacementProviderContinuationId: "replacement" };
+      replacementProviderContinuationId: "replacement", notices: ["said while replacing"],
+      noticesRecorded: () => { toldRecorded.push("replacing"); } };
   };
   const replaced = await router.repairContinuation(handle, request, { checkpointReplacement: async () => {} });
+  assert.deepEqual(replaced.notices, ["said while replacing"]);
+  replaced.noticesRecorded!();
+  assert.deepEqual(toldRecorded, ["restoring", "replacing"]);
   listeners[0]!(snapshot);
   assert.equal(events.at(-1)!.type, "unavailable");
   assert.deepEqual(await router.correlatePermissionTurn(replaced.handle, { provider: "codex", native }), { outcome: "correlation_unproven" });
@@ -300,42 +352,102 @@ test("permission correlation and post-dispatch results reject replacement across
   assert.equal(sends, 1);
 });
 
-test("custodial activation router forwards exact Codex callbacks and refuses unsupported or forged handles", async () => {
-  const calls: string[] = [];
-  const adapter = fakeAdapter("codex", calls);
-  adapter.activateCustodialPolling = async (_handle, _request, options) => {
-    await options.beforeNativeDispatch();
-    calls.push("native:start");
-    await options.checkpointTurnStarted("native-exact");
-    return { providerTurnId: "native-exact" };
-  };
-  const router = new ProviderActionPortRouter({ codex: async () => adapter, "claude-code": async () => fakeAdapter("claude-code", calls) });
-  const spawn = { workAttemptId: "activation", roomId: "room", cwd: "/repo", launchPolicy: {}, provider: "codex" };
-  const handle = await router.spawn(spawn);
-  const request = { operationId: "operation", roomId: "room", cwd: "/repo", agentDisplayName: "Garden",
-    workerSession: { agentSessionId: "session", roomCursor: "msg_4" },
-    launchReceipt: { contract: "custodial_polling_v1" as const, agentSessionId: "session", configurationRevision: 1,
-      workAttemptId: handle.workAttemptId, providerContinuationId: handle.providerContinuationId!, providerConnection: handle.providerConnection! } };
-  const options = { beforeNativeDispatch: async () => { calls.push("intent"); }, checkpointTurnStarted: async (id: string) => { calls.push(`checkpoint:${id}`); } };
-  assert.deepEqual(await router.activateCustodialPolling(handle, request, options), { providerTurnId: "native-exact" });
-  assert.deepEqual(calls.slice(-3), ["intent", "native:start", "checkpoint:native-exact"]);
-  await assert.rejects(router.activateCustodialPolling({ ...handle, providerConnection: { ...handle.providerConnection!, processIdentity: "forged" } }, request, options));
-  delete adapter.activateCustodialPolling;
-  await assert.rejects(router.activateCustodialPolling(handle, request, options), /unavailable/);
-  const other = await router.spawn({ ...spawn, workAttemptId: "other", provider: "claude-code" });
-  await assert.rejects(router.activateCustodialPolling(other, request, options), /exact owned Codex/);
-  assert.equal(calls.filter(value => value === "native:start").length, 1);
-  assert.deepEqual(await router.inspectCustodialPollingActivation(other, "native-exact"), { state: "unknown" });
-  assert.deepEqual(await router.inspectCustodialPollingActivation(handle, "native-exact"), { state: "unknown" });
-  adapter.inspectCustodialPollingActivation = async (_handle, id) => {
-    assert.equal(id, "native-exact"); return { state: "terminal", outcome: "failed" };
-  };
-  assert.deepEqual(await router.inspectCustodialPollingActivation(handle, "native-exact"), { state: "terminal", outcome: "failed" });
+// Antigravity's adapter sends Claude Code's native shape. The router tags it with its own provider and
+// answers it as Claude's; only the approval kind follows the tool it names.
+for (const provider of ["claude-code", "antigravity"] as const) {
+  test(`${provider} permission routing tags, closes, correlates and answers Claude-shaped requests`, async () => {
+    const calls: string[] = [];
+    const adapter = fakeAdapter(provider, calls);
+    const router = new ProviderActionPortRouter({ [provider]: async () => adapter });
+    const spawn = { provider, workAttemptId: "permission", roomId: "room", cwd: "/repo", launchPolicy: {} };
+    const handle = await router.spawn(spawn);
+    const tool = (id: string, tool_name: string, input: Record<string, unknown>): ClaudeNativePermissionRequest =>
+      ({ id, request: { subtype: "can_use_tool", tool_name, tool_use_id: `${id}-tool`, input } });
+    const natives = [tool("bash", "Bash", { command: "npm test" }), tool("write", "Write", { file_path: "/repo/a.ts", content: "x" }),
+      tool("edit", "Edit", { file_path: "/repo/a.ts", old_string: "a", new_string: "b" }), tool("multi", "MultiEdit", { file_path: "/repo/a.ts" }),
+      tool("notebook", "NotebookEdit", { notebook_path: "/repo/a.ipynb" }), tool("fetch", "WebFetch", { url: "https://example.test/" }),
+      tool("search", "WebSearch", { query: "acp" }), tool("own", "browser_click", { selector: "#go" })];
+    let emit!: Parameters<NonNullable<NativeProviderAdapter["observePermissions"]>>[1];
+    adapter.observePermissions = async (_handle, listener) => { emit = listener; };
+    const events: ProviderPermissionObservation[] = [];
+    await router.observePermissions(handle, event => events.push(event), new AbortController().signal);
+    emit({ type: "snapshot", requests: natives });
+    const snapshot = events.at(-1)!;
+    assert.equal(snapshot.type, "snapshot");
+    if (snapshot.type !== "snapshot") return;
+    assert.match(snapshot.connectionId!, /^[a-f0-9]{64}$/);
+    assert.deepEqual(snapshot.requests, natives.map(native => ({ provider, native })));
+    assert.notEqual(snapshot.requests[0]!.native, natives[0], "the native payload is copied, never shared");
+    const requests = snapshot.requests as Extract<ProviderPermissionRequest, { provider: typeof provider }>[];
+
+    emit({ type: "request_closed", request: natives[1]!, providerContinuationId: handle.providerContinuationId!, providerTurnId: "turn" });
+    assert.deepEqual(events.at(-1), { type: "request_closed", request: { provider, native: natives[1] },
+      providerContinuationId: handle.providerContinuationId, providerTurnId: "turn" });
+    const before = events.length;
+    emit({ type: "request_closed", request: { id: 1, method: "item/commandExecution/requestApproval", connectionId: "socket" } });
+    assert.equal(events.length, before, "a Codex-shaped closure is not this provider's");
+
+    const asked: ClaudeNativePermissionRequest[] = [];
+    adapter.correlatePermissionTurn = async (nativeHandle, request) => {
+      asked.push(request as ClaudeNativePermissionRequest);
+      return { outcome: "correlated", providerContinuationId: nativeHandle.providerContinuationId!, providerTurnId: "turn" };
+    };
+    const kinds: string[] = [];
+    for (const request of requests) {
+      const correlated = await router.correlatePermissionTurn(handle, request);
+      assert.equal(correlated.outcome, "correlated");
+      if (correlated.outcome === "correlated") {
+        assert.equal(correlated.providerTurnId, "turn");
+        assert.equal(correlated.providerContinuationId, handle.providerContinuationId);
+        kinds.push(correlated.kind);
+      }
+    }
+    assert.deepEqual(kinds, provider === "claude-code" ? natives.map(() => "command")
+      : ["command", "file_change", "file_change", "file_change", "file_change", "network", "network", "command"]);
+    assert.deepEqual(asked, natives);
+    assert.notEqual(asked[0], requests[0]!.native, "the adapter correlates a copy");
+    const other = provider === "claude-code" ? "antigravity" : "claude-code";
+    assert.deepEqual(await router.correlatePermissionTurn(handle, { provider: other, native: natives[0]! }), { outcome: "correlation_unproven" },
+      "a request tagged for the other Claude-shaped provider is never this runtime's");
+    adapter.correlatePermissionTurn = async () => ({ outcome: "correlated", providerContinuationId: "another-session", providerTurnId: "turn" });
+    assert.deepEqual(await router.correlatePermissionTurn(handle, requests[0]!), { outcome: "correlation_unproven" });
+    adapter.correlatePermissionTurn = async () => ({ outcome: "correlation_unproven" });
+    assert.deepEqual(await router.correlatePermissionTurn(handle, requests[0]!), { outcome: "correlation_unproven" });
+
+    adapter.replyPermission = async (_handle, expected, reply, options) => {
+      assert.notEqual(expected, requests[0]!.native); assert.deepEqual(expected, natives[0]);
+      await options!.beforeNativeDispatch(); options!.assertNativeDispatch!(); calls.push(`send:${reply}`);
+      return { outcome: "sent", scope: "request" };
+    };
+    for (const reply of ["once", "reject"] as const) {
+      assert.deepEqual(await router.replyPermission(handle, requests[0]!, reply, {
+        beforeNativeDispatch: async () => { calls.push("intent"); }, assertNativeDispatch: () => { calls.push("fence"); },
+      }), { outcome: "sent_unacknowledged", nativeScope: "request" });
+    }
+    assert.deepEqual(calls.slice(-6), ["intent", "fence", "send:once", "intent", "fence", "send:reject"]);
+    await assert.rejects(router.replyPermission(handle, { provider: other, native: natives[0]! }, "once", { beforeNativeDispatch: async () => {} }),
+      /binding changed/);
+    adapter.replyPermission = async (_handle, _request, _reply, options) => {
+      await options!.beforeNativeDispatch(); options!.assertNativeDispatch!();
+      return { outcome: "processed", nativeScope: "request" };
+    };
+    await assert.rejects(router.replyPermission(handle, requests[0]!, "once", { beforeNativeDispatch: async () => {} }), { outcome: "uncertain" },
+      "only a sent reply is a Claude-shaped provider's evidence");
+    await router.spawn(spawn);
+    emit({ type: "snapshot", requests: natives });
+    assert.deepEqual(events.at(-1), { type: "unavailable" }, "a replaced runtime's requests are no longer observed");
+  });
+}
+
+test("Antigravity's approval kind follows the tool its adapter names", () => {
+  for (const name of ["Bash", "browser_click", "Read", "", "bash"]) assert.equal(antigravityApprovalKind(name), "command", name);
+  for (const name of ["Write", "Edit", "MultiEdit", "NotebookEdit"]) assert.equal(antigravityApprovalKind(name), "file_change", name);
+  for (const name of ["WebFetch", "WebSearch"]) assert.equal(antigravityApprovalKind(name), "network", name);
 });
 
 function fakeAdapter(provider: FakeProvider, calls: string[]): NativeProviderAdapter {
   const handles = new Map<string, ReturnType<typeof nativeHandle>>();
-  let nextPid = provider === "codex" ? 100 : provider === "claude-code" ? 200 : 300;
+  let nextPid = provider === "codex" ? 100 : provider === "claude-code" ? 200 : provider === "antigravity" ? 400 : 300;
   return {
     capabilities: () => ({
       resume: true,
@@ -371,7 +483,7 @@ function fakeAdapter(provider: FakeProvider, calls: string[]): NativeProviderAda
       return { capability: "native_interrupt", interrupted: true, resumed: Boolean(correction), state: correction ? "working" : "idle" };
     },
     async runRoomTurn(handle, request, options) {
-      await options?.markDispatched?.();
+      await options?.beforeNativeDispatch?.();
       calls.push(`${provider}:room-turn:${handle.workAttemptId}:${request.inboxItemId}`);
       return { turnId: `turn:${request.inboxItemId}`, outcome: "reply", text: "bounded reply" };
     },
@@ -388,7 +500,7 @@ function nativeHandle(
   provider: FakeProvider,
   workAttemptId: string,
   providerContinuationId: string,
-  pid = provider === "codex" ? 101 : provider === "claude-code" ? 202 : 303,
+  pid = provider === "codex" ? 101 : provider === "claude-code" ? 202 : provider === "antigravity" ? 404 : 303,
 ) {
   return {
     workAttemptId,
@@ -404,27 +516,12 @@ function nativeHandle(
             processIdentity: `opencode:${pid}`,
             serverAuthPath: `/tmp/opencode-${pid}.json`,
           }
-        : { kind: "claude_cli" as const, pid, processIdentity: `claude:${pid}` },
+        : provider === "antigravity"
+          ? { kind: "antigravity_acp" as const, pid, processIdentity: `agy:${pid}` }
+          : { kind: "claude_cli" as const, pid, processIdentity: `claude:${pid}` },
     observedState: () => "working" as const,
   };
 }
-
-test("provider router preflights only Codex custody without launching or controlling a provider", async () => {
-  const calls: string[] = [];
-  const seen: unknown[] = [];
-  const adapter = { ...fakeAdapter("codex", calls), preflightCustodialPolling: async (input: { devMcpServerEntryPath?: string }) => { seen.push(input); } };
-  const router = new ProviderActionPortRouter({ codex: async () => adapter });
-  const request = { provider: "codex", devMcpServerEntryPath: "/trusted/dev/dist/mcp/server.js" };
-  const pending = router.preflightCustodialPolling(request);
-  request.devMcpServerEntryPath = "/changed/after-dispatch";
-  await pending;
-  assert.deepEqual(seen, [{ devMcpServerEntryPath: "/trusted/dev/dist/mcp/server.js" }]);
-  await assert.rejects(router.preflightCustodialPolling({ provider: "cursor" }), /only supported by Codex/);
-  await assert.rejects(new ProviderActionPortRouter({ codex: async () => fakeAdapter("codex", calls) }).preflightCustodialPolling({ provider: "codex" }), /does not expose/);
-  adapter.preflightCustodialPolling = async () => { throw new Error("unsupported installed runtime"); };
-  await assert.rejects(router.preflightCustodialPolling({ provider: "codex" }), /unsupported installed runtime/);
-  assert.deepEqual(calls, []);
-});
 
 test("provider router prefers exact Codex stopRef over a remembered protocol terminal with no fallback", async () => {
   const calls: string[] = [];
@@ -468,6 +565,127 @@ test("provider router preserves Cursor's remembered-stop path", async () => {
   assert.deepEqual(calls, ["claude-code:stop:cursor-stop"]);
 });
 
+test("provider router routes Open Model exact stopRef past a retired cached handle and preserves birth checks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "letagents-router-open-model-retired-"));
+  try {
+    const pid = 9401;
+    const birth = `opencode-birth-${pid}`;
+    let identityState: string | null | undefined = birth;
+    let identityReads = 0;
+    let resolveExit!: (exit: ProviderProcessExit) => void;
+    const exited = new Promise<ProviderProcessExit>((resolve) => { resolveExit = resolve; });
+    const signals: Array<{ pid: number; signal: NodeJS.Signals; identity: string | null | undefined }> = [];
+    const adapter = new OpenModelProviderAdapter({
+      binary: "/opt/letagents/opencode",
+      runtimeRoot: join(root, "opencode-runtime"),
+      stopGraceMs: 25,
+      startTimeoutMs: 10_000,
+      dependencies: {
+        resolveMcpRuntime: () => ({ entryPath: join(root, "letagents-mcp-entry.js"), readRoots: [] }),
+        launch: () => {
+          const child = new EventEmitter() as ReturnType<OpenModelProviderAdapterDependencies["launch"]>["child"];
+          Object.assign(child, { pid, unref() {} });
+          return { child, exited };
+        },
+        getProcessIdentity: (candidatePid) => {
+          if (candidatePid !== pid) return null;
+          identityReads += 1;
+          return identityState;
+        },
+        observeProcessExit: () => exited,
+        signalProcess: (candidatePid, signal, identity) => {
+          signals.push({ pid: candidatePid, signal, identity });
+        },
+        allocatePort: async () => 44881,
+        discoverRuntimeConnection: async () => null,
+        probeGit: async () => null,
+        fetch: async (input, init) => {
+          const url = new URL(input);
+          if (url.pathname.endsWith("/models")) {
+            return new Response(JSON.stringify({ data: [{ id: "qwen/qwen3-coder", context_length: 262144 }] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (url.pathname === "/global/health") {
+            return new Response(JSON.stringify({ healthy: true, version: "1.18.20" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (url.pathname === "/session" && init?.method === "POST") {
+            return new Response(JSON.stringify({ id: "ses-retired-cached" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      },
+    });
+    const router = new ProviderActionPortRouter({ "open-model": async () => adapter });
+    const cwd = join(root, "workspace");
+    await mkdir(cwd, { recursive: true });
+    const handle = await router.spawn({
+      provider: "open-model",
+      workAttemptId: "wa-retired-cached",
+      roomId: "room-1",
+      cwd,
+      workspaceKind: "git_worktree",
+      deliveryMode: "daemon_inbox",
+      lifecycleAuthorityMode: "typed",
+      permissionProfileId: "full_access",
+      launchPolicy: { permission: { "*": "allow" } },
+      configurationRevision: 1,
+      supervisorEntryId: "entry-retired-cached",
+      supervisorSocketPath: join(root, "daemon.sock"),
+      supervisorExecutionGenerationId: "gen-retired-cached",
+      supervisorWorkerSession: { agentSessionId: "session-retired-cached", roomCursor: null },
+      providerCredential: {
+        apiKey: "test-key",
+        baseUrl: "https://models.example.test/v1",
+        model: "qwen/qwen3-coder",
+      },
+    });
+    const ref: ProviderActionRef = {
+      provider: "open-model",
+      workAttemptId: handle.workAttemptId,
+      providerContinuationId: handle.providerContinuationId!,
+      providerConnection: structuredClone(handle.providerConnection),
+    };
+
+    // Process exits -> OpenModelProviderAdapter.finish() deletes the handle from adapter.handles,
+    // while ProviderActionPortRouter retains the retired handle entry for custody.
+    const exitedObserved = new Promise<void>((resolve) => {
+      void router.onExit(handle, () => resolve());
+    });
+    identityState = null;
+    resolveExit({ type: "exit", code: 0, signal: "SIGTERM" });
+    await exitedObserved;
+
+    // 1. Unverifiable birth still fails closed through adapter.stopRef (never stale adapter.stop).
+    identityReads = 0;
+    identityState = undefined;
+    await assert.rejects(
+      router.stopRef(ref, { graceMs: 20 }),
+      /process birth cannot be verified/,
+    );
+    assert.ok(identityReads >= 1);
+    assert.equal(signals.length, 0);
+
+    // 2. Confirmed absence settles cleanly via adapter.stopRef without "handle is stale or foreign".
+    identityReads = 0;
+    identityState = null;
+    const terminal = await router.stopRef(ref, { graceMs: 20, actionId: "stop-retired-om" });
+    assert.ok(identityReads >= 1);
+    assert.equal(terminal.terminalCause, "stopped");
+    assert.equal(terminal.providerContinuationId, "ses-retired-cached");
+    assert.equal(signals.length, 0);
+  } finally {
+    await removeTestDirectory(root);
+  }
+});
+
 test("provider router carries native shadow facts and probes without invoking legacy actions", async () => {
   const calls: string[] = [];
   let listener: ((event: NativeExecutionObservation) => void) | undefined;
@@ -488,7 +706,11 @@ test("provider router carries native shadow facts and probes without invoking le
   const handle = await router.spawn(request);
   const received: NativeExecutionObservation[] = [];
   const observed = await router.onExecution(handle, (event) => received.push(event));
-  assert.equal(observed, subscription, "the router forwards the source's subscription without inventing identity or positions");
+  // The adapter's subscription object stays behind the boundary. The daemon gets the same identity and
+  // positions as data, with no value that the router made up.
+  assert.notEqual(observed, subscription);
+  assert.equal(observed.sourceId, subscription.sourceId);
+  assert.deepEqual(observed.position(), subscription.position());
   assert.equal(observed.sourceId, "opaque-observer-source");
   assert.deepEqual(observed.position(), { firstRetainedSequence: 1, latestSequence: 0 });
   const observation: NativeExecutionObservation = {
@@ -705,18 +927,29 @@ test("Cursor router ownership remains stable while its per-turn PID changes", as
     provider: "cursor", workAttemptId: "cursor-dynamic", roomId: "room", cwd: "/tmp/cursor",
     launchPolicy: { mode: "ask", force: false }, agentDisplayName: "DynamicCursor",
   });
+  const usage = { providerContinuationId: "cursor-session", compaction: null,
+    account: { state: "available" as const, windows: [{ id: "monthly", label: "Monthly", usedPercent: 20,
+      resetsAt: null, observedAt: "2026-10-11T00:00:00.000Z" }] },
+    context: { usedTokens: 74_514, capacityTokens: 256_000, observedAt: "2026-10-11T00:00:00.000Z" } };
+  adapter.readUsage = async exact => { assert.equal(exact, native); return usage; };
   assert.equal(handle.pid, null);
+  assert.deepEqual(await router.readUsage(handle), usage, "idle Cursor still reports account and context readings");
+  assert.equal(await router.readUsage({ ...handle, providerConnection: null }), null);
+  assert.equal(await router.readUsage({ ...handle, providerConnection: { kind: "cursor_cli", pid: null, processIdentity: "stale-birth" } }), null);
   const turn = router.runRoomTurn(handle, {
     inboxItemId: "inbox", sourceMessage: {}, activation: {}, actionId: "action",
   });
   await started;
   assert.equal(handle.pid, 8181, "public handle proxies the native per-turn PID");
+  assert.deepEqual(await router.readUsage(handle), usage, "running Cursor still reads through the same lane");
+  assert.equal(await router.readUsage({ ...handle, providerConnection: { ...handle.providerConnection!, processIdentity: "wrong-birth" } }), null);
   await router.controlTurn(handle);
   await router.stop(handle);
   assert.deepEqual(calls, ["control", "stop:8181"]);
   resolveTurn();
   await turn;
   assert.equal(handle.pid, null);
+  assert.deepEqual(await router.readUsage(handle), usage, "readings remain available after the turn finishes");
 });
 
 test("provider router accepts a missing connection only for the exact remembered Codex birth authority", async () => {
@@ -748,8 +981,6 @@ test("provider router accepts a missing connection only for the exact remembered
   assert.deepEqual(forwardedPolicy, policy, "cached port handles must forward recovered permission authority to the native adapter");
   assert.deepEqual(await router.attach({ ...alphaRef, providerConnection: null, launchPolicy: policy }), alpha);
   assert.deepEqual(forwardedConnection, alpha.providerConnection, "verified policy preserves repair from the exact cached connection");
-  assert.equal(await router.attach({ ...alphaRef, lifecycleAuthorityMode: "typed_shadow" }), null);
-  assert.equal(await router.attach({ ...alphaRef, lifecycleAuthorityMode: undefined }), null);
   assert.equal(await router.attach({ ...alphaRef, providerContinuationId: bravo.providerContinuationId! }), null);
   assert.equal(await router.attach({ ...alphaRef, providerConnection: bravo.providerConnection }), null);
   assert.deepEqual(
@@ -779,6 +1010,30 @@ test("provider router accepts a missing connection only for the exact remembered
     "codex:attach:alpha-attempt",
     "codex:attach:alpha-attempt",
   ], "connection mismatches are rejected by the router instead of delegated to an adapter");
+});
+
+test("provider router answers with the adapter's proof when the adapter stops a remembered Codex as its policy is bound", async () => {
+  const adapter = fakeAdapter("codex", []);
+  const router = new ProviderActionPortRouter({ codex: async () => adapter });
+  const alpha = await router.spawn({ provider: "codex", workAttemptId: "alpha-attempt", roomId: "room", cwd: "/tmp/alpha", launchPolicy: {} });
+  const ref: ProviderActionRef = { workAttemptId: alpha.workAttemptId, provider: "codex",
+    providerContinuationId: alpha.providerContinuationId!, providerConnection: alpha.providerConnection };
+  const policy = { approvalPolicy: "never", sandboxPolicy: { type: "readOnly", networkAccess: false } };
+  const stopped = { state: "terminal" as const, notices: ["Codex reported another policy, so LetAgents stopped the agent."], terminal: {
+    endedAt: "2026-08-31T08:00:05.000Z", exitCode: null, signal: "SIGTERM", terminalCause: "stopped" as const, providerContinuationId: alpha.providerContinuationId,
+    nativeRuntimeDeath: { kind: "codex_app_server" as const, pid: alpha.pid!, processIdentity: alpha.providerConnection!.processIdentity! },
+  } };
+  const nativeAttach = adapter.attach.bind(adapter);
+  // Without a policy the adapter is not asked again, and the remembered runtime is the answer.
+  assert.deepEqual(await router.attach(ref), alpha);
+  // With the policy the adapter binds it, and here it stops the runtime: its proof and its line are the answer, whole.
+  adapter.attach = async () => stopped;
+  assert.deepEqual(await router.attach({ ...ref, launchPolicy: policy }), stopped);
+  // An adapter that answers with another runtime, or with none, still attaches nothing.
+  adapter.attach = async () => null;
+  assert.equal(await router.attach({ ...ref, launchPolicy: policy }), null);
+  adapter.attach = async (input) => ({ ...(await nativeAttach(input))! });
+  assert.equal(await router.attach({ ...ref, launchPolicy: policy }), null);
 });
 
 test("provider router selects Open Model from an exact OpenCode connection", async () => {
@@ -811,37 +1066,45 @@ test("provider router selects Open Model from an exact OpenCode connection", asy
   ]);
 });
 
-test("provider router only reuses an Open Model handle under its frozen lifecycle authority", async () => {
-  const calls: string[] = [];
-  const adapter = fakeAdapter("open-model", calls);
-  const router = new ProviderActionPortRouter({ "open-model": async () => adapter });
-  const handle = await router.spawn({
-    provider: "open-model",
-    workAttemptId: "open-model-typed",
-    roomId: "room",
-    cwd: "/tmp/open-model",
-    launchPolicy: { permission: { "*": "allow" } },
-    deliveryMode: "daemon_inbox",
-    lifecycleAuthorityMode: "typed",
-    providerCredential: {
-      apiKey: "provider-secret",
-      baseUrl: "https://models.example.test/v1",
-      model: "open-model/test",
-    },
-  });
-  const ref: ProviderActionRef = {
-    provider: "open-model",
-    workAttemptId: handle.workAttemptId,
-    providerContinuationId: handle.providerContinuationId!,
-    providerConnection: handle.providerConnection,
-    lifecycleAuthorityMode: "typed",
-  };
+test("each durable connection kind names exactly one provider", () => {
+  assert.equal(providerFromConnection({ kind: "codex_app_server", url: "ws://127.0.0.1:1", pid: 1, processIdentity: "codex:1" }), "codex");
+  assert.equal(providerFromConnection({ kind: "claude_cli", pid: 1, processIdentity: "claude:1" }), "claude-code");
+  assert.equal(providerFromConnection({ kind: "cursor_cli", pid: null, processIdentity: null }), "cursor");
+  assert.equal(providerFromConnection({ kind: "opencode_server", url: "http://127.0.0.1:1", pid: 1, processIdentity: "opencode:1",
+    serverAuthPath: "/tmp/opencode.json" }), "open-model");
+  assert.equal(providerFromConnection({ kind: "antigravity_acp", pid: 1, processIdentity: "agy:1" }), "antigravity");
+  assert.equal(providerFromConnection({ kind: "antigravity_acp", pid: null, processIdentity: null }), "antigravity");
+  assert.equal(providerFromConnection(null), null);
+  assert.equal(providerFromConnection(undefined), null);
+  assert.equal(providerFromConnection({ kind: "gemini_cli" } as unknown as ProviderActionConnectionRef), null);
+});
 
-  assert.deepEqual(await router.attach(ref), handle);
-  assert.deepEqual(await router.attach({ ...ref, providerConnection: null }), handle);
-  assert.equal(await router.attach({ ...ref, lifecycleAuthorityMode: "typed_shadow" }), null);
-  assert.equal(await router.attach({ ...ref, lifecycleAuthorityMode: undefined }), null);
-  assert.deepEqual(calls, ["open-model:spawn:open-model-typed"]);
+test("provider router selects Antigravity from an exact ACP connection and refuses a conflicting provider", async () => {
+  const calls: string[] = [];
+  const adapter = fakeAdapter("antigravity", calls);
+  const router = new ProviderActionPortRouter({ antigravity: async () => adapter });
+  const spawned = await router.spawn({
+    provider: "antigravity", workAttemptId: "antigravity-attempt", roomId: "room", cwd: "/tmp/antigravity",
+    launchPolicy: { agentMode: "default", dangerouslySkipPermissions: false, hostDecision: "reject" },
+    deliveryMode: "daemon_inbox", lifecycleAuthorityMode: "typed",
+  });
+  assert.equal(spawned.providerConnection?.kind, "antigravity_acp");
+
+  const freshRouter = new ProviderActionPortRouter({ antigravity: async () => adapter });
+  const ref = {
+    workAttemptId: spawned.workAttemptId,
+    providerContinuationId: spawned.providerContinuationId!,
+    providerConnection: spawned.providerConnection,
+    lifecycleAuthorityMode: "typed" as const,
+  };
+  assert.deepEqual(await freshRouter.attach(ref), spawned, "the connection kind alone selects the Antigravity adapter");
+  const conflicting = new ProviderActionPortRouter({ antigravity: async () => adapter });
+  await assert.rejects(conflicting.attach({ ...ref, provider: "claude-code" }),
+    /Conflicting provider identities for supervised lifecycle control: claude-code, antigravity/);
+  assert.deepEqual(calls, [
+    "antigravity:spawn:antigravity-attempt",
+    "antigravity:attach:antigravity-attempt",
+  ]);
 });
 
 test("devMcpServerEntryFromEnv returns path only when both env gates are set", () => {
@@ -901,6 +1164,7 @@ test("daemon spawn gates the local MCP entry to supported providers and explicit
         return () => set.delete(listener);
       },
       onStream: () => () => {},
+      onExecution: (handle, listener) => runtimeReadySubscription(handle, listener),
     };
   }
 
@@ -912,18 +1176,19 @@ test("daemon spawn gates the local MCP entry to supported providers and explicit
     process.env.LETAGENTS_DEV_MCP_SERVER_ENTRY = "/absolute/dist/mcp/server.js";
     capturedSpawns.length = 0;
     const paths1 = {
-      lockPath: join(root, "d1.lock"), socketPath: join(root, "d1.sock"), manifestPath: join(root, "manifest1.json"), auditPath: join(root, "audit1.jsonl"),
+      lockPath: join(root, "d1.lock"), ...testNamedDaemonEndpoint(root, "d1"), manifestPath: join(root, "manifest1.json"), auditPath: join(root, "audit1.jsonl"),
       attemptsPath: join(root, "attempts1.json"), attemptsRoot: join(root, "attempts1"), workspaceRoot: root,
     };
     const codexEntry: DaemonManifestEntry = {
       id: "dev_gate_codex", room_id: "room", display_name: "CodexAgent", provider: "codex", model: null, charter: "poll", desired_state: "running", observed_state: "absent", condition: "none",
       permission_profile_id: "full_access", provider_launch_policy: { promptForInstallation: false }, created_by: "test", created_at: new Date().toISOString(), source_repo_path: source,
     };
-    const daemon1 = new SupervisorDaemon(paths1, "darwin", new ProviderActionPortRouter({ codex: async () => makeDevAdapter("codex") }), true);
+    const daemon1 = new SupervisorDaemon(paths1, "darwin", new ProviderActionPortRouter({ codex: async () => makeDevAdapter("codex") }), true, 15_000, undefined, {}, ownedTestDeliveryHttp, ownedTestGrantHttp);
     try {
       await daemon1.start();
       assert.equal((await daemonRequest(paths1.socketPath, "manifest.put", { entry: codexEntry })).ok, true);
-      await eventually(async () => ((await daemonRequest(paths1.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "working", "codex dev-gate spawn");
+      await installOwnedTestGrant(paths1.socketPath, codexEntry.id, codexEntry.room_id);
+      await eventually(async () => ((await daemonRequest(paths1.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "idle", "codex dev-gate spawn");
       assert.equal(capturedSpawns[0]?.devMcpServerEntryPath, "/absolute/dist/mcp/server.js", "codex + both gates: devMcpServerEntryPath must reach adapter");
     } finally {
       await daemon1.stop();
@@ -931,7 +1196,7 @@ test("daemon spawn gates the local MCP entry to supported providers and explicit
 
     capturedSpawns.length = 0;
     const cursorPaths = {
-      lockPath: join(root, "dc.lock"), socketPath: join(root, "dc.sock"), manifestPath: join(root, "manifestc.json"), auditPath: join(root, "auditc.jsonl"),
+      lockPath: join(root, "dc.lock"), ...testNamedDaemonEndpoint(root, "dc"), manifestPath: join(root, "manifestc.json"), auditPath: join(root, "auditc.jsonl"),
       attemptsPath: join(root, "attemptsc.json"), attemptsRoot: join(root, "attemptsc"), workspaceRoot: root,
     };
     const cursorEntry: DaemonManifestEntry = {
@@ -947,11 +1212,17 @@ test("daemon spawn gates the local MCP entry to supported providers and explicit
       "darwin",
       new ProviderActionPortRouter({ cursor: async () => makeDevAdapter("cursor") }),
       true,
+      15_000,
+      undefined,
+      {},
+      ownedTestDeliveryHttp,
+      ownedTestGrantHttp,
     );
     try {
       await cursorDaemon.start();
       assert.equal((await daemonRequest(cursorPaths.socketPath, "manifest.put", { entry: cursorEntry })).ok, true);
-      await eventually(async () => ((await daemonRequest(cursorPaths.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "working", "Cursor dev-gate spawn");
+      await installOwnedTestGrant(cursorPaths.socketPath, cursorEntry.id, cursorEntry.room_id);
+      await eventually(async () => ((await daemonRequest(cursorPaths.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "idle", "Cursor dev-gate spawn");
       assert.equal(capturedSpawns[0]?.devMcpServerEntryPath, "/absolute/dist/mcp/server.js");
     } finally {
       await cursorDaemon.stop();
@@ -960,17 +1231,18 @@ test("daemon spawn gates the local MCP entry to supported providers and explicit
     // Case 2: a stale generic Claude policy is narrowed to the selected supervised approval profile.
     capturedSpawns.length = 0;
     const paths2 = {
-      lockPath: join(root, "d2.lock"), socketPath: join(root, "d2.sock"), manifestPath: join(root, "manifest2.json"), auditPath: join(root, "audit2.jsonl"),
+      lockPath: join(root, "d2.lock"), ...testNamedDaemonEndpoint(root, "d2"), manifestPath: join(root, "manifest2.json"), auditPath: join(root, "audit2.jsonl"),
       attemptsPath: join(root, "attempts2.json"), attemptsRoot: join(root, "attempts2"), workspaceRoot: root,
     };
     const claudeEntry: DaemonManifestEntry = {
       id: "dev_gate_claude", room_id: "room", display_name: "ClaudeAgent", provider: "claude-code", model: null, charter: "poll", desired_state: "running", observed_state: "absent", condition: "none",
       permission_profile_id: "ask_before_write", provider_launch_policy: { permissionMode: "acceptEdits" }, created_by: "test", created_at: new Date().toISOString(), source_repo_path: source,
     };
-    const daemon2 = new SupervisorDaemon(paths2, "darwin", new ProviderActionPortRouter({ "claude-code": async () => makeDevAdapter("claude-code") }), true);
+    const daemon2 = new SupervisorDaemon(paths2, "darwin", new ProviderActionPortRouter({ "claude-code": async () => makeDevAdapter("claude-code") }), true, 15_000, undefined, {}, ownedTestDeliveryHttp, ownedTestGrantHttp);
     try {
       await daemon2.start();
       assert.equal((await daemonRequest(paths2.socketPath, "manifest.put", { entry: claudeEntry })).ok, true);
+      await installOwnedTestGrant(paths2.socketPath, claudeEntry.id, claudeEntry.room_id);
       await eventually(async () => capturedSpawns.length === 1, "Claude approval-profile spawn");
       assert.equal(capturedSpawns.length, 1);
       assert.equal((capturedSpawns[0]!.launchPolicy as Record<string, unknown>).permissionMode, "default");
@@ -983,10 +1255,10 @@ test("daemon spawn gates the local MCP entry to supported providers and explicit
     // not the interactive-worker generic ask-before-write default.
     capturedSpawns.length = 0;
     const paths3 = {
-      lockPath: join(root, "d3.lock"), socketPath: join(root, "d3.sock"), manifestPath: join(root, "manifest3.json"), auditPath: join(root, "audit3.jsonl"),
+      lockPath: join(root, "d3.lock"), ...testNamedDaemonEndpoint(root, "d3"), manifestPath: join(root, "manifest3.json"), auditPath: join(root, "audit3.jsonl"),
       attemptsPath: join(root, "attempts3.json"), attemptsRoot: join(root, "attempts3"), workspaceRoot: root,
     };
-    const daemon3 = new SupervisorDaemon(paths3, "darwin", new ProviderActionPortRouter({ "claude-code": async () => makeDevAdapter("claude-code") }), true);
+    const daemon3 = new SupervisorDaemon(paths3, "darwin", new ProviderActionPortRouter({ "claude-code": async () => makeDevAdapter("claude-code") }), true, 15_000, undefined, {}, ownedTestDeliveryHttp, ownedTestGrantHttp);
     try {
       await daemon3.start();
       assert.equal((await daemonRequest(paths3.socketPath, "manifest.put", { entry: {
@@ -995,7 +1267,8 @@ test("daemon spawn gates the local MCP entry to supported providers and explicit
         permission_profile_id: null,
         provider_launch_policy: { permissionMode: "acceptEdits" },
       } })).ok, true);
-      await eventually(async () => ((await daemonRequest(paths3.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "working", "Claude supervised default spawn");
+      await installOwnedTestGrant(paths3.socketPath, "dev_gate_claude_legacy_default", claudeEntry.room_id);
+      await eventually(async () => ((await daemonRequest(paths3.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "idle", "Claude supervised default spawn");
       assert.equal(capturedSpawns[0]?.permissionProfileId, "read_only");
       assert.deepEqual(capturedSpawns[0]?.launchPolicy, {
         permissionMode: "dontAsk",
@@ -1013,14 +1286,15 @@ test("daemon spawn gates the local MCP entry to supported providers and explicit
     delete process.env.LETAGENTS_DESKTOP_DEV_SERVER_URL;
     capturedSpawns.length = 0;
     const paths4 = {
-      lockPath: join(root, "d4.lock"), socketPath: join(root, "d4.sock"), manifestPath: join(root, "manifest4.json"), auditPath: join(root, "audit4.jsonl"),
+      lockPath: join(root, "d4.lock"), ...testNamedDaemonEndpoint(root, "d4"), manifestPath: join(root, "manifest4.json"), auditPath: join(root, "audit4.jsonl"),
       attemptsPath: join(root, "attempts4.json"), attemptsRoot: join(root, "attempts4"), workspaceRoot: root,
     };
-    const daemon4 = new SupervisorDaemon(paths4, "darwin", new ProviderActionPortRouter({ codex: async () => makeDevAdapter("codex") }), true);
+    const daemon4 = new SupervisorDaemon(paths4, "darwin", new ProviderActionPortRouter({ codex: async () => makeDevAdapter("codex") }), true, 15_000, undefined, {}, ownedTestDeliveryHttp, ownedTestGrantHttp);
     try {
       await daemon4.start();
       assert.equal((await daemonRequest(paths4.socketPath, "manifest.put", { entry: { ...codexEntry, id: "dev_gate_codex_nourl" } })).ok, true);
-      await eventually(async () => ((await daemonRequest(paths4.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "working", "codex no-dev-url spawn");
+      await installOwnedTestGrant(paths4.socketPath, "dev_gate_codex_nourl", codexEntry.room_id);
+      await eventually(async () => ((await daemonRequest(paths4.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "idle", "codex no-dev-url spawn");
       assert.equal(capturedSpawns[0]?.devMcpServerEntryPath, undefined, "codex + missing dev-url: devMcpServerEntryPath must be absent");
     } finally {
       await daemon4.stop();
@@ -1030,7 +1304,7 @@ test("daemon spawn gates the local MCP entry to supported providers and explicit
     else process.env.LETAGENTS_DESKTOP_DEV_SERVER_URL = savedUrl;
     if (savedEntry === undefined) delete process.env.LETAGENTS_DEV_MCP_SERVER_ENTRY;
     else process.env.LETAGENTS_DEV_MCP_SERVER_ENTRY = savedEntry;
-    await rm(root, { recursive: true, force: true });
+    await removeTestDirectory(root);
   }
 });
 
@@ -1164,6 +1438,7 @@ test("daemon convergence drives Claude through the router across stop and same-a
       return () => listeners.delete(listener);
     },
     onStream: () => () => {},
+    onExecution: (handle, listener) => runtimeReadySubscription(handle, listener),
   };
   const exitListeners = new Map<string, Set<(terminal: ProviderActionTerminal) => void>>();
   function lifecycleHandle(workAttemptId: string) {
@@ -1178,11 +1453,11 @@ test("daemon convergence drives Claude through the router across stop and same-a
   }
   const router = new ProviderActionPortRouter({ "claude-code": async () => adapter });
   const paths = {
-    lockPath: join(root, "daemon.lock"), socketPath: join(root, "daemon.sock"), manifestPath: join(root, "manifest.json"), auditPath: join(root, "audit.jsonl"),
+    lockPath: join(root, "daemon.lock"), ...testDaemonEndpoint(root), manifestPath: join(root, "manifest.json"), auditPath: join(root, "audit.jsonl"),
     attemptsPath: join(root, "attempts.json"), attemptsRoot: join(root, "attempt-data"), workspaceRoot: root,
     workerBindingsPath: join(root, "worker-bindings.json"),
   };
-  const daemon = new SupervisorDaemon(paths, "darwin", router, true);
+  const daemon = new SupervisorDaemon(paths, "darwin", router, true, 15_000, undefined, {}, ownedTestDeliveryHttp, ownedTestGrantHttp);
   const entry: DaemonManifestEntry = {
     id: "claude_supervised", room_id: "room", display_name: "Claude", provider: "claude-code", model: null, charter: "poll", desired_state: "running", observed_state: "absent", condition: "none",
     permission_profile_id: "full_access", provider_launch_policy: { permissionMode: "acceptEdits" }, created_by: "test", created_at: new Date().toISOString(), source_repo_path: source,
@@ -1190,21 +1465,21 @@ test("daemon convergence drives Claude through the router across stop and same-a
   try {
     await daemon.start();
     assert.equal((await daemonRequest(paths.socketPath, "manifest.put", { entry })).ok, true);
-    await eventually(async () => ((await daemonRequest(paths.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "working", "Claude router start");
+    await installOwnedTestGrant(paths.socketPath, entry.id, entry.room_id);
+    await eventually(async () => {
+      const current = ((await daemonRequest(paths.socketPath, "manifest.list")).result as Array<DaemonManifestEntry & {
+        worker_binding?: { execution_generation_id: string } | null;
+      }>)[0];
+      return current?.observed_state === "idle"
+        && current.condition === "none"
+        && Boolean(current.provider_ref?.execution_generation_id)
+        && current.worker_binding?.execution_generation_id === current.provider_ref?.execution_generation_id;
+    }, "Claude router start");
     const first = ((await daemonRequest(paths.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]!;
     assert.equal(first.provider_ref?.provider_connection?.kind, "claude_cli");
     assert.ok(first.work_attempt_id);
     const firstGeneration = first.provider_ref?.execution_generation_id;
     assert.ok(firstGeneration);
-    await new WorkerBindingStore(paths.workerBindingsPath, undefined, paths.manifestPath).bind({
-      entry_id: entry.id,
-      room_id: entry.room_id,
-      work_attempt_id: first.work_attempt_id!,
-      execution_generation_id: firstGeneration!,
-      agent_session_id: "agent_session_exact",
-      agent_session_token: "test-session-token",
-      api_url: "https://letagents.test",
-    });
     const controlParams = {
       id: entry.id,
       daemon_generation: ((await daemonRequest(paths.socketPath, "daemon.status")).result as { generation: number }).generation,
@@ -1238,7 +1513,6 @@ test("daemon convergence drives Claude through the router across stop and same-a
     assert.match(unowned.error ?? "", /exact room message|exact room turn|durable authority binding/i);
     assert.equal(calls.some((call) => call.startsWith("control:")), false,
       "session-level provider control is never dispatched without an exact daemon-owned room turn");
-    await new WorkerBindingStore(paths.workerBindingsPath, undefined, paths.manifestPath).unbind(entry.id);
     const fenceDirectory = join(dirname(first.workspace_path!), ".letagents-supervisor-workspace.fences");
     assert.equal((await daemonRequest(paths.socketPath, "manifest.set_desired_state", { id: entry.id, desired_state: "stopped" })).ok, true);
     await eventually(async () => ((await daemonRequest(paths.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "stopped", "Claude router stop");
@@ -1246,7 +1520,7 @@ test("daemon convergence drives Claude through the router across stop and same-a
     assert.equal((await daemonRequest(paths.socketPath, "manifest.set_desired_state", { id: entry.id, desired_state: "running" })).ok, true);
     await eventually(async () => {
       const resumed = ((await daemonRequest(paths.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]!;
-      return resumed.observed_state === "working" && resumed.provider_ref?.execution_generation_id !== firstGeneration;
+      return resumed.observed_state === "idle" && resumed.provider_ref?.execution_generation_id !== firstGeneration;
     }, "Claude router same-attempt resume");
     const resumed = ((await daemonRequest(paths.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]!;
     assert.equal(resumed.work_attempt_id, first.work_attempt_id);
@@ -1257,116 +1531,7 @@ test("daemon convergence drives Claude through the router across stop and same-a
     assert.ok(calls.some((call) => call.startsWith("resume:")));
   } finally {
     await daemon.stop();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("an mcp-polling provider cannot receive Inspector control without an exact daemon-owned turn", async () => {
-  // Regression guard for the Cursor routing bug: Cursor advertises only
-  // mcp_polling but applies a correction natively (its controlTurn stops the
-  // child and beginTurns the same session with the correction). Such a provider
-  // must NOT be routed into daemon stop-then-resend, which would strip the
-  // correction and enqueue a synthetic daemon-inbox row its mcp_polling lane
-  // could never pump. The fake below is that Cursor shape (mcp_polling +
-  // midTurnCorrection), registered under a proven-spawnable provider key so the
-  // daemon's capability-based routing is what's under test, not one provider's
-  // spawn lifecycle.
-  const root = await mkdtemp(join(tmpdir(), "letagents-router-native-correction-"));
-  const source = join(root, "source");
-  await mkdir(source);
-  await execFileAsync("git", ["init", source]);
-  await execFileAsync("git", ["-C", source, "config", "user.email", "router@example.invalid"]);
-  await execFileAsync("git", ["-C", source, "config", "user.name", "Router Test"]);
-  await writeFile(join(source, "README.md"), "router\n");
-  await execFileAsync("git", ["-C", source, "add", "README.md"]);
-  await execFileAsync("git", ["-C", source, "commit", "-m", "fixture"]);
-  await execFileAsync("git", ["-C", source, "remote", "add", "origin", source]);
-
-  const calls: string[] = [];
-  let nextPid = 6000;
-  const continuation = "native-correction-continuation";
-  const exitListeners = new Map<string, Set<(terminal: ProviderActionTerminal) => void>>();
-  function lifecycleHandle(workAttemptId: string) {
-    const pid = ++nextPid;
-    return {
-      workAttemptId, pid, providerContinuationId: continuation,
-      providerConnection: { kind: "claude_cli" as const, pid, processIdentity: `native:${pid}` },
-      observedState: () => "working" as const,
-    };
-  }
-  const adapter: NativeProviderAdapter = {
-    // mcp_polling lane, but midTurnCorrection: it resumes the correction through
-    // its own controlTurn (restart+resume), so the daemon routes natively rather
-    // than stripping the correction into a daemon-inbox row nothing could pump.
-    capabilities: () => ({ resume: true, midTurnInjection: false, midTurnCorrection: true, transcriptAccess: true, permissionPromptBridging: false, survivesRestart: false, turnControl: "restart_resume" }),
-    async spawn(input) { calls.push(`spawn:${input.workAttemptId}`); return lifecycleHandle(input.workAttemptId); },
-    async attach() { return null; },
-    async resume(ref, input) { calls.push(`resume:${ref.workAttemptId}`); return lifecycleHandle(input.workAttemptId); },
-    async poke() { throw new Error("poke unavailable"); },
-    async controlTurn(handle, correction, options) {
-      await options?.markDispatched?.();
-      calls.push(`control:${handle.workAttemptId}:${correction ?? "stop"}`);
-      // The native path receives the correction verbatim and resumes the session.
-      return { capability: "restart_resume" as const, interrupted: true, resumed: Boolean(correction), state: correction ? "working" as const : "idle" as const };
-    },
-    async stop(handle) {
-      calls.push(`stop:${handle.workAttemptId}`);
-      const terminal = { endedAt: new Date().toISOString(), exitCode: 0, signal: "SIGTERM", terminalCause: "stopped" as const, providerContinuationId: handle.providerContinuationId };
-      queueMicrotask(() => exitListeners.get(handle.workAttemptId)?.forEach((listener) => listener(terminal)));
-      return terminal;
-    },
-    onExit(handle, listener) {
-      const listeners = exitListeners.get(handle.workAttemptId) ?? new Set<(terminal: ProviderActionTerminal) => void>();
-      listeners.add(listener); exitListeners.set(handle.workAttemptId, listeners);
-      return () => listeners.delete(listener);
-    },
-    onStream: () => () => {},
-  };
-  const router = new ProviderActionPortRouter({ "claude-code": async () => adapter });
-  const paths = {
-    lockPath: join(root, "daemon.lock"), socketPath: join(root, "daemon.sock"), manifestPath: join(root, "manifest.json"), auditPath: join(root, "audit.jsonl"),
-    attemptsPath: join(root, "attempts.json"), attemptsRoot: join(root, "attempt-data"), workspaceRoot: root,
-    workerBindingsPath: join(root, "worker-bindings.json"),
-  };
-  const daemon = new SupervisorDaemon(paths, "darwin", router, true);
-  const entry: DaemonManifestEntry = {
-    id: "native_correction_supervised", room_id: "room", display_name: "NativeCorrection", provider: "claude-code", model: null, charter: "poll", desired_state: "running", observed_state: "absent", condition: "none",
-    permission_profile_id: "full_access", provider_launch_policy: { permissionMode: "acceptEdits" }, created_by: "test", created_at: new Date().toISOString(), source_repo_path: source,
-  };
-  try {
-    await daemon.start();
-    assert.equal((await daemonRequest(paths.socketPath, "manifest.put", { entry })).ok, true);
-    await eventually(async () => ((await daemonRequest(paths.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]?.observed_state === "working", "native-correction router start");
-    const first = ((await daemonRequest(paths.socketPath, "manifest.list")).result as DaemonManifestEntry[])[0]!;
-    const firstGeneration = first.provider_ref?.execution_generation_id;
-    await new WorkerBindingStore(paths.workerBindingsPath, undefined, paths.manifestPath).bind({
-      entry_id: entry.id, room_id: entry.room_id, work_attempt_id: first.work_attempt_id!, execution_generation_id: firstGeneration!,
-      agent_session_id: "agent_session_exact", agent_session_token: "test-session-token", api_url: "https://letagents.test",
-    });
-    const controlled = await daemonRequest(paths.socketPath, "manifest.control_turn", {
-      id: entry.id,
-      daemon_generation: ((await daemonRequest(paths.socketPath, "daemon.status")).result as { generation: number }).generation,
-      room_id: entry.room_id, work_attempt_id: first.work_attempt_id, execution_generation_id: firstGeneration,
-      provider_continuation_id: continuation, provider_turn_id: "missing-turn",
-      inbox_item_id: "missing-inbox", source_message_id: "missing-message",
-      action_id: "human-control-1", action_sequence: 1, correction: "Use the revised direction",
-    });
-    assert.equal(controlled.ok, false);
-    assert.match(controlled.error ?? "", /daemon-owned exact room turn/i);
-    assert.deepEqual(calls.filter((call) => call.startsWith("control:")), [],
-      "Inspector authority is room-turn scoped, never a provider-session-wide interrupt");
-  } finally {
-    await daemon.stop();
-    // No synthetic correction row was enqueued into a lane that could never pump it.
-    const inbox = new SupervisedAgentInboxStore(paths.manifestPath);
-    try {
-      assert.equal(
-        (await inbox.receipts(entry.id)).find((receipt) => receipt.source_message_id === "correction:human-control-1"),
-        undefined,
-        "a native-correction provider must not enqueue a daemon-inbox correction row",
-      );
-    } finally { await inbox.close(); }
-    await rm(root, { recursive: true, force: true });
+    await removeTestDirectory(root);
   }
 });
 
@@ -1376,7 +1541,7 @@ test("daemon restart quarantines pre-target turn controls for explicit resolutio
   const adapter = fakeAdapter("claude-code", calls);
   const router = new ProviderActionPortRouter({ "claude-code": async () => adapter });
   const paths = {
-    lockPath: join(root, "daemon.lock"), socketPath: join(root, "daemon.sock"), manifestPath: join(root, "manifest.json"), auditPath: join(root, "audit.jsonl"),
+    lockPath: join(root, "daemon.lock"), ...testDaemonEndpoint(root), manifestPath: join(root, "manifest.json"), auditPath: join(root, "audit.jsonl"),
     attemptsPath: join(root, "attempts.json"), attemptsRoot: join(root, "attempt-data"), workspaceRoot: root,
     workerBindingsPath: join(root, "worker-bindings.json"),
   };
@@ -1453,7 +1618,7 @@ test("daemon restart quarantines pre-target turn controls for explicit resolutio
     },
   };
   try {
-    await new ManifestStore(paths.manifestPath).write(0, [entry, preparedEntry, appliedEntry, historicalEntry]);
+    await new ManifestStore(paths.manifestPath).write([entry, preparedEntry, appliedEntry, historicalEntry]);
     await daemon.start();
     const recoveredEntries = (await daemonRequest(paths.socketPath, "manifest.list")).result as DaemonManifestEntry[];
     const recovered = recoveredEntries.find((candidate) => candidate.id === entry.id)?.turn_control;
@@ -1543,14 +1708,14 @@ test("daemon restart quarantines pre-target turn controls for explicit resolutio
     assert.match(appliedDuplicate.error ?? "", /room_id is required|causal target/i);
   } finally {
     await daemon.stop();
-    await rm(root, { recursive: true, force: true });
+    await removeTestDirectory(root);
   }
 });
 
 test("operator-applied legacy native correction settles its interrupted FIFO row instead of retrying it", async () => {
   const root = await mkdtemp(join(tmpdir(), "la-ncr-"));
   const paths = {
-    lockPath: join(root, "daemon.lock"), socketPath: join(root, "daemon.sock"), manifestPath: join(root, "manifest.json"), auditPath: join(root, "audit.jsonl"),
+    lockPath: join(root, "daemon.lock"), ...testDaemonEndpoint(root), manifestPath: join(root, "manifest.json"), auditPath: join(root, "audit.jsonl"),
     attemptsPath: join(root, "attempts.json"), attemptsRoot: join(root, "attempt-data"), workspaceRoot: root,
     workerBindingsPath: join(root, "worker-bindings.json"),
   };
@@ -1578,7 +1743,7 @@ test("operator-applied legacy native correction settles its interrupted FIFO row
   const router = new ProviderActionPortRouter({ codex: async () => fakeAdapter("codex", []) });
   let daemon: SupervisorDaemon | null = null;
   try {
-    await store.write(0, [{ ...seeded, turn_control: undefined }]);
+    await store.write([{ ...seeded, turn_control: undefined }]);
     const row = await inbox.enqueueCorrection({
       agent_id: seeded.id, room_id: seeded.room_id, source_message_id: "native-A",
       source_message: { text: "A" }, activation: { decision: "activate" },
@@ -1615,14 +1780,14 @@ test("operator-applied legacy native correction settles its interrupted FIFO row
     await daemon?.stop().catch(() => undefined);
     await store.close().catch(() => undefined);
     await inbox.close().catch(() => undefined);
-    await rm(root, { recursive: true, force: true });
+    await removeTestDirectory(root);
   }
 });
 
 test("operator resolution remains available after the controlled runtime is detached or replaced", async () => {
   const root = await mkdtemp(join(tmpdir(), "la-historical-control-"));
   const paths = {
-    lockPath: join(root, "daemon.lock"), socketPath: join(root, "daemon.sock"),
+    lockPath: join(root, "daemon.lock"), ...testDaemonEndpoint(root),
     manifestPath: join(root, "daemon-state.sqlite"), auditPath: join(root, "audit.jsonl"),
   };
   const workAttemptId = "11111111-1111-4111-8111-111111111111";
@@ -1656,7 +1821,7 @@ test("operator resolution remains available after the controlled runtime is deta
   const store = new ManifestStore(paths.manifestPath);
   let daemon: SupervisorDaemon | null = null;
   try {
-    await store.write(0, [detached, replaced]);
+    await store.write([detached, replaced]);
     await store.close();
     const database = new DatabaseSync(paths.manifestPath);
     database.prepare(`INSERT INTO work_attempts
@@ -1698,7 +1863,7 @@ test("operator resolution remains available after the controlled runtime is deta
   } finally {
     await daemon?.stop().catch(() => undefined);
     await store.close().catch(() => undefined);
-    await rm(root, { recursive: true, force: true });
+    await removeTestDirectory(root);
   }
 });
 
@@ -1729,4 +1894,199 @@ test("Claude permissions route exact native turn evidence and one-shot dispatch"
     await router.spawn({ provider: "claude-code", workAttemptId: "permission", roomId: "room", cwd: "/repo", launchPolicy: {} });
   } }), /binding changed/);
   assert.equal(calls.filter(value => value === "send").length, 1);
+});
+
+test("a provider's launch notices reach the daemon with its handle", async () => {
+  const adapter = fakeAdapter("codex", []);
+  const spawn = adapter.spawn.bind(adapter);
+  adapter.spawn = async (request) => Object.assign(await spawn(request), { launchNotices: ["Plugin boundary not in effect: no git."] });
+  const router = new ProviderActionPortRouter({ codex: async () => adapter });
+  const handle = await router.spawn({ provider: "codex", workAttemptId: "notice", roomId: "room", cwd: "/repo", launchPolicy: {} });
+  assert.deepEqual(handle.launchNotices, ["Plugin boundary not in effect: no git."]);
+  const quiet = await new ProviderActionPortRouter({ codex: async () => fakeAdapter("codex", []) })
+    .spawn({ provider: "codex", workAttemptId: "quiet", roomId: "room", cwd: "/repo", launchPolicy: {} });
+  assert.equal(quiet.launchNotices, undefined);
+});
+
+test("a handle says its process was started with the owner's setup exactly when the provider's own handle does, and the record on a reference reaches the provider", async () => {
+  const adapter = fakeAdapter("codex", []);
+  const spawn = adapter.spawn.bind(adapter);
+  adapter.spawn = async (request) => Object.assign(await spawn(request), { ownerSetup: request.homeHarness === true });
+  const attached: Array<boolean | undefined> = [];
+  const attach = adapter.attach.bind(adapter);
+  adapter.attach = async (ref) => { attached.push(ref.ownerSetup); return attach(ref); };
+  const router = new ProviderActionPortRouter({ codex: async () => adapter });
+  const withSetup = await router.spawn({ provider: "codex", workAttemptId: "owner", roomId: "room", cwd: "/repo", launchPolicy: {}, homeHarness: true });
+  assert.equal(withSetup.ownerSetup, true);
+  // Every later view of the same process says the same, a re-attach included.
+  assert.equal((await router.attachAction("none", "owner")).state, "absent");
+  const again = await router.attach({ workAttemptId: "owner", providerContinuationId: "continuation:owner", provider: "codex", ownerSetup: true });
+  assert.ok(again && !("state" in again));
+  assert.equal(again.ownerSetup, true);
+
+  const without = await router.spawn({ provider: "codex", workAttemptId: "plain", roomId: "room", cwd: "/repo", launchPolicy: {} });
+  assert.equal(Object.hasOwn(without, "ownerSetup"), false, "an agent without the setup carries no such key at all");
+
+  // A process the router does not hold yet: the daemon's record goes to the provider with the reference, as it is.
+  const fresh = new ProviderActionPortRouter({ codex: async () => adapter });
+  await fresh.attach({ workAttemptId: "owner", providerContinuationId: "continuation:owner", provider: "codex", ownerSetup: true });
+  await fresh.attach({ workAttemptId: "plain", providerContinuationId: "continuation:plain", provider: "codex" });
+  assert.deepEqual(attached, [true, undefined]);
+});
+
+test("the router asks the adapter how the current handle takes images, and answers none for any other handle", async () => {
+  const adapter = fakeAdapter("open-model", []);
+  const asked: Array<{ workAttemptId: string; pid: number | null }> = [];
+  adapter.roomTurnImageDelivery = (nativeHandle) => {
+    asked.push({ workAttemptId: nativeHandle.workAttemptId, pid: nativeHandle.pid });
+    return "file";
+  };
+  const router = new ProviderActionPortRouter({ "open-model": async () => adapter });
+  const spawn = { provider: "open-model", workAttemptId: "images", roomId: "room", cwd: "/repo", launchPolicy: {} };
+  const handle = await router.spawn(spawn);
+
+  assert.equal(await router.roomTurnImageDelivery(handle), "file", "the adapter's answer is passed through");
+  assert.deepEqual(asked, [{ workAttemptId: "images", pid: handle.pid }], "the adapter is asked once, about the native handle");
+  adapter.roomTurnImageDelivery = () => "memory";
+  assert.equal(await router.roomTurnImageDelivery(handle), "memory", "every turn is asked afresh");
+  adapter.roomTurnImageDelivery = () => null;
+  assert.equal(await router.roomTurnImageDelivery(handle), null, "an adapter can say it takes none");
+
+  adapter.roomTurnImageDelivery = (nativeHandle) => { asked.push({ workAttemptId: nativeHandle.workAttemptId, pid: nativeHandle.pid }); return "file"; };
+  asked.length = 0;
+  const neverSpawned = { ...handle, workAttemptId: "never-spawned" };
+  assert.equal(await router.roomTurnImageDelivery(neverSpawned), null, "a handle the router never held");
+  assert.equal(await router.roomTurnImageDelivery({ ...handle, providerContinuationId: "forged" }), null, "a handle with another continuation");
+  assert.equal(await router.roomTurnImageDelivery({ ...handle, pid: (handle.pid ?? 0) + 1 }), null, "a handle with another process");
+  assert.deepEqual(asked, [], "the adapter is never asked about a handle the router does not own");
+
+  const replacement = await router.spawn(spawn);
+  assert.notEqual(replacement.pid, handle.pid, "the same attempt now has a new process");
+  assert.equal(await router.roomTurnImageDelivery(handle), null, "the replaced handle");
+  assert.equal(await router.roomTurnImageDelivery(replacement), "file", "the current handle");
+  assert.deepEqual(asked, [{ workAttemptId: "images", pid: replacement.pid }]);
+});
+
+test("the router asks the adapter which files the current handle opens, and answers none for any other handle", async () => {
+  const adapter = fakeAdapter("open-model", []);
+  const router = new ProviderActionPortRouter({ "open-model": async () => adapter });
+  const spawn = { provider: "open-model", workAttemptId: "files", roomId: "room", cwd: "/repo", launchPolicy: {} };
+  const handle = await router.spawn(spawn);
+  assert.equal(await router.roomTurnFileAccess(handle), null, "an adapter without the question opens none");
+  adapter.roomTurnFileAccess = () => ({ text: true, pdf: false });
+  assert.deepEqual(await router.roomTurnFileAccess(handle), { text: true, pdf: false });
+  assert.equal(await router.roomTurnFileAccess({ ...handle, workAttemptId: "never-spawned" }), null, "a handle the router never held");
+  assert.equal(await router.roomTurnFileAccess({ ...handle, pid: (handle.pid ?? 0) + 1 }), null, "a handle with another process");
+  const replacement = await router.spawn(spawn);
+  assert.equal(await router.roomTurnFileAccess(handle), null, "the replaced handle");
+  assert.deepEqual(await router.roomTurnFileAccess(replacement), { text: true, pdf: false });
+});
+
+test("the router answers no image delivery when the adapter has no such question", async () => {
+  const adapter = fakeAdapter("codex", []);
+  assert.equal(Object.hasOwn(adapter, "roomTurnImageDelivery"), false);
+  const router = new ProviderActionPortRouter({ codex: async () => adapter });
+  const handle = await router.spawn({ provider: "codex", workAttemptId: "plain", roomId: "room", cwd: "/repo", launchPolicy: {} });
+  assert.equal(await router.roomTurnImageDelivery(handle), null);
+});
+
+test("usage reads use the acquired native connection and discard replacement responses", async () => {
+  const adapter = fakeAdapter("codex", []);
+  const router = new ProviderActionPortRouter({ codex: async () => adapter });
+  const request = { provider: "codex", workAttemptId: "usage", roomId: "room", cwd: "/repo", launchPolicy: {} };
+  const handle = await router.spawn(request);
+  const usage = { providerContinuationId: handle.providerContinuationId!, account: { state: "available" as const, windows: [] }, context: null, compaction: null };
+  adapter.readUsage = async () => usage;
+  assert.deepEqual(await router.readUsage(handle), usage);
+  assert.equal(await router.readUsage({ ...handle, providerConnection: { ...handle.providerConnection!, processIdentity: "different-birth" } }), null);
+  let resolve!: (value: typeof usage) => void;
+  adapter.readUsage = () => new Promise(done => { resolve = done; });
+  const reading = router.readUsage(handle);
+  await router.spawn(request);
+  resolve(usage);
+  assert.equal(await reading, null);
+});
+
+test("the inspector detail request passes the Overview's refresh flag, and only a true one", async () => {
+  const { createDaemonControlRequestHandler } = await import("../control-request-router.js");
+  const { DAEMON_PROTOCOL_VERSION } = await import("#daemon-contract/index.js");
+  const calls: unknown[][] = [];
+  const operations = new Proxy({}, { get: (_target, name) => name === "getAgentInspectorDetail"
+    ? (...args: unknown[]) => { calls.push(args); return { ok: true }; } : undefined }) as any;
+  const handle = createDaemonControlRequestHandler({ assertCurrent: async () => {}, currentGeneration: () => 1, isHandoffScheduled: () => false }, operations);
+  const request = (params: Record<string, unknown>) => handle({ version: DAEMON_PROTOCOL_VERSION, id: "1", method: "supervisor.get_agent_inspector_detail", params } as any);
+  await request({ entry_id: "agent", room_id: "room", source_message_id: null });
+  await request({ entry_id: "agent", room_id: "room", source_message_id: "msg", refresh_account_usage: true });
+  await request({ entry_id: "agent", room_id: "room", source_message_id: null, refresh_account_usage: false });
+  assert.deepEqual(calls, [["agent", "room", null, false], ["agent", "room", "msg", true], ["agent", "room", null, false]]);
+  await assert.rejects(request({ entry_id: "agent", room_id: "room", source_message_id: null, refresh_account_usage: "yes" }));
+});
+
+test("a usage read may refresh the account's limits only when its caller asks", async () => {
+  const adapter = fakeAdapter("codex", []);
+  const router = new ProviderActionPortRouter({ codex: async () => adapter });
+  const handle = await router.spawn({ provider: "codex", workAttemptId: "usage-refresh", roomId: "room", cwd: "/repo", launchPolicy: {} });
+  const usage = { providerContinuationId: handle.providerContinuationId!, account: { state: "available" as const, windows: [] }, context: null, compaction: null };
+  const seen: unknown[] = [];
+  adapter.readUsage = async (_handle: unknown, options?: unknown) => { seen.push(options); return usage; };
+  await router.readUsage(handle);
+  await router.readUsage(handle, { refreshAccount: true });
+  await router.readUsage(handle, { refreshAccount: false });
+  assert.deepEqual(seen, [{ refreshAccount: false }, { refreshAccount: true }, { refreshAccount: false }]);
+});
+
+for (const race of ["turn_started", "turn_finished", "continuation", "owned_handle", "exit"] as const) {
+  test(`Cursor usage discards a reading after ${race} changes during inspection`, async () => {
+    let pid: number | null = race === "turn_finished" ? 123 : null;
+    const makeNative = () => ({ workAttemptId: "cursor-usage-race", providerContinuationId: "cursor-session",
+      get pid() { return pid; },
+      get providerConnection() { return { kind: "cursor_cli" as const, pid, processIdentity: pid === null ? null : `cursor:${pid}` }; },
+      observedState: () => pid === null ? "idle" as const : "working" as const });
+    let native = makeNative();
+    let release!: () => void;
+    let exit!: (terminal: ProviderActionTerminal) => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0;
+    const adapter: NativeProviderAdapter = { ...fakeAdapter("claude-code", []), spawn: async () => native,
+      onExit: (_handle, listener) => { exit = listener; return () => {}; },
+      readUsage: async () => { reads++; await gate; return { providerContinuationId: "cursor-session",
+        account: { state: "unavailable", windows: [] }, context: null, compaction: null }; } };
+    const router = new ProviderActionPortRouter({ cursor: async () => adapter });
+    const request = { provider: "cursor", workAttemptId: native.workAttemptId, roomId: "room", cwd: "/repo", launchPolicy: {} };
+    const handle = await router.spawn(request);
+    const pending = router.readUsage(handle);
+    assert.equal(reads, 1, "the exact idle or working lane reaches the reader");
+    if (race === "turn_started") pid = 456;
+    else if (race === "turn_finished") pid = null;
+    else if (race === "continuation") native.providerContinuationId = "new-session";
+    else if (race === "owned_handle") { native = makeNative(); await router.spawn(request); }
+    else exit({ endedAt: "2026-10-11T00:00:00.000Z", exitCode: 0, signal: null, terminalCause: "stopped", providerContinuationId: "cursor-session" });
+    release();
+    assert.equal(await pending, null);
+  });
+}
+
+test("usage does not accept a missing process identity outside the exact idle Cursor lane", async () => {
+  for (const provider of ["codex", "claude-code", "open-model"] as const) {
+    const base = nativeHandle(provider, "usage-no-process", "session");
+    const native = { ...base, pid: null, providerConnection: { ...base.providerConnection, pid: null, processIdentity: null } };
+    let reads = 0;
+    const adapter: NativeProviderAdapter = { ...fakeAdapter(provider, []), spawn: async () => native,
+      readUsage: async () => { reads++; return null; } };
+    const router = new ProviderActionPortRouter({ [provider]: async () => adapter });
+    const handle = await router.spawn({ provider, workAttemptId: native.workAttemptId, roomId: "room", cwd: "/repo", launchPolicy: {} });
+    assert.equal(await router.readUsage(handle), null);
+    assert.equal(reads, 0);
+  }
+});
+
+test("the router's bundled runtime check runs the injected verifier once per call and has nothing to verify without a build", async () => {
+  let calls = 0;
+  const router = new ProviderActionPortRouter({}, async () => { calls += 1; });
+  await router.verifyBundledRuntime();
+  await router.verifyBundledRuntime();
+  assert.equal(calls, 2, "the verifier itself decides what is cached");
+  await assert.rejects(new ProviderActionPortRouter({}, async () => { throw new Error("tree mismatch"); }).verifyBundledRuntime(), /tree mismatch/);
+  // The default verifier imports the Electron build tree; with no bundled runtime in this process it resolves.
+  await new ProviderActionPortRouter().verifyBundledRuntime();
 });

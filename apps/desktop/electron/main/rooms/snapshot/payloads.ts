@@ -1,6 +1,8 @@
+import type { AgentAvatar } from "../../../../../../shared/agent-avatar.mjs";
 import type {
   DesktopReasoningSession,
   DesktopRoomSharedArtifactDetail,
+  DesktopSnapshotSourceKey,
   DesktopSnapshotSourceStates,
 } from "../../../ipc-types.js";
 import type { GitHubEventsResponse } from "../events.js";
@@ -56,6 +58,7 @@ export interface FocusRoomsResponse {
 
 export interface ParticipantsResponse {
   participants?: Array<{
+    avatar?: AgentAvatar | null;
     participant_key: string;
     kind: "human" | "agent";
     display_name: string;
@@ -76,6 +79,7 @@ export interface ParticipantsResponse {
 
 export interface PresenceResponse {
   presence?: Array<{
+    avatar?: AgentAvatar | null;
     room_id: string;
     actor_label: string;
     agent_key: string | null;
@@ -156,6 +160,8 @@ export interface ActivityEntryPayload {
     display_name: string;
     kind: "human" | "agent";
     actor_label?: string | null;
+    agent_key?: string | null;
+    github_login?: string | null;
     owner_label?: string | null;
     ide_label?: string | null;
     repo_branch?: string | null;
@@ -227,10 +233,14 @@ export interface RoomSnapshotData {
   participantsData: ParticipantsResponse;
   presenceData: PresenceResponse;
   reasoningData: ReasoningResponse;
+  /** Live sessions; an older server answers with reasoning sessions, which the mapper leaves out. */
+  liveActivityData: ReasoningResponse;
   activityHistoryData: ActivityHistoryResponse;
   roomArtifactsData: RoomArtifactsResponse;
   boardSettingsData: BoardSettingsResponse;
   messagesData: MessagesResponse;
   githubEventsData: GitHubEventsResponse | null;
   sourceStates: DesktopSnapshotSourceStates;
+  /** Sources this read left out; see `DesktopRoomSnapshot.unloadedSources`. */
+  unloadedSources?: readonly DesktopSnapshotSourceKey[];
 }

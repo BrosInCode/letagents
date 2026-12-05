@@ -10,7 +10,23 @@ import type {
   Task,
 } from "../db.js";
 import type { MessageRecipientAgentTarget } from "../db/types.js";
+import type { ReasoningSessionKind } from "../db/schema.js";
+import {
+  ROOM_RESOURCE_AGENT_APPROVAL,
+  ROOM_RESOURCE_AGENT_WORK,
+  ROOM_RESOURCE_EXECUTION_DELEGATION,
+  ROOM_RESOURCE_MESSAGE_REACTIONS,
+  ROOM_RESOURCE_MESSAGE_PINS,
+  ROOM_RESOURCE_WAKE_RULES,
+  ROOM_RESOURCE_INVALIDATION_RESOURCES,
+  type RoomResourceInvalidationResource,
+} from "../../../shared/room-resource-invalidation.mjs";
 import type { ActivityEvent } from "../rental/activity-emitter.js";
+import {
+  ROOM_JOIN_REQUEST_CHANGED,
+  readRoomJoinRequestChangedEvent,
+  type RoomJoinRequestChangedEvent,
+} from "../rooms/join-request-events.js";
 import type { MessageInfoUpdatedEvent } from "./message-info-events.js";
 import type { RoomMessageOverlayTarget } from "./room-message-overlays.js";
 
@@ -28,8 +44,15 @@ export type RoomEvent =
     roomId: string;
     message: Message;
     recipientAgentTargetSet: ReadonlySet<string>;
+    /**
+     * A reply-turn wake: only worker subscriptions of these durable agent
+     * keys receive it. Absent for routing passes, which reach everyone.
+     */
+    wakeAgentKeys?: ReadonlySet<string>;
   }
   | { kind: "task_updated"; roomId: string; task: Task }
+  /** A card left the board (a merged tracker duplicate). */
+  | { kind: "task_removed"; roomId: string; taskId: string }
   | { kind: "github_event_updated"; roomId: string; event: GitHubRoomEvent }
   | {
     kind: "reasoning_updated";
@@ -37,13 +60,18 @@ export type RoomEvent =
     session: ReasoningSession;
     update: ReasoningSessionUpdate | null;
   }
-  | { kind: "reasoning_removed"; roomId: string; sessionId: string }
+  | { kind: "reasoning_removed"; roomId: string; sessionId: string; sessionKind: ReasoningSessionKind }
   | { kind: "artifact_updated"; roomId: string; artifact: RoomSharedArtifact | null }
   | { kind: "rental_activity_created"; roomId: string; activity: ActivityEvent }
   | { kind: "message_info_updated"; roomId: string; messageIds: string[] | null }
-  | { kind: "agent_work_invalidated"; roomId: string }
-  | { kind: "agent_approval_invalidated"; roomId: string }
-  | { kind: "execution_delegation_invalidated"; roomId: string };
+  /** Pointer-only: consumers re-read the resource through its own authorized route. */
+  | { kind: "resource_invalidated"; roomId: string; resource: RoomResourceInvalidationResource }
+  /**
+   * Someone asked to join a members-only room, or the request was answered.
+   * It names the person who asked, so only a room admin's subscription may
+   * accept it (the stream route checks the role).
+   */
+  | { kind: "join_request_changed"; roomId: string; accessRoomId: string; roomDisplayName: string; request: RoomJoinRequestChangedEvent["request"] };
 
 export type RoomEventKind = RoomEvent["kind"];
 export const MESSAGE_CREATED_EVENT_KINDS: ReadonlySet<RoomEventKind> = new Set(["message_created", "message_routed"]);
@@ -118,7 +146,14 @@ interface EventSourceDeps {
   agentWorkEvents?: EventEmitter;
   agentApprovalEvents?: EventEmitter;
   executionDelegationEvents?: EventEmitter;
+  wakeRuleEvents?: EventEmitter;
+  messageReactionEvents?: EventEmitter;
+  messagePinEvents?: EventEmitter;
+  /** `room_resource:invalidated` with `{ projectId, resource }`: the LetAgents API resources. */
+  roomResourceEvents?: EventEmitter;
+  joinRequestEvents?: EventEmitter;
   bridgeLossEvents?: EventEmitter;
+  contentDeletionEvents?: EventEmitter;
 }
 
 const DEFAULT_MAX_BUFFERED_EVENTS_PER_ROOM = 256;
@@ -217,6 +252,7 @@ export class RoomEventBroker {
         projectId: string;
         message: Message;
         recipientAgentTargets?: readonly MessageRecipientAgentTarget[];
+        wakeAgentKeys?: readonly string[];
       };
       const recipientAgentTargetSet = createRecipientAgentTargetSet(event.recipientAgentTargets ?? []);
       return {
@@ -224,11 +260,18 @@ export class RoomEventBroker {
         roomId: event.projectId,
         message: event.message,
         recipientAgentTargetSet,
+        ...(Array.isArray(event.wakeAgentKeys)
+          ? { wakeAgentKeys: new Set(event.wakeAgentKeys.filter((key) => typeof key === "string" && key)) }
+          : {}),
       };
     });
     this.addSource(deps.taskEvents, "task:updated", (payload) => {
       const event = payload as { projectId: string; task: Task };
       return { kind: "task_updated", roomId: event.projectId, task: event.task };
+    });
+    this.addSource(deps.taskEvents, "task:removed", (payload) => {
+      const event = payload as { projectId: string; taskId: string };
+      return { kind: "task_removed", roomId: event.projectId, taskId: event.taskId };
     });
     if (deps.githubRoomEvents) {
       this.addSource(deps.githubRoomEvents, "github_event:updated", (payload) => {
@@ -250,8 +293,13 @@ export class RoomEventBroker {
       };
     });
     this.addSource(deps.reasoningEvents, "reasoning:removed", (payload) => {
-      const event = payload as { projectId: string; session_id: string };
-      return { kind: "reasoning_removed", roomId: event.projectId, sessionId: event.session_id };
+      const event = payload as { projectId: string; session_id: string; kind?: ReasoningSessionKind };
+      return {
+        kind: "reasoning_removed",
+        roomId: event.projectId,
+        sessionId: event.session_id,
+        sessionKind: event.kind === "live" ? "live" : "reasoning",
+      };
     });
     if (deps.artifactEvents) {
       this.addSource(deps.artifactEvents, "artifact:updated", (payload) => {
@@ -275,24 +323,43 @@ export class RoomEventBroker {
         messageIds: event.messageIds,
       };
     });
-    if (deps.agentWorkEvents) {
-      this.addSource(deps.agentWorkEvents, "agent_work:invalidated", (payload) => {
+    const invalidationSources: ReadonlyArray<[EventEmitter | undefined, string, RoomResourceInvalidationResource]> = [
+      [deps.agentWorkEvents, "agent_work:invalidated", ROOM_RESOURCE_AGENT_WORK],
+      [deps.agentApprovalEvents, "agent_approval:invalidated", ROOM_RESOURCE_AGENT_APPROVAL],
+      [deps.executionDelegationEvents, "execution_delegation:invalidated", ROOM_RESOURCE_EXECUTION_DELEGATION],
+      [deps.wakeRuleEvents, "wake_rules:invalidated", ROOM_RESOURCE_WAKE_RULES],
+      [deps.messagePinEvents, "message_pins:invalidated", ROOM_RESOURCE_MESSAGE_PINS],
+      [deps.messageReactionEvents, "message_reactions:invalidated", ROOM_RESOURCE_MESSAGE_REACTIONS],
+    ];
+    for (const [emitter, eventName, resource] of invalidationSources) {
+      if (!emitter) continue;
+      this.addSource(emitter, eventName, (payload) => {
         const event = payload as { projectId: string };
-        return { kind: "agent_work_invalidated", roomId: event.projectId };
+        return { kind: "resource_invalidated", roomId: event.projectId, resource };
       });
     }
-    if (deps.agentApprovalEvents) {
-      this.addSource(deps.agentApprovalEvents, "agent_approval:invalidated", (payload) => {
-        const event = payload as { projectId: string };
-        return { kind: "agent_approval_invalidated", roomId: event.projectId };
+    if (deps.roomResourceEvents) {
+      this.addSource(deps.roomResourceEvents, "room_resource:invalidated", (payload) => {
+        const event = payload as { projectId: string; resource: unknown };
+        const resource = ROOM_RESOURCE_INVALIDATION_RESOURCES.find((known) => known === event.resource);
+        if (!resource) throw new Error("unknown room resource");
+        return { kind: "resource_invalidated", roomId: event.projectId, resource };
       });
     }
-    if (deps.executionDelegationEvents) {
-      this.addSource(deps.executionDelegationEvents, "execution_delegation:invalidated", (payload) => {
-        const event = payload as { projectId: string };
-        return { kind: "execution_delegation_invalidated", roomId: event.projectId };
+    if (deps.joinRequestEvents) {
+      this.addSource(deps.joinRequestEvents, ROOM_JOIN_REQUEST_CHANGED, (payload) => {
+        const event = readRoomJoinRequestChangedEvent(payload);
+        if (!event) throw new Error("malformed join request event");
+        return {
+          kind: "join_request_changed",
+          roomId: event.projectId,
+          accessRoomId: event.accessRoomId,
+          roomDisplayName: event.roomDisplayName,
+          request: event.request,
+        };
       });
     }
+    if (deps.contentDeletionEvents) this.addLossSource(deps.contentDeletionEvents);
     if (deps.bridgeLossEvents) {
       this.addLossSource(deps.bridgeLossEvents);
     }

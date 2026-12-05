@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import type { DesktopNotificationTarget } from "../ipc-types.js";
@@ -12,8 +12,10 @@ import {
   MAX_NOTIFICATION_TARGETS,
   type NotificationHistoryEntry,
 } from "../main/notification-state.js";
+import { assertOwnerPrivateFile } from "./harness.js";
 
-function target(index: number): DesktopNotificationTarget {
+/** A message target; a join-request target has no messageId to replace. */
+function target(index: number): Extract<DesktopNotificationTarget, { messageId: string; roomIdentifier: string }> {
   return {
     notificationId: `notification-${index}`,
     roomIdentifier: "git-room:example",
@@ -46,8 +48,36 @@ test("desktop notification state persists privately and survives a restart", asy
     assert.equal(restored.installationId, "installation-fixed");
     assert.equal(restored.deviceToken, "a".repeat(64));
     assert.deepEqual(restored.targets, [target(1)]);
-    assert.equal((await stat(statePath)).mode & 0o777, 0o600);
+    assertOwnerPrivateFile(statePath, dirname(statePath));
     assert.doesNotMatch(await readFile(statePath, "utf8"), /undefined/);
+  });
+});
+
+test("desktop notifications are on until the person sets the switch", async () => {
+  await withTemporaryStateFile(async (statePath) => {
+    // A new install: no file yet.
+    const fresh = await new DesktopNotificationStateStore(statePath, () => "installation-new").read();
+    assert.equal(fresh.enabled, true);
+    assert.equal(fresh.enabledChosen, false);
+
+    // A file saved by an older app: `enabled: false` was its default, not a choice.
+    await writeFile(statePath, JSON.stringify({ enabled: false, installationId: "installation-old", deviceToken: null, lastError: null, targets: [] }));
+    const old = await new DesktopNotificationStateStore(statePath).read();
+    assert.equal(old.enabled, true);
+    assert.equal(old.enabledChosen, false);
+    assert.equal(old.installationId, "installation-old");
+
+    // A choice survives a restart, off as well as on.
+    for (const enabled of [false, true]) {
+      const store = new DesktopNotificationStateStore(statePath);
+      const current = await store.read();
+      current.enabled = enabled;
+      current.enabledChosen = true;
+      await store.persist();
+      const restored = await new DesktopNotificationStateStore(statePath).read();
+      assert.equal(restored.enabled, enabled);
+      assert.equal(restored.enabledChosen, true);
+    }
   });
 });
 
@@ -59,6 +89,7 @@ test("desktop notification state sanitizes, caps, and de-duplicates targets", as
     );
     await writeFile(statePath, JSON.stringify({
       enabled: "yes",
+      enabledChosen: true,
       installationId: "installation-existing",
       deviceToken: 123,
       lastError: false,

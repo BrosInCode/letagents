@@ -31,9 +31,35 @@ export function setDesktopMessageDraftAccount(accountId: string | null): void {
   account.value = accountId;
 }
 
+function messageDraftKey(namespace: string | null, threadRootId: string | null): string {
+  return JSON.stringify([account.value, normalizeRoomIdentifier(namespace), threadRootId]);
+}
+
+const emptyDraft = (): MessageDraft => ({ text: "", textRevision: 0, quote: null, selectedQuoteText: null });
+
+/**
+ * Restore a refused outgoing send's text back into its original room or thread
+ * composer draft under the current account scope.
+ */
+export function restoreDesktopMessageDraftText(
+  namespace: string | null,
+  threadRootId: string | null,
+  text: string,
+): boolean {
+  if (!text.trim()) return false;
+  const key = messageDraftKey(namespace, threadRootId);
+  const saved = drafts.get(key) ?? emptyDraft();
+  drafts.set(key, {
+    ...saved,
+    text: saved.text.trim() ? `${saved.text}\n\n${text}` : text,
+    textRevision: ++revision,
+  });
+  return true;
+}
+
 export function useDesktopMessageDraft(namespace: () => string | null, threadRootId: () => string | null = () => null) {
-  const key = computed(() => JSON.stringify([account.value, normalizeRoomIdentifier(namespace()), threadRootId()]));
-  const empty = (): MessageDraft => ({ text: "", textRevision: 0, quote: null, selectedQuoteText: null });
+  const key = computed(() => messageDraftKey(namespace(), threadRootId()));
+  const empty = emptyDraft;
   const current = () => drafts.get(key.value) ?? empty();
   function update(patch: Partial<MessageDraft>, draftKey = key.value): void {
     const next = { ...(drafts.get(draftKey) ?? empty()), ...patch };

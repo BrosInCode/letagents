@@ -1,81 +1,34 @@
 <template>
-  <div class="desktop-github-event" :data-tone="event.tone" :data-kind="event.kind">
-    <div class="desktop-github-event-icon" aria-hidden="true">
-      <svg v-if="event.kind === 'pull-request'" viewBox="0 0 16 16" fill="none">
-        <circle cx="4" cy="4" r="2" stroke="currentColor" stroke-width="1.3" />
-        <circle cx="12" cy="12" r="2" stroke="currentColor" stroke-width="1.3" />
-        <path d="M5.5 5.5l5 5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-        <path d="M11 7V4h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-      <svg v-else-if="event.kind === 'issue'" viewBox="0 0 16 16" fill="none">
-        <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" />
-        <line x1="8" y1="5" x2="8" y2="9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-        <circle cx="8" cy="11.5" r="0.9" fill="currentColor" />
-      </svg>
-      <svg v-else-if="event.kind === 'review'" viewBox="0 0 16 16" fill="none">
-        <path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v5A1.5 1.5 0 0 1 11.5 11H8l-3 2v-2H4.5A1.5 1.5 0 0 1 3 9.5v-5z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
-        <path d="M6 7.8l1.2 1.2L10 6.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-      <svg v-else-if="event.kind === 'comment'" viewBox="0 0 16 16" fill="none">
-        <path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v5A1.5 1.5 0 0 1 11.5 11H8l-3 2v-2H4.5A1.5 1.5 0 0 1 3 9.5v-5z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
-        <line x1="5.5" y1="6.5" x2="10.5" y2="6.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-        <line x1="5.5" y1="8.8" x2="9.5" y2="8.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-      </svg>
-      <svg v-else-if="event.kind === 'check'" viewBox="0 0 16 16" fill="none">
-        <rect x="2.5" y="2.5" width="11" height="11" rx="3" stroke="currentColor" stroke-width="1.3" />
-        <path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-      </svg>
-      <svg v-else-if="event.kind === 'repository'" viewBox="0 0 16 16" fill="none">
-        <path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h2l1 1h4A1.5 1.5 0 0 1 13 6.5v4A1.5 1.5 0 0 1 11.5 12h-7A1.5 1.5 0 0 1 3 10.5v-5z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
-      </svg>
-      <svg v-else viewBox="0 0 16 16" fill="none">
-        <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" />
-        <path d="M8 5.2v2.8M8 10.7h.01" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-      </svg>
-    </div>
-    <div class="desktop-github-event-content">
-      <div class="desktop-github-event-chips">
-        <span class="desktop-github-chip is-brand">GitHub</span>
-        <span class="desktop-github-chip">{{ event.kindLabel }}</span>
-        <span v-if="event.statusLabel" class="desktop-github-chip is-status">{{ event.statusLabel }}</span>
-        <span v-if="event.repository" class="desktop-github-chip is-repo">{{ event.repository }}</span>
-        <button
-          v-if="event.taskId && taskLinkEnabled"
-          class="desktop-github-chip is-task is-interactive"
-          type="button"
-          :title="`Open ${event.taskId} on the Board`"
-          :data-task-reference-id="event.taskId"
-          @click="$emit('open-task', event.taskId)"
-        >
-          {{ event.taskId }}
-        </button>
-        <span v-else-if="event.taskId" class="desktop-github-chip is-task">{{ event.taskId }}</span>
-      </div>
-      <strong>{{ event.headline }}</strong>
-      <p v-if="event.detail">{{ event.detail }}</p>
-      <div class="desktop-github-event-actions">
-        <a v-if="event.url" class="desktop-github-event-link" :href="event.url" target="_blank" rel="noopener noreferrer">
-          {{ event.urlLabel }}
-        </a>
-        <button
-          v-if="event.url"
-          type="button"
-          class="desktop-github-event-link is-secondary"
-          @click="$emit('open-event', event.url)"
-        >
-          View in Events
-        </button>
-      </div>
-    </div>
-  </div>
+  <GitHubEventCard
+    class="desktop-github-event"
+    :event="event"
+    :compact="compact"
+    :history="history"
+    :timestamp="timestamp"
+    :room="room"
+    :task-link-enabled="taskLinkEnabled"
+    show-event-link
+    @open-task="$emit('open-task', $event)"
+    @open-event="$emit('open-event', $event)"
+  >
+    <template #actions>
+      <PullRequestChangesButton v-if="event.kind === 'pull-request'" :url="event.url" />
+    </template>
+  </GitHubEventCard>
 </template>
 
 <script setup lang="ts">
+import GitHubEventCard from "../../../../../../../../shared/ui/GitHubEventCard.vue";
 import type { GitHubEventPresentation } from "./types";
+import PullRequestChangesButton from "../room-events/PullRequestChangesButton.vue";
 
 defineProps<{
   event: GitHubEventPresentation;
   taskLinkEnabled?: boolean;
+  room?: boolean
+  timestamp?: string
+  history?: boolean
+  compact?: boolean;
 }>();
 
 defineEmits<{
@@ -83,3 +36,78 @@ defineEmits<{
   "open-task": [taskId: string];
 }>();
 </script>
+
+<style scoped>
+.desktop-github-event.is-preview {
+  --attachment-ink: var(--chat-foreground, var(--text));
+  --attachment-status: var(--event-accent);
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  column-gap: 11px;
+  row-gap: 4px;
+  width: calc(100% + 2 * var(--bubble-padding-inline, 0px));
+  max-width: none;
+  margin: 12px calc(0px - var(--bubble-padding-inline, 0px)) 0;
+  padding: 13px var(--bubble-padding-inline, 10px) 8px;
+  border: 0;
+  border-block-start: 1px solid color-mix(in srgb, var(--attachment-ink) 12%, transparent);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--attachment-ink) 3%, transparent);
+  color: var(--attachment-ink);
+}
+.desktop-github-event.is-preview + .desktop-github-event.is-preview { margin-block-start: 0; }
+.desktop-github-event.is-preview:last-child {
+  margin-block-end: calc(0px - var(--bubble-padding-bottom, 0px));
+  border-radius: 0 0 var(--bubble-radius, 8px) var(--bubble-radius, 8px);
+}
+.desktop-github-event.is-preview[data-status="open"] { --attachment-status: var(--green-text); }
+.desktop-github-event.is-preview[data-status="merged"] { --attachment-status: var(--task-assigned); }
+.desktop-github-event.is-preview[data-status="closed"] { --attachment-status: var(--red-text); }
+.desktop-github-event.is-preview[data-status="draft"] { --attachment-status: var(--text-secondary); }
+.desktop-github-event.is-preview :deep(.github-event-header) { display: contents; }
+.desktop-github-event.is-preview :deep(.github-event-icon) {
+  grid-area: 1 / 1 / span 2;
+  width: 28px;
+  height: 28px;
+  padding: 6px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--attachment-status) 12%, transparent);
+  color: color-mix(in srgb, var(--attachment-status) 76%, var(--attachment-ink));
+}
+.desktop-github-event.is-preview :deep(.github-event-kind) { grid-area: 1 / 2; }
+.desktop-github-event.is-preview :deep(:is(.github-event-kind, .github-event-context)) {
+  color: color-mix(in srgb, var(--attachment-ink) 86%, transparent);
+}
+.desktop-github-event.is-preview :deep(.github-event-content),
+.desktop-github-event.is-preview :deep(.github-event-context) {
+  grid-column: 2 / -1;
+}
+.desktop-github-event.is-preview :deep(.github-event-title) {
+  color: var(--attachment-ink);
+  font-size: 13px;
+  font-weight: 580;
+  line-height: 1.4;
+  text-wrap: pretty;
+}
+.desktop-github-event.is-preview :deep(.github-event-status) {
+  grid-area: 1 / 3;
+  padding: 0;
+  background: transparent;
+  color: color-mix(in srgb, var(--attachment-status) 76%, var(--attachment-ink));
+}
+.desktop-github-event.is-preview :deep(.github-event-actions) {
+  grid-column: 2 / -1;
+  gap: 6px;
+  margin-inline-start: -6px;
+  padding-top: 0;
+  border-top: 0;
+}
+.desktop-github-event.is-preview :deep(.github-event-actions :is(.github-event-action, .pull-request-changes-button)) {
+  padding-inline: 6px;
+  font-weight: 500;
+  color: var(--attachment-ink);
+}
+.desktop-github-event.is-preview :deep(.github-event-actions :is(.github-event-action, .pull-request-changes-button):not(:hover, :active)) {
+  border-color: transparent;
+  background: transparent;
+}
+</style>

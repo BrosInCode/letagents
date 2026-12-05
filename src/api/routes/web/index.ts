@@ -65,7 +65,18 @@ export function registerWebRoutes(app: Express): void {
   app.get("/docs", (_req, res) => {
     sendVueApp(res);
   });
-  app.get("/messages", (_req, res) => {
+  // Every top-level page of the web app: a direct load or reload of one of
+  // these URLs must serve the SPA, which then routes to the page itself.
+  app.get(["/inbox", "/messages", "/my-work", "/connectors", "/new"], (_req, res) => {
+    sendVueApp(res);
+  });
+  // "Ask for an agent" links open the desktop app from this page.
+  app.get(/^\/ask\/[A-Za-z0-9_-]{20,64}$/, (_req, res) => {
+    sendVueApp(res);
+  });
+
+  // A company link: numeric GitHub organization IDs only, like the app's letagents://company/<id>.
+  app.get(/^\/company\/[1-9][0-9]{0,19}$/, (_req, res) => {
     sendVueApp(res);
   });
 

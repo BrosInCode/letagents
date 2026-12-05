@@ -10,11 +10,17 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createServer } from "node:net";
 import test from "node:test";
 
-import { assertCursorSupervisedMcpAuthority } from "../main/agents/cursor-mcp-authority.js";
+import {
+  assertCursorSupervisedMcpAuthority,
+  runCursorSandboxedInspection,
+} from "#provider-runtime/agents/cursor-mcp-authority.js";
+import { needsPosixProcessGroups, needsProcessTreeHelper, writeFakeProvider, useTestProcessTreeHelper } from "./platform.js";
+
+useTestProcessTreeHelper();
 
 const previousNonDarwinOverride = process.env.LETAGENTS_ALLOW_NON_DARWIN_DAEMON;
 if (process.platform !== "darwin") process.env.LETAGENTS_ALLOW_NON_DARWIN_DAEMON = "1";
@@ -28,8 +34,7 @@ test("Cursor MCP inspection strips supervised turn authority from its native env
   const executable = join(root, "fake-cursor-agent");
   const expectedServerName = "letagents_supervised_deadbeef";
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const forbidden = [
+    const cursorBin = writeFakeProvider(executable, `const forbidden = [
   "CURSOR_API_KEY",
   "CURSOR_AUTH_TOKEN",
   "LETAGENTS_TOKEN",
@@ -45,10 +50,9 @@ if (forbidden.some((key) => process.env[key] !== undefined)) process.exit(3);
 if (process.env.LETAGENTS_API_URL !== "https://letagents.invalid") process.exit(4);
 process.stdout.write(${JSON.stringify(`${expectedServerName}: ready\n`)});
 `);
-    chmodSync(executable, 0o700);
 
     await assertCursorSupervisedMcpAuthority({
-      cursorBin: executable,
+      cursorBin,
       cwd: root,
       writableProfileRoot: root,
       expectedServerName,
@@ -77,11 +81,10 @@ test("macOS Cursor MCP inspection cannot mutate the real profile outside its dis
 }, async () => {
   const inspectionRoot = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-write-sandbox-"));
   const realProfileRoot = mkdtempSync(join(tmpdir(), "letagents-cursor-real-profile-"));
-  const executable = join(inspectionRoot, "fake-cursor-agent");
+  let executable = join(inspectionRoot, "fake-cursor-agent");
   const forbiddenWrite = join(realProfileRoot, "mcp.json");
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const { writeFileSync } = require("node:fs");
+    executable = writeFakeProvider(executable, `const { writeFileSync } = require("node:fs");
 try {
   writeFileSync(${JSON.stringify(forbiddenWrite)}, "mutated");
   process.exit(6);
@@ -107,12 +110,11 @@ test("macOS Cursor MCP inspection cannot signal an unrelated same-UID process", 
   skip: process.platform !== "darwin",
 }, async () => {
   const inspectionRoot = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-signal-sandbox-"));
-  const executable = join(inspectionRoot, "fake-cursor-agent");
+  let executable = join(inspectionRoot, "fake-cursor-agent");
   const victim = spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], { stdio: "ignore" });
   const victimClosed = new Promise<void>((resolve) => victim.once("close", () => resolve()));
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-try {
+    executable = writeFakeProvider(executable, `try {
   process.kill(${victim.pid}, "SIGTERM");
   process.exit(7);
 } catch (error) {
@@ -140,7 +142,7 @@ test("macOS Cursor MCP inspection cannot reach the network", {
   skip: process.platform !== "darwin",
 }, async () => {
   const inspectionRoot = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-network-sandbox-"));
-  const executable = join(inspectionRoot, "fake-cursor-agent");
+  let executable = join(inspectionRoot, "fake-cursor-agent");
   let connections = 0;
   const server = createServer((socket) => {
     connections += 1;
@@ -153,8 +155,7 @@ test("macOS Cursor MCP inspection cannot reach the network", {
     });
     const address = server.address();
     assert.ok(address && typeof address === "object");
-    writeFileSync(executable, `#!/usr/bin/env node
-const { connect } = require("node:net");
+    executable = writeFakeProvider(executable, `const { connect } = require("node:net");
 const socket = connect({ host: "127.0.0.1", port: ${address.port} });
 socket.once("connect", () => process.exit(7));
 const timer = setTimeout(() => process.exit(8), 1_000);
@@ -184,7 +185,7 @@ test("macOS packaged-bridge validation reads only its runtime and cannot use net
   const inspectionRoot = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-real-bridge-"));
   const runtimeRoot = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-runtime-"));
   const forbiddenRoot = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-forbidden-"));
-  const executable = join(inspectionRoot, "fake-cursor-agent");
+  let executable = join(inspectionRoot, "fake-cursor-agent");
   const runtimeFile = join(runtimeRoot, "server.js");
   const allowedWrite = join(inspectionRoot, "cache-write");
   const forbiddenWrite = join(forbiddenRoot, "forbidden-write");
@@ -207,8 +208,7 @@ test("macOS packaged-bridge validation reads only its runtime and cannot use net
     writeFileSync(forbiddenRead, "credential-must-not-be-readable");
     writeFileSync(forbiddenExecutable, `#!/bin/sh\nprintf ran > ${JSON.stringify(forbiddenExecutionMarker)}\n`);
     chmodSync(forbiddenExecutable, 0o700);
-    writeFileSync(executable, `#!/usr/bin/env node
-const { readFileSync, writeFileSync } = require("node:fs");
+    executable = writeFakeProvider(executable, `const { readFileSync, writeFileSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const { connect } = require("node:net");
 writeFileSync(${JSON.stringify(allowedWrite)}, "cached");
@@ -254,7 +254,7 @@ socket.once("error", () => {
 
 test("Cursor MCP attestation rejects unbounded or redirected writable roots before launch", async () => {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-root-bounds-"));
-  const redirected = join(dirname(root), `${root.split("/").at(-1)}-redirected`);
+  const redirected = join(dirname(root), `${basename(root)}-redirected`);
   try {
     await assert.rejects(assertCursorSupervisedMcpAuthority({
       cursorBin: process.execPath,
@@ -279,15 +279,13 @@ test("Cursor MCP wrapper drains trailing registry entries before making the exac
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-drain-"));
   const executable = join(root, "fake-cursor-agent");
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const args = process.argv.slice(2);
+    const cursorBin = writeFakeProvider(executable, `const args = process.argv.slice(2);
 if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
 process.stdout.write("letagents: ready\\nunapproved: ready\\n");
 `);
-    chmodSync(executable, 0o700);
 
     await assert.rejects(assertCursorSupervisedMcpAuthority({
-      cursorBin: executable,
+      cursorBin,
       cwd: root,
       writableProfileRoot: root,
       env: { ...process.env },
@@ -302,15 +300,13 @@ test("Cursor MCP wrapper retries a transient birth observation only after its ex
   const executable = join(root, "fake-cursor-agent");
   let identityReads = 0;
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const args = process.argv.slice(2);
+    const cursorBin = writeFakeProvider(executable, `const args = process.argv.slice(2);
 if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
 process.stdout.write("letagents: ready\\n");
 `);
-    chmodSync(executable, 0o700);
 
     await assertCursorSupervisedMcpAuthority({
-      cursorBin: executable,
+      cursorBin,
       cwd: root,
       writableProfileRoot: root,
       env: { ...process.env },
@@ -328,15 +324,14 @@ process.stdout.write("letagents: ready\\n");
 });
 
 test("Cursor MCP timeout returns boundedly when an exact prepared wrapper cannot process termination IPC", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
   timeout: 7_000,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-stopped-wrapper-"));
-  const executable = join(root, "fake-cursor-agent");
+  let executable = join(root, "fake-cursor-agent");
   let wrapperPid: number | null = null;
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-process.stdout.write("letagents: ready\\n");
+    executable = writeFakeProvider(executable, `process.stdout.write("letagents: ready\\n");
 `);
     chmodSync(executable, 0o700);
 
@@ -371,10 +366,10 @@ process.stdout.write("letagents: ready\\n");
 });
 
 test("Cursor MCP wrapper bounds an output flood internally and rejects after cooperative group retirement", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-output-flood-"));
-  const executable = join(root, "fake-cursor-agent");
+  let executable = join(root, "fake-cursor-agent");
   const descendantPidPath = join(root, "descendant.pid");
   const descendantReadyPath = join(root, "descendant.ready");
   const descendantSource = [
@@ -384,8 +379,7 @@ test("Cursor MCP wrapper bounds an output flood internally and rejects after coo
   ].join("\n");
   let descendantPid: number | null = null;
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const { spawn } = require("node:child_process");
+    executable = writeFakeProvider(executable, `const { spawn } = require("node:child_process");
 const { existsSync, writeFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
@@ -429,10 +423,10 @@ floodAfterDescendantReady();
 });
 
 test("successful Cursor MCP attestation starts cleanup at native exit and drains inherited descendant pipes", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-success-reap-"));
-  const executable = join(root, "fake-cursor-agent");
+  let executable = join(root, "fake-cursor-agent");
   const descendantPidPath = join(root, "descendant.pid");
   const descendantReadyPath = join(root, "descendant.ready");
   const descendantSource = [
@@ -442,8 +436,7 @@ test("successful Cursor MCP attestation starts cleanup at native exit and drains
   ].join("\n");
   let descendantPid: number | null = null;
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const { spawn } = require("node:child_process");
+    executable = writeFakeProvider(executable, `const { spawn } = require("node:child_process");
 const { existsSync, writeFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
@@ -486,23 +479,23 @@ finishAfterDescendantReady();
 });
 
 test("forced MCP group reaping preserves success only after isolated evidence pipes already closed", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
 }, async () => {
   await exerciseSuccessfulMcpWithStubbornDescendant({ inheritOutput: false, expectSuccess: true });
 });
 
 test("forced MCP group reaping rejects when a stubborn descendant prevents evidence-pipe close", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
 }, async () => {
   await exerciseSuccessfulMcpWithStubbornDescendant({ inheritOutput: true, expectSuccess: false });
 });
 
 test("Cursor MCP attestation fails boundedly when an escaped descendant retains native evidence pipes", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
   timeout: 8_000,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-escaped-pipes-"));
-  const executable = join(root, "fake-cursor-agent");
+  let executable = join(root, "fake-cursor-agent");
   const descendantPidPath = join(root, "descendant.pid");
   const descendantReadyPath = join(root, "descendant.ready");
   const descendantSource = [
@@ -512,8 +505,7 @@ test("Cursor MCP attestation fails boundedly when an escaped descendant retains 
   ].join("\n");
   let descendantPid: number | null = null;
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const { spawn } = require("node:child_process");
+    executable = writeFakeProvider(executable, `const { spawn } = require("node:child_process");
 const { existsSync, writeFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
@@ -562,21 +554,19 @@ finishAfterDescendantReady();
 });
 
 test("Cursor MCP attestation never signals a process group after its wrapper PGID is recycled", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-recycled-group-"));
   const executable = join(root, "fake-cursor-agent");
   let identityReads = 0;
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const args = process.argv.slice(2);
+    const cursorBin = writeFakeProvider(executable, `const args = process.argv.slice(2);
 if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
 process.stdout.write("letagents: ready\\n");
 `);
-    chmodSync(executable, 0o700);
 
     await assertCursorSupervisedMcpAuthority({
-      cursorBin: executable,
+      cursorBin,
       cwd: root,
       writableProfileRoot: root,
       env: { ...process.env },
@@ -596,15 +586,14 @@ process.stdout.write("letagents: ready\\n");
 });
 
 test("Cursor MCP attestation rejects boundedly when post-close group retirement remains ambiguous", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
   timeout: 7_000,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-ambiguous-retire-"));
-  const executable = join(root, "fake-cursor-agent");
+  let executable = join(root, "fake-cursor-agent");
   let identityReads = 0;
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-process.stdout.write("letagents: ready\\n");
+    executable = writeFakeProvider(executable, `process.stdout.write("letagents: ready\\n");
 `);
     chmodSync(executable, 0o700);
 
@@ -629,16 +618,15 @@ process.stdout.write("letagents: ready\\n");
 });
 
 test("Cursor MCP cancellation uses its exact IPC capability even when later PID evidence is recycled", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-recycled-wrapper-"));
-  const executable = join(root, "fake-cursor-agent");
+  let executable = join(root, "fake-cursor-agent");
   const readyPath = join(root, "ready");
   let wrapperPid: number | null = null;
   let identityReads = 0;
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const { writeFileSync } = require("node:fs");
+    executable = writeFakeProvider(executable, `const { writeFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
 writeFileSync(${JSON.stringify(readyPath)}, "ready");
@@ -682,10 +670,10 @@ setInterval(() => {}, 1_000);
 });
 
 test("Cursor MCP attestation cancellation reaps a TERM-resistant MCP descendant", {
-  skip: process.platform === "win32",
+  skip: needsPosixProcessGroups,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-attestation-"));
-  const executable = join(root, "fake-cursor-agent");
+  let executable = join(root, "fake-cursor-agent");
   const descendantPidPath = join(root, "descendant.pid");
   const descendantReadyPath = join(root, "descendant.ready");
   const descendantSource = [
@@ -696,8 +684,7 @@ test("Cursor MCP attestation cancellation reaps a TERM-resistant MCP descendant"
   ].join("\n");
   let descendantPid: number | null = null;
   try {
-    writeFileSync(executable, `#!/usr/bin/env node
-const { spawn } = require("node:child_process");
+    executable = writeFakeProvider(executable, `const { spawn } = require("node:child_process");
 const { writeFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
@@ -737,12 +724,262 @@ setInterval(() => {}, 1_000);
   }
 });
 
+test("Cursor MCP timeout reaps the inspection process tree before returning so its root is removable", {
+  skip: needsProcessTreeHelper,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-timeout-reap-"));
+  const executable = join(root, "fake-cursor-agent");
+  const descendantPidPath = join(root, "descendant.pid");
+  const descendantReadyPath = join(root, "descendant.ready");
+  const descendantSource = [
+    'const { writeFileSync } = require("node:fs");',
+    `writeFileSync(${JSON.stringify(descendantReadyPath)}, "ready");`,
+    "setInterval(() => {}, 1_000);",
+  ].join("\n");
+  let descendantPid: number | null = null;
+  // The time limit ends when this test ends it, once the descendant is up.
+  // A real limit of a few seconds also covers the start of the helper, the
+  // wrapper, Cursor and its descendant; on a slow machine it ran out first,
+  // and the descendant this test is about was never there to be reaped.
+  const timeLimit: { ms: number | null; end: (() => void) | null } = { ms: null, end: null };
+  let attestation: Promise<void> = Promise.resolve();
+  try {
+    const cursorBin = writeFakeProvider(executable, `const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
+const descendant = spawn(process.execPath, ["-e", ${JSON.stringify(descendantSource)}], {
+  cwd: process.cwd(),
+  stdio: "ignore",
+});
+writeFileSync(${JSON.stringify(descendantPidPath)}, String(descendant.pid));
+setInterval(() => {}, 1_000);
+`);
+
+    attestation = assertCursorSupervisedMcpAuthority({
+      cursorBin,
+      cwd: root,
+      writableProfileRoot: root,
+      env: { ...process.env },
+      timeoutMs: 3_000,
+      dependencies: {
+        startTimeLimit: (onTimeout, timeoutMs) => {
+          Object.assign(timeLimit, { ms: timeoutMs, end: onTimeout });
+          return () => { timeLimit.end = null; };
+        },
+      },
+    });
+    const rejected = assert.rejects(attestation, /failed while inspecting .*\(ETIMEDOUT\)/);
+    await eventually(() => existsSync(descendantPidPath), "MCP descendant pid");
+    descendantPid = Number(readFileSync(descendantPidPath, "utf8"));
+    await eventually(() => existsSync(descendantReadyPath), "MCP descendant readiness");
+    assert.equal(timeLimit.ms, 3_000, "the inspection runs under the time limit it was given");
+    assert.ok(timeLimit.end, "and that limit has not been cancelled while the inspection runs");
+    timeLimit.end();
+
+    await rejected;
+    assert.equal(timeLimit.end, null, "the limit is cancelled once the inspection has returned");
+    assert.equal(
+      processAlive(descendantPid),
+      false,
+      "descendant holding root cwd must be reaped before timed-out attestation returns",
+    );
+    rmSync(root, { recursive: true, force: true });
+    assert.equal(existsSync(root), false);
+  } finally {
+    // After an assertion failure the limit may not have been ended: end it,
+    // so that the inspection stops and does not outlive this test.
+    if (timeLimit.end) {
+      timeLimit.end();
+      await attestation.catch(() => undefined);
+    }
+    if (descendantPid && processAlive(descendantPid)) {
+      try {
+        process.kill(descendantPid, "SIGKILL");
+      } catch {
+        // Best-effort cleanup after an assertion failure.
+      }
+    }
+    if (existsSync(root)) {
+      try {
+        rmSync(root, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup after an assertion failure.
+      }
+    }
+  }
+});
+
+test("a Cursor MCP inspection that never answers ends at its own time limit, on the real clock", {
+  skip: needsProcessTreeHelper,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-time-limit-"));
+  const executable = join(root, "fake-cursor-agent");
+  // Only the limit ends this inspection. Should the limit fail, the test ends it in its cleanup.
+  const stopped = new AbortController();
+  let ended = false;
+  let attestation: Promise<void> = Promise.resolve();
+  try {
+    // The stand-in never answers and never exits, so the outcome is the same
+    // however long this machine takes to start it: nothing races the limit.
+    const cursorBin = writeFakeProvider(executable, "setInterval(() => {}, 1_000);\n");
+    const startedAt = Date.now();
+    attestation = assertCursorSupervisedMcpAuthority({
+      cursorBin,
+      cwd: root,
+      writableProfileRoot: root,
+      env: { ...process.env },
+      timeoutMs: 500,
+      signal: stopped.signal,
+    }).finally(() => { ended = true; });
+    const rejected = assert.rejects(attestation, /failed while inspecting .*\(ETIMEDOUT\)/);
+    await eventually(() => ended, "the inspection to end at its time limit");
+    await rejected;
+    assert.ok(Date.now() - startedAt >= 500, "not before the limit");
+  } finally {
+    if (!ended) {
+      stopped.abort();
+      await attestation.catch(() => undefined);
+    }
+    try {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // Best-effort cleanup: this test is about the limit, not about the root.
+    }
+  }
+});
+
+test("Cursor MCP cancellation reaps the inspection process tree before returning so its root is removable", {
+  skip: needsProcessTreeHelper,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-abort-reap-"));
+  const executable = join(root, "fake-cursor-agent");
+  const descendantPidPath = join(root, "descendant.pid");
+  const descendantReadyPath = join(root, "descendant.ready");
+  const descendantSource = [
+    'const { writeFileSync } = require("node:fs");',
+    `writeFileSync(${JSON.stringify(descendantReadyPath)}, "ready");`,
+    "setInterval(() => {}, 1_000);",
+  ].join("\n");
+  let descendantPid: number | null = null;
+  try {
+    const cursorBin = writeFakeProvider(executable, `const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
+const descendant = spawn(process.execPath, ["-e", ${JSON.stringify(descendantSource)}], {
+  cwd: process.cwd(),
+  stdio: "ignore",
+});
+writeFileSync(${JSON.stringify(descendantPidPath)}, String(descendant.pid));
+setInterval(() => {}, 1_000);
+`);
+
+    const controller = new AbortController();
+    const attestation = assertCursorSupervisedMcpAuthority({
+      cursorBin,
+      cwd: root,
+      writableProfileRoot: root,
+      env: { ...process.env },
+      timeoutMs: 0,
+      signal: controller.signal,
+    });
+    const rejected = assert.rejects(attestation, /failed while inspecting .*\(ABORT_ERR\)/);
+    await eventually(() => existsSync(descendantPidPath), "MCP descendant pid");
+    descendantPid = Number(readFileSync(descendantPidPath, "utf8"));
+    await eventually(() => existsSync(descendantReadyPath), "MCP descendant readiness");
+
+    controller.abort();
+    await rejected;
+    assert.equal(
+      processAlive(descendantPid),
+      false,
+      "descendant holding root cwd must be reaped before cancelled attestation returns",
+    );
+    rmSync(root, { recursive: true, force: true });
+    assert.equal(existsSync(root), false);
+  } finally {
+    if (descendantPid && processAlive(descendantPid)) {
+      try {
+        process.kill(descendantPid, "SIGKILL");
+      } catch {
+        // Best-effort cleanup after an assertion failure.
+      }
+    }
+    if (existsSync(root)) {
+      try {
+        rmSync(root, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup after an assertion failure.
+      }
+    }
+  }
+});
+
+test("Windows Cursor MCP inspection accepts complete output when a child holds inherited stdio open for 900 ms after exit 0", {
+  skip: process.platform !== "win32"
+    ? "tests Windows normal-exit inherited-pipe drain without POSIX process-group reaping"
+    : needsProcessTreeHelper,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-win-drain-"));
+  const executable = join(root, "fake-cursor-agent");
+  const holderReadyPath = join(root, "holder.ready");
+  const holderSource = [
+    'const { writeFileSync } = require("node:fs");',
+    `writeFileSync(${JSON.stringify(holderReadyPath)}, "ready");`,
+    "setTimeout(() => process.exit(0), 900);",
+  ].join("\n");
+  try {
+    const cursorBin = writeFakeProvider(executable, `const { spawn } = require("node:child_process");
+const { existsSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
+const holder = spawn(process.execPath, ["-e", ${JSON.stringify(holderSource)}], {
+  cwd: process.cwd(),
+  detached: true,
+  stdio: ["ignore", "inherit", "inherit"],
+});
+holder.unref();
+function finishWhenHolderReady() {
+  if (!existsSync(${JSON.stringify(holderReadyPath)})) {
+    setTimeout(finishWhenHolderReady, 10);
+    return;
+  }
+  process.stdout.write("letagents: ready\\n", () => process.exit(0));
+}
+finishWhenHolderReady();
+`);
+
+    const result = await runCursorSandboxedInspection({
+      cursorBin,
+      commandArgs: ["--disable-project-configs", "mcp", "list"],
+      cwd: root,
+      writableProfileRoot: root,
+      env: { ...process.env },
+    });
+    assert.equal(result.errorCode, null);
+    assert.equal(result.ok, true);
+    assert.equal(result.stderr, "");
+    assert.equal(result.stdout, "letagents: ready\n");
+    rmSync(root, { recursive: true, force: true });
+    assert.equal(existsSync(root), false);
+  } finally {
+    if (existsSync(root)) {
+      try {
+        rmSync(root, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup after an assertion failure.
+      }
+    }
+  }
+});
+
 async function exerciseSuccessfulMcpWithStubbornDescendant(input: {
   inheritOutput: boolean;
   expectSuccess: boolean;
 }): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "letagents-cursor-mcp-stubborn-success-"));
-  const executable = join(root, "fake-cursor-agent");
+  let executable = join(root, "fake-cursor-agent");
   const descendantPidPath = join(root, "descendant.pid");
   const descendantReadyPath = join(root, "descendant.ready");
   const descendantSource = [
@@ -756,8 +993,7 @@ async function exerciseSuccessfulMcpWithStubbornDescendant(input: {
     const descendantStdio = input.inheritOutput
       ? '["ignore", "inherit", "inherit"]'
       : '"ignore"';
-    writeFileSync(executable, `#!/usr/bin/env node
-const { spawn } = require("node:child_process");
+    executable = writeFakeProvider(executable, `const { spawn } = require("node:child_process");
 const { existsSync, writeFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] !== "--disable-project-configs" || args[1] !== "mcp" || args[2] !== "list") process.exit(2);
@@ -813,8 +1049,10 @@ function processAlive(pid: number): boolean {
 async function eventually(check: () => boolean, label: string): Promise<void> {
   // The full Electron suite launches many child-process tests concurrently;
   // give birth evidence room to appear under CI contention without weakening
-  // any production timeout or cleanup bound.
-  const deadline = Date.now() + 10_000;
+  // any production timeout or cleanup bound. A Windows runner has taken more
+  // than three seconds to start the helper, the wrapper, Cursor and its
+  // descendant; the wait ends as soon as the evidence is there.
+  const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
     if (check()) return;
     await new Promise((resolve) => setTimeout(resolve, 25));

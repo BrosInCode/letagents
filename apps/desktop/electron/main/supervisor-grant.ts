@@ -1,8 +1,9 @@
+import { normalizeAgentAvatar, type AgentAvatar } from "../../../../shared/agent-avatar.mjs";
 import { Buffer } from "node:buffer";
+import { letagentsHomePath } from "../../../../shared/letagents-home.mjs";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { apiFetch, DesktopApiError } from "./auth.js";
@@ -125,13 +126,14 @@ function storePath(): string {
     const userData = electron.app?.getPath("userData");
     if (userData) return join(userData, "letagents-supervisor-grant.json");
   } catch { /* Node/test runtime */ }
-  return join(homedir(), ".letagents", "desktop", "letagents-supervisor-grant.json");
+  return letagentsHomePath("desktop", "letagents-supervisor-grant.json");
 }
 
 // Exported for a mockable Keychain-storage test. The raw token is only ever
 // passed through main-process functions and is never put in IPC return values.
 export function encryptSupervisorGrantForStorage(token: string, storage = getStorage()): string {
   if (!storage.isEncryptionAvailable()) {
+    storageProbeCache = null;
     throw new DesktopSecureStorageUnavailableError(
       "macOS Keychain encryption is unavailable; host grant was not stored.",
     );
@@ -139,6 +141,7 @@ export function encryptSupervisorGrantForStorage(token: string, storage = getSto
   try {
     return `safe:${storage.encryptString(token).toString("base64")}`;
   } catch {
+    storageProbeCache = null;
     throw new DesktopSecureStorageUnavailableError(
       "OS-backed encryption became unavailable while saving the host grant.",
     );
@@ -151,14 +154,44 @@ export function encryptSupervisorGrantForStorage(token: string, storage = getSto
  * login Keychain is locked or its password is out of sync.
  */
 export function getDesktopSupervisorGrantStorageStatus(
-  storage = getStorage(),
+  storage?: ReturnType<typeof getStorage>,
   platform = process.platform,
+): DesktopSecureStorageStatus {
+  // Only the real OS storage is cached. A caller that passes its own storage
+  // (tests, mocks) always gets a fresh probe.
+  const useCache = storage === undefined && platform === process.platform;
+  const now = Date.now();
+  if (useCache && storageProbeCache && now < storageProbeCache.expiresAt) return { ...storageProbeCache.status };
+  const status = probeDesktopSupervisorGrantStorage(storage ?? getStorage(), platform);
+  // Never keep a failure: "Check again" after an unlock must probe again at once.
+  storageProbeCache = useCache && status.available ? { status, expiresAt: now + STORAGE_PROBE_TTL_MS } : null;
+  return { ...status };
+}
+
+/**
+ * Keychain probe cache.
+ * Problem: each Add-Agent preflight did an encrypt plus decrypt round trip.
+ * Rule: a successful probe of the real OS storage is reused for 30 s. A failed
+ * probe is never cached. A failed encrypt or decrypt of a real grant clears it.
+ */
+const STORAGE_PROBE_TTL_MS = 30_000;
+let storageProbeCache: { status: DesktopSecureStorageStatus; expiresAt: number } | null = null;
+
+export function clearDesktopSupervisorGrantStorageStatusCache(): void {
+  storageProbeCache = null;
+}
+
+function probeDesktopSupervisorGrantStorage(
+  storage: ReturnType<typeof getStorage>,
+  platform: NodeJS.Platform,
 ): DesktopSecureStorageStatus {
   const unavailable = (): DesktopSecureStorageStatus => ({
     available: false,
     detail: platform === "darwin"
       ? "Unlock your macOS login Keychain, then check again."
-      : "Secure credential storage is unavailable. Unlock it, then check again.",
+      : platform === "win32"
+        ? "Windows could not protect data for your account on this PC. Sign out of Windows and sign in again, then check again."
+        : "Secure credential storage is unavailable. Unlock it, then check again.",
     canOpenCredentialStorage: platform === "darwin",
   });
   if (!storage.isEncryptionAvailable()) return unavailable();
@@ -177,8 +210,9 @@ export function getDesktopSupervisorGrantStorageStatus(
 }
 
 export function decryptSupervisorGrantFromStorage(value: string, storage = getStorage()): string | null {
-  if (!value.startsWith("safe:") || !storage.isEncryptionAvailable()) return null;
-  try { return storage.decryptString(Buffer.from(value.slice(5), "base64")); } catch { return null; }
+  if (!value.startsWith("safe:")) return null;
+  if (!storage.isEncryptionAvailable()) { storageProbeCache = null; return null; }
+  try { return storage.decryptString(Buffer.from(value.slice(5), "base64")); } catch { storageProbeCache = null; return null; }
 }
 
 function toMetadata(response: {
@@ -353,8 +387,76 @@ function registryFrom(value: unknown): StoredGrantRegistry | null {
   };
 }
 
+/**
+ * In-memory copy of the grant registry.
+ *
+ * Problem: every `list-agents` and every daemon state push re-read and
+ * re-normalized the whole registry file to project agent keys.
+ * Rule: keep the parsed registry while one `stat` shows the same path, inode,
+ * mtime and size. Only this Electron process writes the file (the daemon never
+ * does), and `writeRegistry` drops the copy before and after each write. The
+ * stat also catches a second app instance or a manual edit.
+ * Bound: one entry. Writers get a deep copy, so a failed mutation cannot leave
+ * the shared copy half changed. Pure readers use the shared copy and must not
+ * change it. A positive grant is never kept past a changed file.
+ */
+let registrySnapshot: {
+  path: string;
+  fingerprint: string | null;
+  registry: StoredGrantRegistry | null;
+  /** The file exists but could not be read or parsed; `registry` is null only because of that. */
+  readFailed?: boolean;
+} | null = null;
+
+async function readRegistryFingerprint(path: string): Promise<string | null> {
+  try {
+    const info = await stat(path);
+    return `${info.ino}:${info.mtimeMs}:${info.size}`;
+  } catch {
+    return null;
+  }
+}
+
+async function readRegistryShared(): Promise<Readonly<StoredGrantRegistry> | null> {
+  const path = storePath();
+  const fingerprint = await readRegistryFingerprint(path);
+  const cached = registrySnapshot;
+  if (cached && cached.path === path && cached.fingerprint === fingerprint) return cached.registry;
+  let registry: StoredGrantRegistry | null;
+  let readFailed = false;
+  try { registry = registryFrom(JSON.parse(await readFile(path, "utf8"))); } catch (error) {
+    registry = null;
+    // Only a file that is truly absent is "missing". Any other error (a denied
+    // read, an unreadable parent folder, bad JSON) is a failure, even when the
+    // stat above failed for the same reason and gave no fingerprint.
+    readFailed = (error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT";
+  }
+  registrySnapshot = { path, fingerprint, registry, ...(readFailed ? { readFailed } : {}) };
+  return registry;
+}
+
+/**
+ * The identity projection must tell a missing registry (no grants, an honest
+ * empty answer) from a registry that exists but could not be read (an unknown
+ * answer). The shared reader reports both as null, so this one throws for the
+ * second case and drops the failed snapshot so the next call reads again.
+ */
+async function readRegistrySharedForProjection(): Promise<Readonly<StoredGrantRegistry> | null> {
+  const registry = await readRegistryShared();
+  if (registry || !registrySnapshot?.readFailed) return registry;
+  registrySnapshot = null;
+  throw new Error("The supervisor grant registry exists but could not be read.");
+}
+
 async function readRegistry(): Promise<StoredGrantRegistry | null> {
-  try { return registryFrom(JSON.parse(await readFile(storePath(), "utf8"))); } catch { return null; }
+  const shared = await readRegistryShared();
+  return shared ? structuredClone(shared) as StoredGrantRegistry : null;
+}
+
+export function clearDesktopSupervisorGrantRegistryCacheForTest(): void {
+  registrySnapshot = null;
+  lastGoodAgentKeys = null;
+  agentKeyReadFailureLogged = false;
 }
 
 async function writeRegistry(registry: StoredGrantRegistry): Promise<void> {
@@ -364,9 +466,14 @@ async function writeRegistry(registry: StoredGrantRegistry): Promise<void> {
   // the old complete registry or the new complete registry, never JSON that
   // drops a different agent's credential.
   const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(registry)}\n`, { encoding: "utf8", mode: 0o600 });
-  await rename(temporaryPath, path);
-  await chmod(path, 0o600);
+  registrySnapshot = null;
+  try {
+    await writeFile(temporaryPath, `${JSON.stringify(registry)}\n`, { encoding: "utf8", mode: 0o600 });
+    await rename(temporaryPath, path);
+    await chmod(path, 0o600);
+  } finally {
+    registrySnapshot = null;
+  }
 }
 
 /** Serialize every registry read-modify-write in this Electron main process. */
@@ -650,6 +757,8 @@ async function ensureExactWorkerSessionAndGrantRevoked(input: {
   agentKey: string;
   grant: NonNullable<Awaited<ReturnType<typeof readDesktopSupervisorGrantForAgent>>>;
   agentSessionId: string;
+  /** The owner retires the agent; the server closes its open requests. */
+  retiring?: boolean;
 }, options: GrantStorageOptions): Promise<{
   agentKey: string;
   grantId: string;
@@ -719,7 +828,7 @@ async function ensureExactWorkerSessionAndGrantRevoked(input: {
         {
           method: "POST",
           headers: { Authorization: `Bearer ${input.grant.token}` },
-          body: JSON.stringify({ generation: input.grant.metadata.generation }),
+          body: JSON.stringify({ generation: input.grant.metadata.generation, ...(input.retiring ? { retired: true } : {}) }),
         },
       );
       if (ended.session_id !== agentSessionId || typeof ended.ended_at !== "string" || !ended.ended_at.trim()) {
@@ -943,33 +1052,119 @@ export async function getOrProvisionDesktopSupervisorGrantForAgent(
 
 /** Return the stored canonical identity for one exact durable manifest entry. */
 export async function readDesktopSupervisorGrantAgentKeyForEntry(entryId: string): Promise<string | null> {
-  const registry = await readRegistry();
+  const registry = await readRegistryShared();
   const agentKey = registry?.entryAgentKeys[entryId.trim()];
   return agentKey?.trim() ? canonicalSupervisorGrantAgentKey(agentKey) : null;
 }
 
-/** Read the renderer-safe identity projection with one Keychain decrypt per manifest refresh. */
+/**
+ * Read the renderer-safe identity projection. It reads only registry metadata:
+ * no Keychain decrypt, and no file read while the registry file is unchanged.
+ * A retired entry has no live mapping left, so its purge receipt supplies the
+ * key instead, but only while no other entry still claims that same key.
+ */
 export async function readDesktopSupervisorGrantAgentKeysForEntries(
   entryIds: readonly string[],
 ): Promise<Map<string, string>> {
-  const registry = await readRegistry();
+  const registry = await readRegistrySharedForProjection();
   const result = new Map<string, string>();
+  if (!registry) return result;
+  const retiredEntryIds: string[] = [];
   for (const rawEntryId of entryIds) {
     const entryId = rawEntryId.trim();
-    const agentKey = registry?.entryAgentKeys[entryId];
-    if (entryId && agentKey?.trim()) {
-      result.set(entryId, canonicalSupervisorGrantAgentKey(agentKey));
-    }
+    if (!entryId) continue;
+    const agentKey = registry.entryAgentKeys[entryId];
+    if (agentKey?.trim()) result.set(entryId, canonicalSupervisorGrantAgentKey(agentKey));
+    else if (registry.purgeRevocationReceipts[entryId]?.agentKey?.trim()) retiredEntryIds.push(entryId);
   }
+  if (!retiredEntryIds.length) return result;
+  /**
+   * A retirement deletes the entry's live mapping, so its purge receipt holds
+   * the only durable identity left. Hand that key to at most one entry: the
+   * renderer treats two entries sharing one key as ambiguous and would then
+   * relabel a still-supervised agent as an External row, which is the exact
+   * duplicate-row bug this fallback exists to prevent.
+   */
+  const liveAgentKeys = new Set(Object.values(registry.entryAgentKeys)
+    .filter(agentKey => agentKey?.trim())
+    .map(agentKey => canonicalSupervisorGrantAgentKey(agentKey)));
+  const acknowledgedAt = (entryId: string) => registry.purgeRevocationReceipts[entryId]?.acknowledgedAt ?? "";
+  const claimantByAgentKey = new Map<string, string>();
+  for (const entryId of retiredEntryIds) {
+    const agentKey = canonicalSupervisorGrantAgentKey(registry.purgeRevocationReceipts[entryId]!.agentKey);
+    if (liveAgentKeys.has(agentKey)) continue;
+    const claimant = claimantByAgentKey.get(agentKey);
+    // The newest acknowledged retirement owns the key; the id breaks exact ties.
+    if (claimant && (acknowledgedAt(entryId) < acknowledgedAt(claimant)
+      || (acknowledgedAt(entryId) === acknowledgedAt(claimant) && entryId >= claimant))) continue;
+    claimantByAgentKey.set(agentKey, entryId);
+  }
+  for (const [agentKey, entryId] of claimantByAgentKey) result.set(entryId, agentKey);
   return result;
+}
+
+/**
+ * The agent keys of the last successful projection read, merged across calls.
+ * Null until one read succeeds. A later read that fails keeps serving these, so
+ * a transient registry fault cannot relabel every supervised agent as External.
+ * Before any good read, a failing registry gives an empty map: every agent still
+ * shows, with External labels, so the user can see and stop it.
+ */
+let lastGoodAgentKeys: Map<string, string> | null = null;
+let agentKeyReadFailureLogged = false;
+
+/**
+ * The remembered keys, minus any key that more than one asked entry would get.
+ * A normal read gives a retired agent key to one claimant among the entries it
+ * asked about. The remembered map merges winners from reads that asked about
+ * different rooms, so replaying it for one set of entries can hand one key to
+ * two of them, which the renderer reads as ambiguous.
+ */
+function lastGoodAgentKeysWithoutSharedKeys(askedEntryIds: readonly string[]): ReadonlyMap<string, string> {
+  const remembered = lastGoodAgentKeys ?? new Map<string, string>();
+  const holders = new Map<string, string[]>();
+  for (const rawEntryId of askedEntryIds) {
+    const entryId = rawEntryId.trim();
+    const agentKey = entryId ? remembered.get(entryId) : undefined;
+    if (agentKey) holders.set(agentKey, [...holders.get(agentKey) ?? [], entryId]);
+  }
+  const served = new Map(remembered);
+  for (const entryIds of holders.values()) {
+    if (entryIds.length > 1) for (const entryId of entryIds) served.delete(entryId);
+  }
+  return served;
 }
 
 /** Both list reads and live snapshots need the same durable renderer identity. */
 export async function projectDesktopSupervisorAgentKeys<T extends { id: string; agentKey?: string | null; localRoomId?: string }>(
   entries: readonly T[],
 ): Promise<Array<T & { agentKey: string | null }>> {
-  const agentKeys = await readDesktopSupervisorGrantAgentKeysForEntries(entries.filter(entry => !entry.localRoomId).map(entry => entry.id))
-    .catch(() => new Map<string, string>());
+  const askedEntryIds = entries.filter(entry => !entry.localRoomId).map(entry => entry.id);
+  let agentKeys: ReadonlyMap<string, string>;
+  try {
+    const fresh = await readDesktopSupervisorGrantAgentKeysForEntries(askedEntryIds);
+    // Merge rather than replace: this call may have asked about a subset. An id
+    // it did ask about, and the registry no longer has, loses its remembered key.
+    const remembered = lastGoodAgentKeys ?? new Map<string, string>();
+    for (const rawEntryId of askedEntryIds) {
+      const entryId = rawEntryId.trim();
+      if (!entryId) continue;
+      const agentKey = fresh.get(entryId);
+      if (agentKey) remembered.set(entryId, agentKey);
+      else remembered.delete(entryId);
+    }
+    lastGoodAgentKeys = remembered;
+    agentKeyReadFailureLogged = false;
+    agentKeys = fresh;
+  } catch (error) {
+    // Never reject here: a registry that stays unreadable must not hide running
+    // agents from the list, the service snapshot or the state push.
+    if (!agentKeyReadFailureLogged) {
+      agentKeyReadFailureLogged = true;
+      console.warn(`[supervisor grants] ${lastGoodAgentKeys ? "Using the last known agent keys" : "No agent keys are known yet"}; the registry read failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    agentKeys = lastGoodAgentKeysWithoutSharedKeys(askedEntryIds);
+  }
   return entries.map(entry => ({ ...entry, agentKey: entry.localRoomId ? `local/supervised/${entry.id}` : entry.agentKey ?? agentKeys.get(entry.id) ?? null }));
 }
 
@@ -984,7 +1179,7 @@ export async function readDesktopSupervisorGrantRevocationAttestationForEntry(
 ): Promise<"exact" | "none" | null> {
   const normalizedEntryId = entryId.trim();
   if (!normalizedEntryId) return null;
-  const registry = await readRegistry();
+  const registry = await readRegistryShared();
   if (!registry) return null;
   const receipt = registry.purgeRevocationReceipts[normalizedEntryId];
   if (!receipt) return null;
@@ -1045,6 +1240,7 @@ export async function revokeDesktopSupervisorGrantForEntry(
         lastInstalledDaemonGeneration: stored.lastInstalledDaemonGeneration ?? null,
       },
       agentSessionId: normalizedSessionId,
+      retiring: true,
     }, options);
     await withRegistryMutation(async () => {
       const current = await readRegistry();
@@ -1157,10 +1353,12 @@ export async function revokeDesktopSupervisorGrantForEntryWithoutWorkerSession(
  * agents.
  */
 export async function getOrCreateDesktopSupervisorAgentIdentity(input: {
+  avatar?: AgentAvatar | null;
   entryId: string;
   displayName?: string | null;
   providerId?: string | null;
 }, options: { apiFetch?: typeof apiFetch } = {}): Promise<string> {
+  if (input.avatar != null && !normalizeAgentAvatar(input.avatar)) throw new Error("Invalid agent avatar.");
   const entryId = input.entryId.trim();
   if (!entryId) throw new Error("A durable supervised entry identity is required.");
   // Missing provider ids belong to the historical Codex call shape. Preserve
@@ -1177,7 +1375,8 @@ export async function getOrCreateDesktopSupervisorAgentIdentity(input: {
   // local data alone.
   const created = await request<{ canonical_key?: unknown }>("/agents", {
     method: "POST",
-    body: JSON.stringify({ name, display_name: input.displayName?.trim() || "Supervised agent" }),
+    body: JSON.stringify({ name, display_name: input.displayName?.trim() || "Supervised agent",
+      ...(input.avatar === undefined ? {} : { avatar: normalizeAgentAvatar(input.avatar) }) }),
   });
   if (typeof created.canonical_key !== "string" || !created.canonical_key.trim()) {
     throw new Error("LetAgents did not return a canonical supervised agent identity.");
@@ -1194,7 +1393,9 @@ export async function getOrCreateDesktopSupervisorAgentIdentity(input: {
 }
 
 export async function clearDesktopSupervisorGrant(): Promise<void> {
+  registrySnapshot = null;
   await rm(storePath(), { force: true });
+  registrySnapshot = null;
 }
 
 export async function revokeDesktopSupervisorGrant(options: GrantStorageOptions = {}): Promise<void> {
@@ -1218,12 +1419,15 @@ export async function revokeDesktopSupervisorGrant(options: GrantStorageOptions 
       delete current.grants[agentKey];
       for (const [entryId, mappedAgentKey] of Object.entries(current.entryAgentKeys)) {
         if (mappedAgentKey !== agentKey) continue;
-        delete current.entryAgentKeys[entryId];
         const revocation = current.credentialRevocations[stored.grantId];
+        // Dropping the mapping without writing a receipt destroys the entry's
+        // only durable identity, so keep them atomic: an unattested bulk purge
+        // leaves the mapping, which still reads as unproven to the attestation.
         if (!revocation?.sessionEndedAt || !revocation.grantRevokedAt
           || revocation.entryId !== entryId || revocation.agentKey !== agentKey
           || revocation.grantId !== stored.grantId
           || revocation.sessionOwnerGrantId !== stored.grantId) continue;
+        delete current.entryAgentKeys[entryId];
         current.purgeRevocationReceipts[entryId] = {
           agentKey, grantId: stored.grantId, workerSessionAttestation: "exact",
           agentSessionId: revocation.agentSessionId,
@@ -1234,7 +1438,7 @@ export async function revokeDesktopSupervisorGrant(options: GrantStorageOptions 
     if (Object.keys(current.grants).length === 0
       && Object.keys(current.entryAgentKeys).length === 0
       && Object.keys(current.credentialRevocations).length === 0
-      && Object.keys(current.purgeRevocationReceipts).length === 0) await rm(storePath(), { force: true });
+      && Object.keys(current.purgeRevocationReceipts).length === 0) { registrySnapshot = null; await rm(storePath(), { force: true }); registrySnapshot = null; }
     else await writeRegistry(current);
   });
 }

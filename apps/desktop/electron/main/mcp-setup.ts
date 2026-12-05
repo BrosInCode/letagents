@@ -14,6 +14,7 @@ import type {
   DesktopMcpInstallTargetId,
 } from "../ipc-types.js";
 import { readStoredAuth } from "./auth.js";
+import { DESKTOP_USER_AGENT } from "./client-identity.js";
 import {
   buildCodexTomlLetAgentsMcpConfig,
   createLetAgentsMcpServerConfig,
@@ -23,8 +24,8 @@ import {
   isLocalDevLetAgentsApiUrl,
   type LetAgentsMcpServerConfig,
   type McpServerJsonConfig,
-} from "./mcp-config.js";
-import { apiUrl } from "./paths.js";
+} from "#provider-runtime/mcp-config.js";
+import { apiUrl } from "#provider-runtime/paths.js";
 
 const require = createRequire(import.meta.url);
 
@@ -87,26 +88,26 @@ function getSetupStorePath(): string {
 
 function getMcpInstallTargetDefinitions(): McpInstallTargetDefinition[] {
   const home = process.env.LETAGENTS_DESKTOP_MCP_CONFIG_HOME?.trim() || homedir();
-  const claudeSettingsPath = join(home, ".claude", "settings.json");
+  // Each target lists only the files its client reads MCP servers from, so a
+  // server written there and read back is one the client discovers. Claude
+  // Code reads user-scope servers from ~/.claude.json (created here when it
+  // does not exist yet) and ignores mcpServers in ~/.claude/settings.json.
+  // The Antigravity CLI reads ~/.gemini/config/mcp_config.json, not the older
+  // Gemini ~/.gemini/settings.json.
   const claudeJsonPath = join(home, ".claude.json");
+  const antigravityMcpPath = join(home, ".gemini", "config", "mcp_config.json");
   return [
     {
       id: "claude-code",
       name: "Claude Code",
       description: "Add the LetAgents MCP so agents here can communicate in shared rooms.",
-      configPath: claudeSettingsPath,
+      configPath: claudeJsonPath,
       configLocations: [
-        {
-          path: claudeSettingsPath,
-          label: "Claude settings",
-          configFormat: "json",
-          writePolicy: "always",
-        },
         {
           path: claudeJsonPath,
           label: "Claude user config",
           configFormat: "json",
-          writePolicy: "if_present",
+          writePolicy: "always",
         },
       ],
       restartHint:
@@ -116,11 +117,11 @@ function getMcpInstallTargetDefinitions(): McpInstallTargetDefinition[] {
       id: "antigravity",
       name: "Antigravity",
       description: "Add the LetAgents MCP so agents here can communicate in shared rooms.",
-      configPath: join(home, ".gemini", "settings.json"),
+      configPath: antigravityMcpPath,
       configLocations: [
         {
-          path: join(home, ".gemini", "settings.json"),
-          label: "Antigravity settings",
+          path: antigravityMcpPath,
+          label: "Antigravity MCP config",
           configFormat: "json",
           writePolicy: "always",
         },
@@ -311,6 +312,7 @@ async function checkLocalApiHealth(configuredApiUrl: string): Promise<boolean> {
       const timeout = setTimeout(() => controller.abort(), 900);
       try {
         const response = await fetch(`${normalizedApiUrl}/api/health`, {
+          headers: { "User-Agent": DESKTOP_USER_AGENT },
           signal: controller.signal,
         });
         return response.ok;

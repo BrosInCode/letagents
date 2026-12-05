@@ -1,4 +1,5 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
+import { execProviderFile } from "../../../../../shared/provider-executable.mjs";
 
 import type {
   DesktopAgentProvider,
@@ -23,13 +24,13 @@ import {
 import {
   firstRedactedCodexAppServerOutputLine,
   sensitiveCodexAppServerEnvValues,
-} from "./codex-app-server.js";
-import { resolveCodexExecutable } from "./codex-executable.js";
+} from "#provider-runtime/agents/codex-app-server.js";
+import { cachedProbe, clearProbeCache, probeKey } from "#provider-runtime/provider-probe-cache.js";
 import {
   openCodeInstallCommand,
   resolveOpenCodeBinary,
-} from "./opencode-runtime.js";
-import { getOpenModelSettingsStatus } from "./open-model-settings.js";
+} from "#provider-runtime/agents/opencode-runtime.js";
+import { getOpenModelSettingsStatus } from "#provider-runtime/agents/open-model-settings.js";
 import { runDesktopCursorProviderPreflight } from "./cursor-provider-preflight.js";
 import {
   normalizeManagedAgentModel,
@@ -40,19 +41,23 @@ import {
   branchScopedGitRoomName,
   gitRoomFromBranchRoomIdentifier,
 } from "./managed-agent-branch-scope.js";
-import { claudeApprovalProfileLabel, inspectClaudeCodeVersion, resolveClaudeCodeExecutable } from "./claude-code-version.js";
+import { claudeApprovalProfileLabel, inspectClaudeCodeVersion } from "#provider-runtime/agents/claude-code-version.js";
 import {
   getDesktopAgentProvider,
   isDesktopAgentProviderId,
 } from "./provider-registry.js";
 import { providerSetupConfirmationResult } from "./provider-setup-confirmation.js";
 import { missingExternalRuntimePreflight } from "./external-runtime-preflight.js";
+import { providerCli } from "./provider-cli.js";
+import { ANTIGRAVITY_MIN_VERSION, antigravityVersionAtLeast, parseAntigravityVersion } from "#provider-runtime/agents/antigravity/launch.js";
+import { ownerAntigravityTokenFileExists } from "#provider-runtime/agents/antigravity/sign-in.js";
 import {
-  desktopRuntimeEnvironment,
   desktopShellEnvironmentReady,
   refreshDesktopShellEnvironment,
-} from "../desktop-shell-environment.js";
+} from "#provider-runtime/desktop-shell-environment.js";
+import { SupervisorPreparationPendingError, SupervisorStatePreparationError } from "../supervisor-state-recovery.js";
 import { supervisorDaemonClient } from "../supervisor-daemon.js";
+import { supervisorDaemonAllowed } from "../platform-capabilities.js";
 
 export { listDesktopAgentProviders } from "./provider-registry.js";
 
@@ -70,7 +75,8 @@ type ExecOptions = {
   timeoutMs?: number;
 };
 
-const COMMAND_TIMEOUT_MS = 8_000;
+// A first start on Windows is slow: the scanner reads a large provider binary (10-18 s measured for OpenCode's in an emulated VM).
+const COMMAND_TIMEOUT_MS = process.platform === "win32" ? 30_000 : 8_000;
 
 export type DesktopAgentProviderPreflightOptions = {
   /**
@@ -101,7 +107,7 @@ async function execFileWithTimeout(
 ): Promise<ExecResult> {
   return new Promise((resolve) => {
     const env = options.env || process.env;
-    const child = execFile(
+    const child = execProviderFile(
       command,
       args,
       {
@@ -134,6 +140,32 @@ function firstOutputLine(result: ExecResult): string | null {
     result.stderr,
     result.redactions,
   );
+}
+
+function authFailureDetail(result: ExecResult): string | null {
+  for (const output of [result.stdout, result.stderr]) {
+    const trimmed = output.trim();
+    if (!trimmed) continue;
+    let detail: string | null = trimmed;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      const record = parsed !== null && typeof parsed === "object" ? parsed as Record<string, unknown> : null;
+      const error = record?.error;
+      detail = typeof parsed === "string" ? parsed
+        : typeof record?.message === "string" ? record.message
+          : typeof error === "string" ? error
+            : error !== null && typeof error === "object" && "message" in error && typeof error.message === "string"
+              ? error.message : null;
+    } catch {
+      // An incomplete structured status is not useful prose either.
+      if (/^[{[]/.test(trimmed)) detail = null;
+    }
+    if (detail) {
+      const line = firstRedactedCodexAppServerOutputLine(detail, "", result.redactions);
+      if (line) return line;
+    }
+  }
+  return null;
 }
 
 async function getProviderMcpStatus(
@@ -179,9 +211,9 @@ async function codexPreflight(
   mcpStatus: DesktopMcpInstallTarget["status"] | null,
   timeoutMs?: number,
 ): Promise<DesktopAgentProviderPreflight> {
-  const runtimeEnv = desktopRuntimeEnvironment();
-  const resolvedCommand = resolveCodexExecutable({ env: runtimeEnv });
-  const versionResult = await execFileWithTimeout(resolvedCommand, ["--version"], { timeoutMs, env: runtimeEnv });
+  const { command: resolvedCommand, env: runtimeEnv } = providerCli(provider.id, provider.runtimeCommand);
+  const versionResult = await cachedProbe(probeKey(resolvedCommand, ["--version"]), () =>
+    execFileWithTimeout(resolvedCommand, ["--version"], { timeoutMs, env: runtimeEnv }));
   if (commandMissing(versionResult)) {
     return missingExternalRuntimePreflight(provider, mcpStatus);
   }
@@ -199,35 +231,23 @@ async function codexPreflight(
   }
 
   const version = firstOutputLine(versionResult);
-  const authResult = await execFileWithTimeout(resolvedCommand, ["login", "status"], { timeoutMs, env: runtimeEnv });
+  const authResult = await cachedProbe(probeKey(resolvedCommand, ["login", "status"]), () =>
+    execFileWithTimeout(resolvedCommand, ["login", "status"], { timeoutMs, env: runtimeEnv }));
   if (!authResult.ok) {
     return {
       providerId: provider.id,
       status: "auth_required",
       canStart: false,
       message: "Codex needs sign-in.",
-      detail: firstOutputLine(authResult) || "Sign in with Codex before starting a local room agent.",
+      detail: authFailureDetail(authResult) || "Sign in with Codex before starting a local room agent.",
       nextAction: "authenticate",
       version,
       mcpStatus,
     };
   }
 
-  // Supervised Codex installs an exact, bounded MCP override for each launch.
-  // Only the compatibility runtime depends on the user's global connection.
-  if (input.launchMode !== "supervised" && mcpStatus !== "installed") {
-    return {
-      providerId: provider.id,
-      status: "bridge_required",
-      canStart: false,
-      message: "Codex needs the LetAgents connection.",
-      detail: "Install or repair the Codex connection so the local agent can act in rooms.",
-      nextAction: "install_mcp_bridge",
-      version,
-      mcpStatus,
-    };
-  }
-
+  // Supervised Codex installs an exact, bounded MCP override for each launch,
+  // so it does not depend on the user's global Codex connection.
   if (!input.repoRootPath?.trim() && !input.roomOnly) {
     return {
       providerId: provider.id,
@@ -259,9 +279,9 @@ async function claudeCodePreflight(
   mcpStatus: DesktopMcpInstallTarget["status"] | null,
   timeoutMs?: number,
 ): Promise<DesktopAgentProviderPreflight> {
-  const runtimeEnv = desktopRuntimeEnvironment();
-  const command = resolveClaudeCodeExecutable(runtimeEnv, provider.runtimeCommand || "claude");
-  const versionResult = await execFileWithTimeout(command, ["--version"], { timeoutMs, env: runtimeEnv });
+  const { command, env: runtimeEnv } = providerCli(provider.id, provider.runtimeCommand);
+  const versionResult = await cachedProbe(probeKey(command, ["--version"]), () =>
+    execFileWithTimeout(command, ["--version"], { timeoutMs, env: runtimeEnv }));
   if (commandMissing(versionResult)) {
     return missingExternalRuntimePreflight(provider, mcpStatus);
   }
@@ -279,7 +299,7 @@ async function claudeCodePreflight(
   }
 
   const version = firstOutputLine(versionResult);
-  const versionReadiness = inspectClaudeCodeVersion(version ?? "", input.launchMode === "supervised" ? claudeApprovalProfileLabel(input.permissionProfileId) : null);
+  const versionReadiness = inspectClaudeCodeVersion(version ?? "", claudeApprovalProfileLabel(input.permissionProfileId));
   if (!versionReadiness.supported) {
     return {
       providerId: provider.id,
@@ -292,14 +312,15 @@ async function claudeCodePreflight(
       mcpStatus,
     };
   }
-  const authResult = await execFileWithTimeout(command, ["auth", "status"], { timeoutMs, env: runtimeEnv });
+  const authResult = await cachedProbe(probeKey(command, ["auth", "status"]), () =>
+    execFileWithTimeout(command, ["auth", "status"], { timeoutMs, env: runtimeEnv }));
   if (!authResult.ok) {
     return {
       providerId: provider.id,
       status: "auth_required",
       canStart: false,
       message: "Claude Code needs sign-in.",
-      detail: firstOutputLine(authResult) || "Sign in with Claude Code before starting a local room agent.",
+      detail: authFailureDetail(authResult) || "Sign in with Claude Code before starting a local room agent.",
       nextAction: "authenticate",
       version,
       mcpStatus,
@@ -331,6 +352,93 @@ async function claudeCodePreflight(
   };
 }
 
+/**
+ * macOS keeps the Antigravity CLI's Google sign-in in the login keychain
+ * (service "gemini", account "antigravity"). Reading the item's existence
+ * reads no secret. Elsewhere there is no safe read, so the launch says it.
+ */
+export async function antigravitySignInKnownMissing(timeoutMs?: number): Promise<boolean> {
+  // When the keychain does not answer in time, agy keeps the sign-in in a file instead.
+  if (ownerAntigravityTokenFileExists()) return false;
+  if (process.platform !== "darwin") return false;
+  const result = await execFileWithTimeout("/usr/bin/security", ["find-generic-password", "-s", "gemini", "-a", "antigravity"], { timeoutMs });
+  // 44 is "The specified item could not be found in the keychain."
+  return !result.ok && /could not be found/i.test(`${result.stderr}\n${result.stdout}`);
+}
+
+async function antigravityPreflight(
+  provider: DesktopAgentProvider,
+  input: DesktopAgentProviderPreflightInput,
+  mcpStatus: DesktopMcpInstallTarget["status"] | null,
+  timeoutMs?: number,
+): Promise<DesktopAgentProviderPreflight> {
+  const { command, env: runtimeEnv } = providerCli(provider.id, provider.runtimeCommand);
+  const versionResult = await cachedProbe(probeKey(command, ["--version"]), () =>
+    execFileWithTimeout(command, ["--version"], { timeoutMs, env: runtimeEnv }));
+  if (commandMissing(versionResult)) {
+    return missingExternalRuntimePreflight(provider, mcpStatus);
+  }
+  const version = parseAntigravityVersion(`${versionResult.stdout}\n${versionResult.stderr}`);
+  if (!versionResult.ok || !version) {
+    return {
+      providerId: provider.id,
+      status: "error",
+      canStart: false,
+      message: "The Antigravity CLI could not be checked.",
+      detail: firstOutputLine(versionResult) || "The agy command failed before returning a version.",
+      nextAction: null,
+      version: null,
+      mcpStatus,
+    };
+  }
+  if (!antigravityVersionAtLeast(version, ANTIGRAVITY_MIN_VERSION)) {
+    return {
+      providerId: provider.id,
+      status: "error",
+      canStart: false,
+      message: "The Antigravity CLI needs an update.",
+      detail: `This computer has agy ${version}. LetAgents agents need ${ANTIGRAVITY_MIN_VERSION} or newer: run \`agy update\`, then choose Check again.`,
+      nextAction: null,
+      version,
+      mcpStatus,
+    };
+  }
+  if (await antigravitySignInKnownMissing(timeoutMs)) {
+    return {
+      providerId: provider.id,
+      status: "auth_required",
+      canStart: false,
+      message: "The Antigravity CLI needs sign-in.",
+      detail: "Run `agy` in a terminal once and sign in with Google, then choose Check again.",
+      nextAction: "authenticate",
+      version,
+      mcpStatus,
+    };
+  }
+  if (!input.repoRootPath?.trim() && !input.roomOnly) {
+    return {
+      providerId: provider.id,
+      status: "repo_required",
+      canStart: false,
+      message: "Choose a local repository before starting Antigravity.",
+      detail: "A desktop-managed Antigravity agent needs a local repo or worktree for code actions.",
+      nextAction: "choose_repo",
+      version,
+      mcpStatus,
+    };
+  }
+  return {
+    providerId: provider.id,
+    status: "ready",
+    canStart: true,
+    message: "Antigravity is ready to start.",
+    detail: "This desktop supplies the managed LetAgents connection and can start and monitor a local Antigravity agent. It uses your Antigravity CLI sign-in, with its own settings folder.",
+    nextAction: null,
+    version,
+    mcpStatus,
+  };
+}
+
 async function openModelPreflight(
   provider: DesktopAgentProvider,
   input: DesktopAgentProviderPreflightInput,
@@ -338,7 +446,8 @@ async function openModelPreflight(
   timeoutMs?: number,
 ): Promise<DesktopAgentProviderPreflight> {
   const command = resolveOpenCodeBinary();
-  const versionResult = await execFileWithTimeout(command, ["--version"], { timeoutMs });
+  const versionResult = await cachedProbe(probeKey(command, ["--version"]), () =>
+    execFileWithTimeout(command, ["--version"], { timeoutMs }));
   if (commandMissing(versionResult)) {
     return {
       providerId: provider.id,
@@ -422,11 +531,22 @@ export async function runDesktopAgentProviderPreflight(
   input: DesktopAgentProviderPreflightInput = {},
   options: DesktopAgentProviderPreflightOptions = {},
 ): Promise<DesktopAgentProviderPreflight> {
+  let supervisorFailure: Pick<DesktopAgentProviderPreflight, "message" | "detail"> | null = null;
+  const supervisorIssue = (error: unknown) => ({
+    message: error instanceof SupervisorPreparationPendingError ? "Waiting for the local supervisor" : "Local supervisor unavailable",
+    detail: error instanceof SupervisorStatePreparationError ? error.message : "Check the local service diagnostics, then choose Check again.",
+  });
   if (input.refreshEnvironment) {
+    // "Check again": the user may have installed or signed in since the last
+    // probe. Clear again after the refresh, because a preflight that ran in the
+    // meantime may have memoised answers from the old environment.
+    clearProbeCache();
     await refreshDesktopShellEnvironment();
-    if (process.platform === "darwin" || process.env.LETAGENTS_ALLOW_NON_DARWIN_DAEMON === "1") {
-      await supervisorDaemonClient.restartForEnvironmentRefresh();
+    if (supervisorDaemonAllowed()) {
+      try { await supervisorDaemonClient.restartForEnvironmentRefresh(); }
+      catch (error) { supervisorFailure = supervisorIssue(error); }
     }
+    clearProbeCache();
   } else {
     await desktopShellEnvironmentReady();
   }
@@ -435,17 +555,19 @@ export async function runDesktopAgentProviderPreflight(
   const withManagedRuntimeValidation = async (
     result: DesktopAgentProviderPreflight,
   ): Promise<DesktopAgentProviderPreflight> => {
-    if (
-      !result.canStart
-      || (
-        !provider.capabilities.includes("desktop_managed_runtime")
-        && !provider.capabilities.includes("supervised_runtime")
-      )
-    ) {
+    if (!result.canStart || !provider.capabilities.includes("supervised_runtime")) {
       return result;
     }
-    if (input.launchMode !== "legacy" && !isDesktopSmokeCheck()
-      && !(await supervisorDaemonClient.isRuntimeEnvironmentCurrent())) {
+    let environmentCurrent = true;
+    if (!supervisorFailure && !isDesktopSmokeCheck()) {
+      try { environmentCurrent = await supervisorDaemonClient.isRuntimeEnvironmentCurrent(); }
+      catch (error) { supervisorFailure = supervisorIssue(error); }
+    }
+    if (supervisorFailure) return {
+      ...result, status: "error", canStart: false, nextAction: null, blockedBySupervisor: true,
+      ...supervisorFailure,
+    };
+    if (!environmentCurrent) {
       return {
         ...result,
         status: "config_required",
@@ -507,38 +629,23 @@ export async function runDesktopAgentProviderPreflight(
     const smokeHasWorkspace = Boolean(input.repoRootPath?.trim()) || Boolean(input.roomOnly);
     return withManagedRuntimeValidation({
       providerId: provider.id,
-      status: (
-        provider.capabilities.includes("desktop_managed_runtime")
-        || provider.capabilities.includes("supervised_runtime")
-      )
+      status: provider.capabilities.includes("supervised_runtime")
         ? smokeHasWorkspace
           ? "ready"
           : "repo_required"
         : "ready",
-      canStart: (
-        provider.capabilities.includes("desktop_managed_runtime")
-        || provider.capabilities.includes("supervised_runtime")
-      ) && smokeHasWorkspace,
-      message: (
-        provider.capabilities.includes("desktop_managed_runtime")
-        || provider.capabilities.includes("supervised_runtime")
-      )
+      canStart: provider.capabilities.includes("supervised_runtime") && smokeHasWorkspace,
+      message: provider.capabilities.includes("supervised_runtime")
         ? smokeHasWorkspace
           ? `${provider.name} is ready to start.`
           : `Choose a local repository before starting ${provider.name}.`
         : `${provider.name} is connected to LetAgents.`,
-      detail: (
-        provider.capabilities.includes("desktop_managed_runtime")
-        || provider.capabilities.includes("supervised_runtime")
-      )
+      detail: provider.capabilities.includes("supervised_runtime")
         ? smokeHasWorkspace
           ? "The desktop can launch and supervise this local provider."
           : "A supervised agent needs a local repo or worktree for code actions."
         : "Open this agent app, then ask it to join this room through LetAgents.",
-      nextAction: (
-        provider.capabilities.includes("desktop_managed_runtime")
-        || provider.capabilities.includes("supervised_runtime")
-      ) && !smokeHasWorkspace
+      nextAction: provider.capabilities.includes("supervised_runtime") && !smokeHasWorkspace
         ? "choose_repo"
         : null,
       version: provider.id === "codex" ? "codex smoke" : null,
@@ -560,6 +667,9 @@ export async function runDesktopAgentProviderPreflight(
   }
   if (provider.id === "open-model") {
     return withManagedRuntimeValidation(await openModelPreflight(provider, input, mcpStatus, options.commandTimeoutMs));
+  }
+  if (provider.id === "antigravity") {
+    return withManagedRuntimeValidation(await antigravityPreflight(provider, input, mcpStatus, options.commandTimeoutMs));
   }
 
   return bridgePreflight(provider, mcpStatus);
@@ -612,7 +722,24 @@ async function installOpenCodeRuntime(
   };
 }
 
+/**
+ * A setup action changes what the probes report. The memo is cleared before
+ * and after it: a preflight can run while an install is in progress and
+ * memoise the old answer, and the clear after the action forgets that too.
+ */
 export async function runDesktopAgentProviderSetup(
+  providerId: DesktopAgentProviderId,
+  input: DesktopAgentProviderSetupInput,
+): Promise<DesktopAgentProviderSetupResult> {
+  clearProbeCache();
+  try {
+    return await performDesktopAgentProviderSetup(providerId, input);
+  } finally {
+    clearProbeCache();
+  }
+}
+
+async function performDesktopAgentProviderSetup(
   providerId: DesktopAgentProviderId,
   input: DesktopAgentProviderSetupInput,
 ): Promise<DesktopAgentProviderSetupResult> {

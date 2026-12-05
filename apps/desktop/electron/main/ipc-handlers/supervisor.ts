@@ -1,4 +1,4 @@
-import { createLocalRoom, localRoomIdentifierForStorage } from "../rooms/local-store.js";
+import { createLocalRoom, folderRoomAwaitsServerList, localRoomIdentifierForStorage } from "../rooms/local-store.js";
 import type { IpcMain } from "electron";
 import { randomUUID } from "node:crypto";
 
@@ -11,10 +11,9 @@ import type {
   DesktopSupervisorRetirementInput,
   DesktopSupervisorRetirementStatus,
 } from "../../ipc-types.js";
-import { listDesktopManagedAgentSessions, stopDesktopManagedAgent } from "../agents/codex-supervisor.js";
-import { assertManagedAgentPermissionProfileAvailable } from "../agents/managed-agent-permission-profiles.js";
-import { removeCursorSupervisedProfile } from "../agents/cursor-managed-profile.js";
-import { redactCredentialText } from "../agents/provider-evidence.js";
+import { assertManagedAgentPermissionProfileAvailable } from "#provider-runtime/agents/managed-agent-permission-profiles.js";
+import { removeCursorSupervisedProfile } from "#provider-runtime/agents/cursor-managed-profile.js";
+import { redactCredentialText } from "#provider-runtime/agents/provider-evidence.js";
 import {
   classifyLaunchFailure,
   emitLaunchEvent,
@@ -46,9 +45,10 @@ import {
   desktopRetirementDurablyCompleted,
   SupervisorRetirementOperations,
 } from "../supervisor-retirement-operations.js";
-import { transferSupervisorOwnership } from "../supervisor-ownership.js";
 import { assertDesktopUpdateMutationAllowed } from "../updates.js";
 import { assertHostApprovalSender, emitToMainWindow } from "../window.js";
+import { gateSupervisedAgentIpc } from "./supervised-agent-gate.js";
+import { supervisedAgentsSupported } from "../platform-capabilities.js";
 
 let supervisorActivityBridgeRegistered = false;
 let supervisorStateBridgeRegistered = false;
@@ -74,7 +74,9 @@ function normalizeLaunchId(creationRequestId?: string | null): string {
   return randomUUID();
 }
 
-export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): void {
+export function registerDesktopSupervisorIpcHandlers(ipcMain: IpcMain): void {
+  // Where agents are unsupported, every channel answers without the supervisor.
+  const targetIpcMain = gateSupervisedAgentIpc(ipcMain);
   targetIpcMain.handle("desktop:supervisor:list-host-tool-rules", async (event, agentId: string) => {
     assertHostApprovalSender(event);
     const result = await supervisorDaemonClient.listHostToolRules(agentId);
@@ -112,6 +114,17 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
     async (): Promise<DesktopSupervisorDaemonStatus> => supervisorDaemonClient.ensureRunning(),
   );
   targetIpcMain.handle(
+    "desktop:supervisor:get-service-snapshot",
+    async () => {
+      const snapshot = await supervisorDaemonClient.getServiceSnapshot();
+      if (!snapshot.state) return snapshot;
+      return {
+        ...snapshot,
+        state: { ...snapshot.state, entries: await projectDesktopSupervisorAgentKeys(snapshot.state.entries) },
+      };
+    },
+  );
+  targetIpcMain.handle(
     "desktop:supervisor:list-agents",
     async (_event, roomIdentifier?: string | null): Promise<DesktopSupervisorManifestEntry[]> => {
       const entries = isDesktopSmokeCheck()
@@ -140,18 +153,23 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
       };
       // The user clicked Start: the first server-side fact of this launch.
       launchFact("launch.requested", { entryId, detail: "You asked LetAgents to add this agent." });
+      let savedEntry = false;
       try {
         const storage = await getDesktopRoomStorage(roomIdentifier);
         if (storage.effectiveMode === "local") {
           input.localRoomId = localRoomIdentifierForStorage(storage, roomIdentifier);
           input.roomIdentifier = input.localRoomId;
+          // While the account's room list is unknown, a folder-derived id might be a server room: no stub record.
+          if (!storage.localRoom && await folderRoomAwaitsServerList(input.localRoomId)) {
+            throw new LaunchBlockedError("LetAgents is still waiting for your room list. Try adding the agent again in a moment.", "retry");
+          }
           if (!storage.localRoom) await createLocalRoom({ roomIdentifier: input.localRoomId, displayName: roomIdentifier });
         }
-        if (provider !== "codex" && provider !== "claude-code" && provider !== "cursor" && provider !== "open-model") {
+        if (provider !== "codex" && provider !== "claude-code" && provider !== "cursor" && provider !== "open-model" && provider !== "antigravity") {
           throw new LaunchBlockedError(`Supervised ${provider} is not available yet: no background lifecycle is supported for this provider.`, "retry");
         }
         try {
-          assertManagedAgentPermissionProfileAvailable(provider, input.permissionProfileId, "supervised");
+          assertManagedAgentPermissionProfileAvailable(provider, input.permissionProfileId);
         } catch (error) {
           throw new LaunchBlockedError(
             error instanceof Error ? error.message : "The selected permission profile is unavailable.",
@@ -166,34 +184,25 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
           throw new LaunchBlockedError("LetAgents could not reach background agent management. Make sure the app can start its background service, then try again.", "reconnect");
         }
         launchFact("supervisor.connected", { entryId, detail: "Background agent management is available." });
-        // Claim the lane durably first. Every legacy start consults this daemon
-        // fence, so no new legacy owner may appear while transfer is in flight.
-        return await transferSupervisorOwnership({
-          claim: async () => {
-            const { entry: manifest } = await supervisorGrantCoordinator.createPausedAndInstall(input);
-            // The paused ownership claim is now persisted: setup survives an app
-            // restart from here on.
-            launchFact("agent.saved", { entryId: manifest.id, detail: "Your request is recorded and will survive an app restart.", durable: true });
-            return manifest;
+        // The daemon owns the launch from the moment the entry is saved: it
+        // starts the native provider once owner authority and room delivery
+        // are installed, and remains authoritative after the app quits.
+        const { entry: manifest } = await supervisorGrantCoordinator.createAndInstall(input, {
+          // The running entry is now persisted: setup survives an app restart
+          // from here on.
+          onSaved: (saved) => {
+            savedEntry = true;
+            launchFact("agent.saved", { entryId: saved.id, detail: "Your request is recorded and will survive an app restart.", durable: true });
           },
-          listLegacy: () => listDesktopManagedAgentSessions(roomIdentifier)
-            .filter((session) => session.providerId === provider && !session.supervisorEntryId),
-          stopLegacy: (session) => stopDesktopManagedAgent({ sessionId: session.id, stopMode: "worker" }).then(() => undefined),
-          // Activation is the second durable CAS. The daemon, not Electron,
-          // launches the native provider and remains authoritative after quit.
-          activate: async (manifest) => {
-            const activated = await supervisorDaemonClient.compareAndSetDesiredState(manifest.id, "paused", "running");
-            if (!activated) throw new Error("The supervised launch changed while ownership was being transferred; it was not restarted.");
-            launchFact("launch.activated", { entryId: manifest.id, detail: "LetAgents is now responsible for starting this agent.", durable: true });
-            return activated;
-          },
-          rollback: (manifest) => supervisorDaemonClient.compareAndSetDesiredState(manifest.id, "paused", "stopped").then(() => undefined),
         });
+        launchFact("launch.activated", { entryId: manifest.id, detail: "LetAgents is now responsible for starting this agent.", durable: true });
+        return manifest;
       } catch (error) {
         const diagnostic = redactCredentialText(error instanceof Error ? error.message : String(error));
         console.error(`[supervised-launch:${entryId}] ${diagnostic.value}`);
         const failure = classifyLaunchFailure(error);
-        launchFact(failure.type, { entryId, detail: failure.detail, diagnostic: failure.diagnostic, recovery: failure.recovery });
+        // Once the entry is saved, its failure is a fact about a durable agent.
+        launchFact(failure.type, { entryId, detail: failure.detail, diagnostic: failure.diagnostic, recovery: failure.recovery, durable: savedEntry });
         throw error;
       }
     },
@@ -204,78 +213,42 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
       getLaunchEvents(launchId, afterSequence ?? null),
   );
   targetIpcMain.handle(
-    "desktop:supervisor:resume-ownership-transfer",
-    async (_event, id: string): Promise<DesktopSupervisorManifestEntry> => {
-      assertDesktopUpdateMutationAllowed();
-      const entry = (await supervisorDaemonClient.list(null)).find((candidate) => candidate.id === id);
-      if (!entry) throw new Error(`Unknown supervised agent: ${id}`);
-      if (entry.desiredState !== "paused") return entry;
-      const launchId = id.startsWith("supervised_") ? id.slice("supervised_".length) : id;
-      const launchFact = (
-        type: Parameters<typeof emitLaunchEvent>[0]["type"],
-        detail: string,
-      ): void => {
-        emitLaunchEvent({
-          launchId,
-          entryId: entry.id,
-          roomIdentifier: entry.roomId,
-          provider: entry.provider,
-          type,
-          detail,
-          durable: true,
-        });
-      };
-      launchFact("launch.requested", "You asked LetAgents to resume this saved launch.");
-      try {
-        return await supervisorGrantCoordinator.activateEntry(entry, async () => {
-          launchFact("supervisor.connected", "Background agent management is available.");
-          launchFact("agent.saved", "Your saved launch is ready to resume.");
-          return transferSupervisorOwnership({
-            claim: async () => entry,
-            listLegacy: () => listDesktopManagedAgentSessions(entry.roomId)
-              .filter((session) => session.providerId === entry.provider && !session.supervisorEntryId),
-            stopLegacy: (session) => stopDesktopManagedAgent({ sessionId: session.id, stopMode: "worker" }).then(() => undefined),
-            activate: async (manifest) => {
-              const activated = await supervisorDaemonClient.compareAndSetDesiredState(manifest.id, "paused", "running");
-              if (!activated) throw new Error("The saved launch changed while ownership was being resumed; it was not restarted.");
-              launchFact("launch.activated", "LetAgents resumed ownership of this agent.");
-              return activated;
-            },
-            rollback: (manifest) => supervisorDaemonClient.compareAndSetDesiredState(manifest.id, "paused", "stopped").then(() => undefined),
-          });
-        });
-      } catch (error) {
-        const failure = classifyLaunchFailure(error);
-        emitLaunchEvent({
-          launchId,
-          entryId: entry.id,
-          roomIdentifier: entry.roomId,
-          provider: entry.provider,
-          type: failure.type,
-          detail: failure.detail,
-          recovery: failure.recovery,
-          durable: true,
-        });
-        throw error;
-      }
-    },
-  );
-  targetIpcMain.handle(
     "desktop:supervisor:set-desired-state",
     async (_event, id: string, desiredState: DesktopSupervisorDesiredState): Promise<DesktopSupervisorManifestEntry> => {
       assertDesktopUpdateMutationAllowed();
       if (desiredState === "running") {
-        const entry = (await supervisorDaemonClient.list(null)).find((candidate) => candidate.id === id);
+        const entry = await supervisorDaemonClient.getEntry(id);
         if (!entry) throw new Error(`Unknown supervised agent: ${id}`);
-        // Claude receives a private managed MCP config at launch. Other
-        // providers retain their existing external-config refresh behavior.
-        if (entry.provider !== "claude-code") {
-          await refreshInstalledLetAgentsMcpServerAuth();
+        // Starting a saved supervised entry is a launch attempt of its own:
+        // the Add Agent card's Retry lands here. A fresh `launch.requested`
+        // starts a new attempt so an earlier terminal fact cannot stand in
+        // for this one, and a failure here is recorded as this attempt's.
+        const launchId = id.startsWith("supervised_") ? id.slice("supervised_".length) : null;
+        const launchFact = (
+          type: Parameters<typeof emitLaunchEvent>[0]["type"],
+          extra: { detail?: string | null; diagnostic?: string | null; recovery?: import("../launch-events.js").EmitLaunchEventInput["recovery"] } = {},
+        ): void => {
+          if (!launchId) return;
+          emitLaunchEvent({ launchId, entryId: id, roomIdentifier: entry.roomId, provider: entry.provider, type, durable: true, ...extra });
+        };
+        launchFact("launch.requested", { detail: "You asked LetAgents to start this saved agent." });
+        try {
+          // Claude receives a private managed MCP config at launch. Other
+          // providers retain their existing external-config refresh behavior.
+          if (entry.provider !== "claude-code") {
+            await refreshInstalledLetAgentsMcpServerAuth();
+          }
+          const updated = await supervisorGrantCoordinator.activateEntry(
+            entry,
+            () => supervisorDaemonClient.setDesiredState(id, desiredState),
+          );
+          launchFact("launch.activated", { detail: "LetAgents is now responsible for starting this agent." });
+          return updated;
+        } catch (error) {
+          const failure = classifyLaunchFailure(error);
+          launchFact(failure.type, { detail: failure.detail, diagnostic: failure.diagnostic, recovery: failure.recovery });
+          throw error;
         }
-        return supervisorGrantCoordinator.activateEntry(
-          entry,
-          () => supervisorDaemonClient.setDesiredState(id, desiredState),
-        );
       }
       const updated = await supervisorDaemonClient.setDesiredState(id, desiredState);
       // Cancelling belongs to launch history only when the launch never reached
@@ -328,10 +301,10 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
     async (_event, input: import("../../ipc-types.js").DesktopSupervisorReconnectInput): Promise<DesktopSupervisorManifestEntry> => {
       assertDesktopUpdateMutationAllowed();
       if (isDesktopSmokeCheck()) throw new Error("Agent reconnection is unavailable in the desktop smoke environment.");
-      const entry = (await supervisorDaemonClient.list(null)).find((candidate) => candidate.id === input.entryId);
+      const entry = await supervisorDaemonClient.getEntry(input.entryId);
       if (!entry) throw new Error(`Unknown supervised agent: ${input.entryId}`);
       await supervisorGrantCoordinator.reconnectEntry(entry);
-      return (await supervisorDaemonClient.list(null)).find((candidate) => candidate.id === input.entryId) || entry;
+      return (await supervisorDaemonClient.getEntry(input.entryId)) || entry;
     },
   );
   targetIpcMain.handle(
@@ -339,7 +312,7 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
     async (_event, input: import("../../ipc-types.js").DesktopSupervisorRuntimeRecoveryInput): Promise<DesktopSupervisorManifestEntry> => {
       assertDesktopUpdateMutationAllowed();
       if (isDesktopSmokeCheck()) throw new Error("Agent runtime recovery is unavailable in the desktop smoke environment.");
-      const entry = (await supervisorDaemonClient.list(null)).find((candidate) => candidate.id === input.entryId);
+      const entry = await supervisorDaemonClient.getEntry(input.entryId);
       if (!entry) throw new Error(`Unknown supervised agent: ${input.entryId}`);
       // Electron restores secret custody first. The daemon then proves the
       // saved provider absent, retires the exact old worker session, and only
@@ -379,6 +352,34 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
   targetIpcMain.handle("desktop:supervisor:update-agent-configuration", async (_event, input: import("../../ipc-types.js").DesktopSupervisorAgentConfigurationUpdateInput) => {
     assertDesktopUpdateMutationAllowed();
     return supervisorDaemonClient.updateAgentConfiguration(input);
+  });
+  // Like an approval, this is accepted only from the app's own window and
+  // signed by the app: it lets an agent act with the owner's own tools.
+  targetIpcMain.handle("desktop:supervisor:set-agent-home-harness", async (event, input: import("../../ipc-types.js").DesktopSupervisorAgentHomeHarnessInput) => {
+    assertHostApprovalSender(event);
+    assertDesktopUpdateMutationAllowed();
+    return supervisorDaemonClient.setAgentHomeHarness(input, () => {
+      assertHostApprovalSender(event);
+      assertDesktopUpdateMutationAllowed();
+    });
+  });
+  // Signed like the owner's-setup choice: only the app's own window shares an agent's work with its room.
+  targetIpcMain.handle("desktop:supervisor:set-agent-live-sharing", async (event, input: import("../../ipc-types.js").DesktopSupervisorAgentLiveSharingInput) => {
+    assertHostApprovalSender(event);
+    assertDesktopUpdateMutationAllowed();
+    return supervisorDaemonClient.setAgentLiveSharing(input, () => {
+      assertHostApprovalSender(event);
+      assertDesktopUpdateMutationAllowed();
+    });
+  });
+  // Signed like the live-sharing choice: only the app's own window stops an agent's command.
+  targetIpcMain.handle("desktop:supervisor:stop-background-command", async (event, input: import("../../ipc-types.js").DesktopStopBackgroundCommandInput) => {
+    assertHostApprovalSender(event);
+    return supervisorDaemonClient.stopBackgroundCommand(input, () => assertHostApprovalSender(event));
+  });
+  targetIpcMain.handle("desktop:supervisor:watch-background-commands", async (_event, input: { entryId: string; afterVersion: number }) => {
+    if (!input || typeof input.entryId !== "string" || !Number.isSafeInteger(input.afterVersion)) throw new Error("Invalid background command watch.");
+    return supervisorDaemonClient.watchBackgroundCommands({ entryId: input.entryId, afterVersion: input.afterVersion });
   });
   targetIpcMain.handle("desktop:supervisor:apply-agent-configuration", async (_event, input: import("../../ipc-types.js").DesktopSupervisorAgentConfigurationApplyInput) => {
     assertDesktopUpdateMutationAllowed();
@@ -440,7 +441,7 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
     if (status.generation !== input.daemonGeneration) {
       throw new Error("Background agent management changed generation during retirement.");
     }
-    const entry = (await supervisorDaemonClient.list(null)).find((candidate) => candidate.id === input.entryId);
+    const entry = await supervisorDaemonClient.getEntry(input.entryId);
     if (!entry) throw new Error("The saved agent no longer exists.");
     const revocationAttestation = entry.deliveryMode === "daemon_inbox"
       ? await readDesktopSupervisorGrantRevocationAttestationForEntry(input.entryId)
@@ -479,6 +480,19 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
     const committed = await supervisorDaemonClient.purgeAgent(input.entryId, input.daemonGeneration, prepared.agentSessionId, false, true);
     return finishPurge(committed.outcome === "revocation_required" ? { outcome: "invalid" as const, error: "Purge credential revocation was not durably acknowledged." } : committed);
   });
+  // Each bridge subscribes to a supervisor watch; there is none to watch here.
+  if (supervisedAgentsSupported()) registerSupervisorEventBridges();
+  targetIpcMain.handle(
+    "desktop:supervisor:watch-agent-stream",
+    // The renderer focuses the live feed on the inspected agent, or clears it
+    // (null) when the inspector closes. Only one agent streams at a time.
+    async (_event, entryId?: string | null): Promise<void> => {
+      setFocusedAgentStream(typeof entryId === "string" && entryId.trim() ? entryId : null);
+    },
+  );
+}
+
+function registerSupervisorEventBridges(): void {
   if (!supervisorActivityBridgeRegistered) {
     supervisorActivityBridgeRegistered = true;
     onSupervisorActivity((payload) => emitToMainWindow("desktop:supervisor:activity", payload));
@@ -488,6 +502,9 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
     onSupervisorState((snapshot) => {
       void projectDesktopSupervisorAgentKeys(snapshot.entries).then((entries) => {
         emitToMainWindow("desktop:supervisor:state", { ...snapshot, entries });
+      }).catch((error: unknown) => {
+        // No agent keys means no honest push: the renderer keeps its last snapshot.
+        console.warn(`[supervisor] Skipped a state push; agent keys could not be read: ${error instanceof Error ? error.message : String(error)}`);
       });
     });
   }
@@ -499,12 +516,4 @@ export function registerDesktopSupervisorIpcHandlers(targetIpcMain: IpcMain): vo
     supervisorAgentStreamBridgeRegistered = true;
     onSupervisorAgentStream((batch) => emitToMainWindow("desktop:supervisor:agent-stream", batch));
   }
-  targetIpcMain.handle(
-    "desktop:supervisor:watch-agent-stream",
-    // The renderer focuses the live feed on the inspected agent, or clears it
-    // (null) when the inspector closes. Only one agent streams at a time.
-    async (_event, entryId?: string | null): Promise<void> => {
-      setFocusedAgentStream(typeof entryId === "string" && entryId.trim() ? entryId : null);
-    },
-  );
 }

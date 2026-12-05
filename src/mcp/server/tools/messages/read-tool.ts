@@ -6,7 +6,7 @@ import {
   appendIncludePromptOnly,
   boundAgentMessageOutput,
   buildAgentDeliveryHeaders,
-  currentRoom,
+  getCurrentRoom,
   ensureAgentIdentity,
   getFallbackProjectId,
   getLatestLocalChatMessages,
@@ -23,6 +23,7 @@ import {
 import { requireValidWorkerBearerRuntime } from "../../runtime/worker-bearer.js";
 import { jsonToolResponse } from "./response.js";
 import { currentWorkerCall } from "../../../worker-call-context.js";
+import { noteMessagesReturnedToAgent } from "../../runtime/local-wake/index.js";
 
 export const DEFAULT_READ_MESSAGES_LIMIT = 100;
 
@@ -125,8 +126,8 @@ export function registerReadMessagesTool(server: McpServer): void {
         : MAX_MESSAGES_PER_PAGE;
       const targetRoomId = getTargetRoomId(room_id);
       const targetProjectId = getFallbackProjectId();
-      const localRoomId = targetRoomId ?? currentRoom?.room_id ?? targetProjectId;
-      const sessionRoomId = targetRoomId ?? currentRoom?.room_id ?? null;
+      const localRoomId = targetRoomId ?? getCurrentRoom()?.room_id ?? targetProjectId;
+      const sessionRoomId = targetRoomId ?? getCurrentRoom()?.room_id ?? null;
       const workerRuntime = requireValidWorkerBearerRuntime();
       const boundWorker = currentWorkerCall();
       const agentSessionSnapshot = boundWorker ? { complete: true, session: boundWorker } : workerRuntime.mode === "owner"
@@ -180,13 +181,15 @@ export function registerReadMessagesTool(server: McpServer): void {
         deliveryHeaders,
       });
       if (!boundWorker) {
-        await heartbeatRoomPresence(targetRoomId ?? currentRoom?.room_id ?? null, await ensureAgentIdentity());
+        await heartbeatRoomPresence(targetRoomId ?? getCurrentRoom()?.room_id ?? null, await ensureAgentIdentity());
       }
 
       const bounded = boundAgentMessageOutput(
         toAgentReadableMessages(recent.messages),
         { direction: "suffix", maxBytes: AGENT_MESSAGE_BODY_MAX_BYTES },
       );
+      // A wake notice the agent reads here needs no wake in its chat.
+      noteMessagesReturnedToAgent([targetRoomId, recent.roomIdFromResponse], bounded.messages);
       const output: Record<string, unknown> = {
         messages: bounded.messages,
       };

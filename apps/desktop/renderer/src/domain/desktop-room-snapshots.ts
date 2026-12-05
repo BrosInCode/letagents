@@ -4,11 +4,15 @@ import type {
   DesktopReasoningSession,
   DesktopRoomLiveMetadata,
   DesktopRoomMessage,
+  DesktopRoomLiveMetadataSourceKey,
   DesktopRoomSharedArtifact,
   DesktopRoomSnapshot,
+  DesktopSnapshotSourceKey,
   DesktopTaskSummary,
 } from "../../../electron/ipc-types";
+import { toRaw } from "vue";
 import { normalizeRoomIdentifier } from "./sidebar-rooms";
+import { reuseUnchanged } from "./reuse-unchanged";
 
 export function snapshotMatchesRoom(snapshot: DesktopRoomSnapshot | null, roomIdentifier: string | null): boolean {
   if (!roomIdentifier || !snapshot) return false;
@@ -69,14 +73,47 @@ export function removeSnapshotReasoningSession(
   };
 }
 
-export function appendSnapshotMessage(
+/**
+ * The newest shared turn of an agent. A room holds at most one per agent, so
+ * a session for the same agent replaces the one shown before.
+ */
+export function upsertSnapshotLiveActivitySession(
   snapshot: DesktopRoomSnapshot | null,
-  message: DesktopRoomMessage
+  session: DesktopReasoningSession
+): DesktopRoomSnapshot | null {
+  if (!snapshot || session.kind !== "live") return snapshot;
+  const agentKey = session.agentKey?.trim() || null;
+  const kept = (snapshot.liveActivitySessions ?? []).filter((existing) =>
+    existing.id !== session.id && (!agentKey || existing.agentKey?.trim() !== agentKey));
+  return { ...snapshot, liveActivitySessions: [session, ...kept] };
+}
+
+export function removeSnapshotLiveActivitySession(
+  snapshot: DesktopRoomSnapshot | null,
+  sessionId: string
 ): DesktopRoomSnapshot | null {
   if (!snapshot) return snapshot;
   return {
     ...snapshot,
-    messages: appendDesktopRoomMessage(snapshot.messages || [], message),
+    liveActivitySessions: (snapshot.liveActivitySessions ?? []).filter((session) => session.id !== sessionId),
+  };
+}
+
+let liveMessageArrival = 0;
+
+export function appendSnapshotMessage(
+  snapshot: DesktopRoomSnapshot | null,
+  message: DesktopRoomMessage,
+  admitParticipation = false,
+): DesktopRoomSnapshot | null {
+  if (!snapshot) return snapshot;
+  // Only this live-event / successful-send path marks new participation.
+  // Snapshot reconciliation and historical batch merges deliberately do not.
+  const live = admitParticipation && !message.outgoing && !snapshot.messages.some(existing => existing.id === message.id)
+    ? { ...message, liveArrival: ++liveMessageArrival } : message;
+  return {
+    ...snapshot,
+    messages: appendDesktopRoomMessage(snapshot.messages || [], live),
   };
 }
 
@@ -181,6 +218,7 @@ export function mergeRoomSnapshotMessages(
   incoming: DesktopRoomSnapshot
 ): DesktopRoomSnapshot {
   if (!current || !roomSnapshotsMatch(current, incoming)) return incoming;
+  if (["ROOM_DELETED", "ROOM_NOT_FOUND"].includes(incoming.access.code ?? "")) return incoming;
   if (shouldPreserveCurrentRoomSnapshot(current, incoming)) {
     return {
       ...current,
@@ -228,6 +266,91 @@ export function preserveErroredSnapshotSources(
   };
 }
 
+/** Every snapshot source, for a placeholder that has read none of them. */
+export const ALL_SNAPSHOT_SOURCES: readonly DesktopSnapshotSourceKey[] = [
+  "focusRooms",
+  "tasks",
+  "participants",
+  "presence",
+  "reasoning",
+  "activityHistory",
+  "roomArtifacts",
+  "boardSettings",
+  "messages",
+  "githubEvents",
+];
+
+/** The snapshot fields that the read of each source fills. */
+const SNAPSHOT_SOURCE_FIELDS: Record<DesktopSnapshotSourceKey, readonly (keyof DesktopRoomSnapshot)[]> = {
+  focusRooms: ["focusRooms"],
+  tasks: ["tasks"],
+  participants: ["participants", "participantHiddenCount"],
+  presence: ["presence"],
+  reasoning: ["reasoningSessions", "liveActivitySessions"],
+  activityHistory: ["recentActivity"],
+  roomArtifacts: ["roomArtifacts"],
+  boardSettings: ["boardSettings"],
+  messages: ["messages"],
+  githubEvents: ["githubEvents"],
+};
+
+/** Whether every source of this snapshot was read: it may give its sections to a later partial read. */
+export function isCompleteRoomSnapshot(snapshot: DesktopRoomSnapshot | null): snapshot is DesktopRoomSnapshot {
+  return Boolean(snapshot && snapshot.access.status === "ready" && !snapshot.unloadedSources?.length);
+}
+
+/**
+ * Whether the snapshot on screen can stand in for a kept copy of the same
+ * room: it is ready, every source of it was read, and it is the same room in
+ * the same storage. Stream events and gap reads change only the snapshot on
+ * screen, so such a snapshot is never older than the copy.
+ */
+export function snapshotCoversRoomCopy(
+  shown: DesktopRoomSnapshot | null,
+  copy: DesktopRoomSnapshot,
+): shown is DesktopRoomSnapshot {
+  return isCompleteRoomSnapshot(shown)
+    && copy.access.status === "ready"
+    && roomSnapshotsMatch(shown, copy)
+    && snapshotStorageNamespacesMatch(shown, copy);
+}
+
+/**
+ * Complete a read that left sources out (`incoming.unloadedSources`, as a read
+ * after a stream gap does) from the snapshot on screen: each section it did not
+ * read keeps the value and the source state that `current` has. The result is
+ * a complete snapshot.
+ *
+ * When `current` cannot give those sections (another room, not ready, or not
+ * complete itself), the read comes back unchanged and still names what it
+ * lacks, so the caller can ask for a full read.
+ */
+export function completeRoomSnapshot(
+  current: DesktopRoomSnapshot | null,
+  incoming: DesktopRoomSnapshot,
+): DesktopRoomSnapshot {
+  const unloaded = incoming.unloadedSources;
+  if (!unloaded?.length) return incoming;
+  if (
+    incoming.access.status !== "ready"
+    || !isCompleteRoomSnapshot(current)
+    || !roomSnapshotsMatch(current, incoming)
+    || !snapshotStorageNamespacesMatch(current, incoming)
+  ) return incoming;
+  const shown = toRaw(current);
+  const { unloadedSources: _left, ...read } = incoming;
+  const completed: DesktopRoomSnapshot = { ...read };
+  // A snapshot without source states (an older main process) stays without them.
+  const sourceStates = incoming.sourceStates ? { ...incoming.sourceStates } : null;
+  const assign = <K extends keyof DesktopRoomSnapshot>(field: K) => { completed[field] = shown[field]; };
+  for (const source of unloaded) {
+    for (const field of SNAPSHOT_SOURCE_FIELDS[source] ?? []) assign(field);
+    if (sourceStates && shown.sourceStates?.[source]) sourceStates[source] = shown.sourceStates[source];
+  }
+  if (sourceStates) completed.sourceStates = sourceStates;
+  return completed;
+}
+
 /**
  * Apply poll-only room metadata (focus rooms, participants, presence, recent
  * activity, board settings) onto the current snapshot. This is what the
@@ -240,33 +363,68 @@ export function preserveErroredSnapshotSources(
  * `preserveErroredSnapshotSources` — so a transient outage does not blank the
  * room; its error state is still recorded so degraded-state banners show. The
  * sourceStates of the skipped event-fed sections are preserved verbatim.
+ *
+ * `requested` names the sources the read asked for (absent: all five). A
+ * section that was not requested came back as an empty placeholder: the
+ * snapshot keeps its own data and source state for it.
  */
 export function applyRoomLiveMetadata(
   snapshot: DesktopRoomSnapshot | null,
   metadata: DesktopRoomLiveMetadata,
+  requested?: readonly DesktopRoomLiveMetadataSourceKey[],
 ): DesktopRoomSnapshot | null {
   if (!snapshot) return snapshot;
   if (!snapshotMatchesRoom(snapshot, metadata.roomIdentifier)) return snapshot;
   const states = metadata.sourceStates;
-  const errored = (key: keyof typeof states): boolean => states[key]?.status === "error";
+  const kept = (key: keyof typeof states): boolean => Boolean(requested && !requested.includes(key));
+  // A failed section and a section that was not requested both keep what the snapshot has.
+  const errored = (key: keyof typeof states): boolean => kept(key) || states[key]?.status === "error";
+  // Unwrap the top-level Vue proxy. Nested sections read from it are then raw
+  // objects, so reused sections stay plain data in the new snapshot.
+  const current = toRaw(snapshot);
+  // Sections equal to what the snapshot already holds keep their old reference,
+  // so a tick that changed nothing changes no reference at all.
+  const focusRooms = errored("focusRooms") ? current.focusRooms : reuseUnchanged(current.focusRooms, metadata.focusRooms);
+  const participants = errored("participants")
+    ? current.participants
+    : reuseUnchanged(current.participants, metadata.participants);
+  const participantHiddenCount = errored("participants")
+    ? current.participantHiddenCount
+    : metadata.participantHiddenCount;
+  const presence = errored("presence") ? current.presence : reuseUnchanged(current.presence, metadata.presence);
+  const recentActivity = errored("activityHistory")
+    ? current.recentActivity
+    : reuseUnchanged(current.recentActivity, metadata.recentActivity);
+  const boardSettings = errored("boardSettings")
+    ? current.boardSettings
+    : reuseUnchanged(current.boardSettings, metadata.boardSettings);
+  const state = (key: keyof typeof states) => (kept(key) ? current.sourceStates?.[key] ?? states[key] : states[key]);
+  const sourceStates = reuseUnchanged(current.sourceStates, {
+    ...current.sourceStates,
+    focusRooms: state("focusRooms"),
+    participants: state("participants"),
+    presence: state("presence"),
+    activityHistory: state("activityHistory"),
+    boardSettings: state("boardSettings"),
+  });
+  if (
+    focusRooms === current.focusRooms
+    && participants === current.participants
+    && participantHiddenCount === current.participantHiddenCount
+    && presence === current.presence
+    && recentActivity === current.recentActivity
+    && boardSettings === current.boardSettings
+    && sourceStates === current.sourceStates
+  ) return snapshot;
   return {
-    ...snapshot,
-    focusRooms: errored("focusRooms") ? snapshot.focusRooms : metadata.focusRooms,
-    participants: errored("participants") ? snapshot.participants : metadata.participants,
-    participantHiddenCount: errored("participants")
-      ? snapshot.participantHiddenCount
-      : metadata.participantHiddenCount,
-    presence: errored("presence") ? snapshot.presence : metadata.presence,
-    recentActivity: errored("activityHistory") ? snapshot.recentActivity : metadata.recentActivity,
-    boardSettings: errored("boardSettings") ? snapshot.boardSettings : metadata.boardSettings,
-    sourceStates: {
-      ...snapshot.sourceStates,
-      focusRooms: states.focusRooms,
-      participants: states.participants,
-      presence: states.presence,
-      activityHistory: states.activityHistory,
-      boardSettings: states.boardSettings,
-    },
+    ...current,
+    focusRooms,
+    participants,
+    participantHiddenCount,
+    presence,
+    recentActivity,
+    boardSettings,
+    sourceStates,
   };
 }
 
@@ -294,7 +452,8 @@ export function mergeDesktopRoomMessages(
   for (const message of current) byId.set(message.id, message);
   for (const message of incoming) {
     if (!isPromptOnlyDesktopMessage(message)) {
-      byId.set(message.id, message);
+      const arrival = byId.get(message.id)?.liveArrival;
+      byId.set(message.id, arrival === undefined ? message : { ...message, liveArrival: arrival });
     }
   }
   return [...byId.values()].sort(compareDesktopRoomMessages);
@@ -350,8 +509,8 @@ export function messageReferencesMissingThreadContext(
 }
 
 function compareDesktopGitHubEvents(left: DesktopGitHubRoomEvent, right: DesktopGitHubRoomEvent): number {
-  const leftTime = Date.parse(left.createdAt || "");
-  const rightTime = Date.parse(right.createdAt || "");
+  const leftTime = Date.parse(left.eventOrderAt || left.createdAt || "");
+  const rightTime = Date.parse(right.eventOrderAt || right.createdAt || "");
   if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) {
     return rightTime - leftTime;
   }

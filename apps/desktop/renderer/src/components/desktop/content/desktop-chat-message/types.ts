@@ -9,6 +9,7 @@ export interface AgentModalTarget {
   workSourceMessageId?: string;
   /** Optional exact room contribution to open in Workspace. */
   workspaceSourceMessageId?: string;
+  workspaceFilePath?: string;
   /** Exact room message whose participant affordance opened the Inspector. */
   messageId: string | null;
   /** Exact publisher idempotency identity for the selected room message. */
@@ -22,6 +23,8 @@ export interface AgentModalTarget {
   sender: string;
   agentKey: string | null;
   agentSessionId: string | null;
+  /** Desired initial section to activate when opening the inspector. */
+  initialTab?: "overview" | "live" | "work" | "workspace" | "settings" | "diagnostics";
 }
 
 export type AgentInspectorRequest =
@@ -69,15 +72,4 @@ export type AgentInspectorSelection =
       unavailableReason: "missing" | "ambiguous" | "load_error";
     });
 
-export interface GitHubEventPresentation {
-  kind: "pull-request" | "issue" | "review" | "comment" | "check" | "repository" | "generic";
-  tone: "violet" | "amber" | "emerald" | "rose" | "sky" | "slate";
-  kindLabel: string;
-  statusLabel: string | null;
-  headline: string;
-  detail: string | null;
-  repository: string | null;
-  taskId: string | null;
-  url: string | null;
-  urlLabel: string;
-}
+export type { GitHubEventPresentation } from "../../../../../../../../shared/ui/github-event-message";

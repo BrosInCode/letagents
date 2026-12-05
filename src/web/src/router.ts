@@ -1,11 +1,31 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { roomFormRedirect } from './roomFormRedirect'
 
 const routes = [
+  { path: "/inbox", name: "inbox", component: () => import("./pages/Inbox.vue") },
+  { path: "/connectors", name: "connectors", component: () => import("./pages/Connectors.vue") },
+  { path: "/my-work", name: "my-work", component: () => import("./pages/MyWork.vue") },
   { path: "/messages", name: "messages", component: () => import("./pages/Messages.vue") },
+  {
+    path: '/company/:organizationId(\\d+)',
+    name: 'company-link',
+    component: () => import('./pages/CompanyLink.vue'),
+  },
   {
     path: '/',
     name: 'landing',
     component: () => import('./pages/Landing.vue'),
+  },
+  {
+    path: '/new',
+    name: 'new-room',
+    component: () => import('./pages/NewRoom.vue'),
+  },
+  {
+    path: '/ask/:token',
+    name: 'ask',
+    component: () => import('./pages/AskLink.vue'),
+    props: true,
   },
   {
     path: '/docs',
@@ -25,7 +45,9 @@ export const router = createRouter({
   routes,
   scrollBehavior(to, _from, savedPosition) {
     if (to.hash) {
-      return { el: to.hash, top: 92, behavior: 'smooth' }
+      const navbarBottom = document.querySelector('.navbar')?.getBoundingClientRect().bottom ?? 72
+      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      return { el: to.hash, top: Math.max(92, navbarBottom + 20), behavior: reducedMotion ? 'instant' : 'smooth' }
     }
     if (savedPosition) {
       return savedPosition
@@ -33,3 +55,6 @@ export const router = createRouter({
     return { top: 0 }
   },
 })
+
+// Runs on every navigation, so a hash or query change on / is redirected too.
+router.beforeEach(to => roomFormRedirect(to))

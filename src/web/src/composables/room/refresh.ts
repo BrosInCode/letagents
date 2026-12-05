@@ -1,3 +1,5 @@
+import { activityUnread } from '../../../../../shared/ui/activity/unread'
+import { mergeActivityEvents } from '../../../../../shared/ui/activity/model'
 import { isRepoBackedRoomId } from '../roomGitHubEvents'
 import { apiFetch, roomPath } from './api'
 import { HANDOFF_PRESENCE_PAGE_SIZE } from './constants'
@@ -43,6 +45,8 @@ import {
   replaceRoomMessages,
   room,
   roomArtifacts,
+  roomSessionVersion,
+  roomContentRevision,
   setLastActivityHistoryRequest,
   taskGithubStatus,
   tasks,
@@ -69,11 +73,12 @@ export function createRoomRefreshController(
   const windowedGapMessageRepairs = new Set<string>()
 
   async function refreshTasksAndPresence(roomIdentifier: string) {
+    const sessionVersion = roomSessionVersion
     const [next, nextArtifacts] = await Promise.all([
       fetchTasksAndPresence(roomIdentifier),
       fetchRoomArtifacts(roomIdentifier),
     ])
-    if (room.value?.identifier !== roomIdentifier) return
+    if (room.value?.identifier !== roomIdentifier || roomSessionVersion !== sessionVersion) return
     tasks.value = next.tasks
     presence.value = next.presence
     boardHandoffPresence.value = next.presence
@@ -163,12 +168,15 @@ export function createRoomRefreshController(
     if (!room.value) return { success: false, cursor: after }
     const roomIdentifier = room.value.identifier
     const canCommit = () => isCurrent() && room.value?.identifier === roomIdentifier
+    const priorIds = new Set(messages.value.map(message => message.id))
+    const keepConcurrentMessages = (fresh: typeof messages.value) => mergeMessages(fresh, messages.value.filter(message => !priorIds.has(message.id)))
     if (!after) {
       try {
         const page = await fetchMessages(roomIdentifier)
         if (!canCommit()) return { success: false, cursor: after }
-        replaceRoomMessages(mergeMessages(messages.value, page.messages))
-        messagesHasOlder.value = page.hasOlder || messagesHasOlder.value
+        replaceRoomMessages(authoritativeGap ? keepConcurrentMessages(page.messages) : mergeMessages(messages.value, page.messages))
+        messagesHasOlder.value = authoritativeGap ? page.hasOlder : page.hasOlder || messagesHasOlder.value
+        if (authoritativeGap) roomContentRevision.value++
         return {
           success: true,
           cursor: page.messages[page.messages.length - 1]?.id ?? null,
@@ -195,7 +203,8 @@ export function createRoomRefreshController(
         }
         hasMore = page.hasMore
         if (page.messages.length === 0) {
-          return { success: !hasMore, cursor, ...(hasMore ? { complete: false } : {}) }
+          if (!hasMore) break
+          return { success: false, cursor, complete: false }
         }
         pages += 1
         repairedMessages += page.messages.length
@@ -227,8 +236,9 @@ export function createRoomRefreshController(
         if (!canCommit()) {
           return { success: false, cursor: after }
         }
-        replaceRoomMessages(latest.messages)
+        replaceRoomMessages(keepConcurrentMessages(latest.messages))
         messagesHasOlder.value = latest.hasOlder
+        roomContentRevision.value++
         windowedGapMessageRepairs.delete(roomIdentifier)
       }
       return { success: true, cursor }
@@ -253,17 +263,22 @@ export function createRoomRefreshController(
       return true
     }
 
+    const activityRoom = room.value?.identifier ?? roomIdentifier
+    const activityScope = activityUnread.scope
+    const sessionVersion = roomSessionVersion
+    const canCommit = () => isCurrent() && activityUnread.scope === activityScope && roomSessionVersion === sessionVersion
     githubEventsLoading.value = true
     try {
       const next = await fetchGitHubEvents(roomIdentifier)
-      if (!isCurrent()) return false
-      githubEvents.value = next.events
+      if (!canCommit()) return false
+      if (next.available && !next.error) activityUnread.observeLatest(activityRoom, next.events.map(event => event.id))
+      githubEvents.value = mergeActivityEvents(next.events, githubEvents.value)
       githubEventsAvailable.value = next.available
       githubEventsHasMore.value = next.hasMore
       githubEventsError.value = next.error
       return true
     } finally {
-      if (isCurrent()) githubEventsLoading.value = false
+      if (canCommit()) githubEventsLoading.value = false
     }
   }
 
@@ -280,6 +295,27 @@ export function createRoomRefreshController(
     return repaired === true
   }
 
+  async function loadOlderGitHubEvents(): Promise<void> {
+    if (!room.value || githubEventsLoading.value || !githubEventsHasMore.value) return
+    const roomIdentifier = room.value.identifier
+    const target = getGitHubEventsIdentifier(room.value)
+    const activityScope = activityUnread.scope
+    const sessionVersion = roomSessionVersion
+    const oldest = [...githubEvents.value].sort((a, b) => Date.parse(a.event_order_at || a.created_at) - Date.parse(b.event_order_at || b.created_at) || a.id.localeCompare(b.id))[0]
+    if (!oldest) return
+    githubEventsLoading.value = true
+    try {
+      const next = await fetchGitHubEvents(target, oldest.id)
+      if (room.value?.identifier !== roomIdentifier || activityUnread.scope !== activityScope || roomSessionVersion !== sessionVersion) return
+      if (next.available && !next.error) activityUnread.observeHistory(roomIdentifier, next.events.map(event => event.id))
+      githubEvents.value = mergeActivityEvents(next.events, githubEvents.value)
+      githubEventsHasMore.value = next.hasMore
+      githubEventsError.value = next.error
+    } finally {
+      if (room.value?.identifier === roomIdentifier && activityUnread.scope === activityScope && roomSessionVersion === sessionVersion) githubEventsLoading.value = false
+    }
+  }
+
   function scheduleGitHubEventsRefresh(
     roomIdentifier: string,
     supported = isRepoBackedRoomId(roomIdentifier),
@@ -287,7 +323,7 @@ export function createRoomRefreshController(
     if (githubEventsRefreshTimer) return
     githubEventsRefreshTimer = setTimeout(() => {
       githubEventsRefreshTimer = null
-      void refreshGitHubEvents(roomIdentifier, supported)
+      void refreshGitHubEvents(roomIdentifier, supported, () => Boolean(room.value && getGitHubEventsIdentifier(room.value) === roomIdentifier))
     }, 350)
   }
 
@@ -452,6 +488,7 @@ export function createRoomRefreshController(
     refreshRoomBoard,
     refreshRoomFocusRooms,
     refreshRoomGitHubEvents,
+    loadOlderGitHubEvents,
     refreshRoomMessages,
     refreshTaskGithubStatus,
     refreshTasksAndPresence,

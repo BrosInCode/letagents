@@ -13,6 +13,7 @@ export type ParticipantKind = "agent" | "human";
 export type ActivityIcon = "radio" | "pulse" | "power" | "user" | "brain" | "clock" | "task";
 
 export interface ActivityParticipant {
+  avatar?: DesktopAgentPresence["avatar"];
   key: string;
   kind: ParticipantKind;
   label: string;
@@ -24,6 +25,7 @@ export interface ActivityParticipant {
   runtime: string | null;
   repoBranch: string | null;
   activityState: ActivityState | null;
+  freshness?: DesktopAgentPresence["freshness"] | null;
   status: DesktopAgentPresence["status"] | null;
   statusText: string | null;
   livenessObservation: DesktopAgentPresence["livenessObservation"];

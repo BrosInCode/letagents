@@ -269,3 +269,104 @@ test("exact credential retirement closes only the predecessor generation", async
   predecessor.release();
   successor.release();
 });
+
+test("a lease seeded fresh at entry serves the first body without a recheck, then expires normally", async () => {
+  let now = 0;
+  let checks = 0;
+  const lease = acquireLiveRoomAuthorization({
+    req: authenticatedRequest("fresh-at-entry-credential"),
+    roomId: "room_auth_fresh_entry",
+    accessRoomName: "room_auth_fresh_entry",
+    authorize: async () => {
+      checks += 1;
+      return true;
+    },
+    freshAtEntry: true,
+    now: () => now,
+  });
+  try {
+    assert.equal(await lease.check(), true);
+    assert.equal(checks, 0, "the entry check of the same request already made this decision");
+    now = 60_001;
+    assert.equal(await lease.check(), true);
+    assert.equal(checks, 1, "the periodic recheck still runs once the lease window expires");
+  } finally {
+    lease.release();
+  }
+});
+
+test("a bridge loss marker rechecks every lease, rooms without a repository included", async () => {
+  const checks = { adHoc: 0, repo: 0 };
+  const adHoc = acquireLiveRoomAuthorization({
+    req: authenticatedRequest("bridge-loss-ad-hoc-credential"),
+    roomId: "room_auth_bridge_loss_ad_hoc",
+    accessRoomName: "room_auth_bridge_loss_ad_hoc",
+    authorize: async () => {
+      checks.adHoc += 1;
+      return true;
+    },
+  });
+  const repo = acquireLiveRoomAuthorization({
+    req: authenticatedRequest("bridge-loss-repo-credential"),
+    roomId: "room_auth_bridge_loss_repo",
+    accessRoomName: "github.com/example/bridge-loss-scope",
+    authorize: async () => {
+      checks.repo += 1;
+      return true;
+    },
+  });
+  const invalidated = { adHoc: 0, repo: 0 };
+  const removeAdHoc = adHoc.onInvalidated(() => { invalidated.adHoc += 1; });
+  const removeRepo = repo.onInvalidated(() => { invalidated.repo += 1; });
+  try {
+    assert.deepEqual(await Promise.all([adHoc.check(), repo.check()]), [true, true]);
+    assert.deepEqual(checks, { adHoc: 1, repo: 1 });
+
+    roomEventBridgeLossEvents.emit("loss", {
+      epoch: 2,
+      reason: "listener_disconnected",
+      roomId: null,
+    });
+    assert.deepEqual(invalidated, { adHoc: 1, repo: 1 }, "a lost frame may have removed a member, as well as a collaborator");
+    assert.deepEqual(await Promise.all([adHoc.check(), repo.check()]), [true, true]);
+    assert.deepEqual(checks, { adHoc: 2, repo: 2 }, "each lease asks once more");
+  } finally {
+    removeAdHoc();
+    removeRepo();
+    adHoc.release();
+    repo.release();
+  }
+});
+
+test("a live lease names why its last check refused, and forgets it after a yes", async () => {
+  const answers: Array<() => boolean | { kind: "credential" | "access" | "unavailable"; reason: string }> = [
+    () => ({ kind: "access", reason: "repo_collaborator_required" }),
+    () => false,
+    () => { throw new Error("temporary GitHub failure"); },
+    () => true,
+  ];
+  const lease = acquireLiveRoomAuthorization({
+    req: authenticatedRequest("denial-credential"),
+    roomId: "room_auth_denial",
+    accessRoomName: "github.com/example/denial",
+    authorize: async () => answers.shift()!(),
+  });
+  const originalError = console.error;
+  console.error = () => undefined;
+  try {
+    assert.equal(lease.lastDenial(), null);
+    assert.equal(await lease.check({ force: true }), false);
+    assert.deepEqual(lease.lastDenial(), { kind: "access", reason: "repo_collaborator_required" });
+    assert.equal(await lease.check(), false, "a named refusal is cached like a plain false");
+    assert.deepEqual(lease.lastDenial(), { kind: "access", reason: "repo_collaborator_required" });
+    assert.equal(await lease.check({ force: true }), false);
+    assert.deepEqual(lease.lastDenial(), { kind: "access", reason: "authorize_denied" });
+    assert.equal(await lease.check({ force: true }), false);
+    assert.deepEqual(lease.lastDenial(), { kind: "unavailable", reason: "check_threw" });
+    assert.equal(await lease.check(), true);
+    assert.equal(lease.lastDenial(), null);
+  } finally {
+    console.error = originalError;
+    lease.release();
+  }
+});

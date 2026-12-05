@@ -1,6 +1,10 @@
+import { publishLocalBoardPlanning } from "./board-planning.js";
+import type { RoomGif, RoomExpressionsSetting } from "../../../../../shared/room-expressions.mjs";
 import type {
   DesktopLocalChatSyncResult,
   DesktopMessageInfo,
+  DesktopMessageNoWake,
+  DesktopMessageReceipt,
   DesktopRoomMessage,
   DesktopTaskSummary,
   DesktopRoomLatestMessage,
@@ -14,15 +18,21 @@ import type {
 import { parsePositivePgIntegerScopedId } from "../../../../../shared/message-contracts.mjs";
 import { agentApiFetch, apiFetch, DesktopApiError, readStoredAuth } from "../auth.js";
 import {
-  readLocalStagedAttachments,
+  loadLocalStagedAttachments,
   releaseLocalStagedAttachments,
   publishLocalAttachmentPayload,
 } from "../attachments.js";
+import {
+  consumeUnsavedCloudFallbackScope,
+  resolveCloudSafeRoomStorageMode,
+  resolveOutboxScopeForSend,
+} from "./outbox-store.js";
 import {
   addLocalChatMessage,
   getLocalChatMessageByClientId,
   claimUnsyncedLocalChatMessages,
   getLatestLocalChatMessages,
+  getLocalChatMessages,
   getLocalChatMessagesBefore,
   getLocalChatMessagesAround,
   getLocalMessageThread,
@@ -50,7 +60,7 @@ import {
   releaseLocalTaskPublishClaim,
   resolveLocalAwareRoomStorageMode,
 } from "./local-store.js";
-import { roomMessageHistoryPageSize } from "../paths.js";
+import { roomMessageHistoryPageSize } from "#provider-runtime/paths.js";
 import { desktopSmokeRoomSnapshot, isDesktopSmokeCheck } from "../smoke.js";
 import {
   mapCloudRoomMessagePayload,
@@ -63,6 +73,10 @@ import {
   getStoredAgentSession,
   type StoredAgentSessionState,
 } from "../agents/state.js";
+import { activeGitHubRoomIdentifier, resolveRoomIdentifierFromPath } from "../../repo-status.js";
+import { canonicalProjectRoomIdentifier, findProjectBinding } from "../../project-bindings.js";
+import { bindProjectRoot, listProjectBindings } from "../project-bindings-store.js";
+import { getJoinedRoomInfo, mapDesktopRoomInfoPayload, roomInfoCacheKey } from "./room-info.js";
 
 export { mapCloudRoomMessagePayload, mapRoomMessagePayload, type RoomMessagePayload };
 
@@ -77,6 +91,22 @@ type RoomThreadInboxPayload = {
   unread_thread_count: number;
 };
 
+export const DESKTOP_SEND_REFUSAL_PREFIX = "precommit_refusal:";
+
+function preCommitRefusalError(message: string): Error {
+  return new Error(`${DESKTOP_SEND_REFUSAL_PREFIX} ${message}`);
+}
+
+function isDefiniteCloudRefusal(error: unknown): error is DesktopApiError {
+  return (
+    error instanceof DesktopApiError
+    && error.status >= 400
+    && error.status < 500
+    && error.status !== 408
+    && error.status !== 429
+  );
+}
+
 export async function sendDesktopRoomMessage(
   roomIdentifier: string,
   text: string,
@@ -85,57 +115,88 @@ export async function sendDesktopRoomMessage(
   threadRootId?: string | null,
   clientMessageId?: string | null,
   messageNamespace?: string | null,
+  gif?: RoomGif | null,
 ): Promise<DesktopSendRoomMessageResult> {
   const trimmedRoomIdentifier = roomIdentifier.trim();
   const trimmedText = text.trim();
   const clientId = clientMessageId?.trim() || null;
   if (clientId && !/^desktop-send:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientId)) {
-    throw new Error("Invalid outgoing message identity.");
+    throw preCommitRefusalError("Invalid outgoing message identity.");
   }
   if (!trimmedRoomIdentifier) {
-    throw new Error("Choose a room before sending a message.");
+    throw preCommitRefusalError("Choose a room before sending a message.");
   }
-  if (!trimmedText && attachments.length === 0) {
-    throw new Error("Write a message before sending.");
+  if (!trimmedText && !gif && attachments.length === 0) {
+    throw preCommitRefusalError("Write a message before sending.");
   }
 
   const storedAuth = await readStoredAuth();
   const sender =
     storedAuth.account?.displayName || storedAuth.account?.login || "Desktop";
-  const storage = await resolveLocalAwareRoomStorageMode(trimmedRoomIdentifier);
+  const storage = await resolveCloudSafeRoomStorageMode(trimmedRoomIdentifier);
   if (messageNamespace && messageNamespace !== [trimmedRoomIdentifier, storage.effectiveMode, storage.localRoom?.roomIdentifier || "cloud"].join(":")) {
-    throw new Error("This message belongs to a different room storage mode. Switch back to its original mode before retrying.");
+    throw preCommitRefusalError("This message belongs to a different room storage mode. Switch back to its original mode before retrying.");
+  }
+  const normalizedAttachments = attachments.map((attachment) => ({ upload_id: attachment.upload_id }));
+  const readerKey = await resolveLocalThreadReaderKey(storedAuth);
+  if (clientId) {
+    const persisted = await resolveOutboxScopeForSend(clientId);
+    if (persisted) {
+      if (persisted.accountScope !== readerKey) {
+        throw preCommitRefusalError("This message belongs to a different account. Switch back to its original account before retrying.");
+      }
+      if (persisted.roomIdentifier !== trimmedRoomIdentifier) {
+        throw preCommitRefusalError("This message belongs to a different room.");
+      }
+      if (persisted.storageMode !== storage.effectiveMode) {
+        throw preCommitRefusalError("This message belongs to a different room storage mode. Switch back to its original mode before retrying.");
+      }
+      if ((persisted.threadRootId || null) !== (threadRootId || null) || (persisted.replyTo || null) !== (replyTo || null)) {
+        throw preCommitRefusalError("This message belongs to a different thread.");
+      }
+    }
   }
   if (storage.effectiveMode === "local") {
+    if (gif) throw preCommitRefusalError("GIFs require a cloud room.");
     const localRoomIdentifier = localRoomIdentifierForStorage(
       storage,
       trimmedRoomIdentifier,
     );
-    const readerKey = await resolveLocalThreadReaderKey(storedAuth);
     const existing = clientId ? await getLocalChatMessageByClientId(localRoomIdentifier, clientId, { readerKey }) : null;
     if (existing) {
       if (existing.sender !== sender || existing.source !== "browser" || existing.text !== trimmedText || (existing.thread_reply_to_id || null) !== (replyTo || null)
-        || (threadRootId && existing.thread_root_id !== threadRootId)
-        || existing.attachments?.map(item => item.id).sort().join("|") !== attachments.map(item => item.upload_id).sort().join("|")) {
-        throw new Error("Outgoing message identity was reused with different content.");
+        || (threadRootId ? existing.thread_root_id !== threadRootId : existing.thread_root_id !== existing.id)
+        || existing.attachments?.map(item => item.id).sort().join("|") !== normalizedAttachments.map(item => item.upload_id).sort().join("|")) {
+        throw preCommitRefusalError("Outgoing message identity was reused with different content.");
       }
+      await releaseLocalStagedAttachments(localRoomIdentifier, normalizedAttachments);
       return { message: mapRoomMessagePayload(existing) };
     }
-    const localAttachments = readLocalStagedAttachments(
-      localRoomIdentifier,
-      attachments,
-    );
+    let localAttachments;
+    try {
+      localAttachments = await loadLocalStagedAttachments(
+        localRoomIdentifier,
+        normalizedAttachments,
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "One or more local attachments are no longer available.";
+      if (msg.includes("no longer available")) {
+        throw preCommitRefusalError(msg);
+      }
+      throw error;
+    }
     const message = await addLocalChatMessage(localRoomIdentifier, {
       sender,
       text: trimmedText,
       reply_to: replyTo || null,
       thread_root_id: threadRootId || null,
       source: "browser",
+      sender_profile: storedAuth.account?.login ? { login: storedAuth.account.login, avatar_url: storedAuth.account.avatarUrl || null } : null,
       attachments: localAttachments,
       readerKey,
       idempotency_key: clientId,
     });
-    releaseLocalStagedAttachments(localRoomIdentifier, attachments);
+    await releaseLocalStagedAttachments(localRoomIdentifier, normalizedAttachments);
     return {
       message: mapRoomMessagePayload(message),
     };
@@ -145,22 +206,34 @@ export async function sendDesktopRoomMessage(
     storage,
     trimmedRoomIdentifier,
   );
-  const message = await apiFetch<RoomMessagePayload>(
-    `/rooms/${encodeURIComponent(cloudRoomIdentifier)}/messages`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sender,
-        text: trimmedText,
-        reply_to: replyTo || null,
-        thread_root_id: threadRootId || null,
-        attachments,
-        ...(clientId ? { client_message_id: clientId } : {}),
-      }),
-    },
-  );
+  let message: RoomMessagePayload;
+  try {
+    message = await apiFetch<RoomMessagePayload>(
+      `/rooms/${encodeURIComponent(cloudRoomIdentifier)}/messages`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sender,
+          text: trimmedText,
+          ...(gif ? { gif } : {}),
+          reply_to: replyTo || null,
+          thread_root_id: threadRootId || null,
+          attachments: normalizedAttachments,
+          ...(clientId ? { client_message_id: clientId } : {}),
+        }),
+      },
+    );
+  } catch (error) {
+    if (isDefiniteCloudRefusal(error)) {
+      const codePrefix = error.payload?.code ? `${error.payload.code}: ` : "";
+      const detail = error.message.startsWith(codePrefix) ? error.message : `${codePrefix}${error.message}`;
+      throw preCommitRefusalError(detail);
+    }
+    throw error;
+  }
 
+  consumeUnsavedCloudFallbackScope(clientId);
   return {
     message: mapCloudRoomMessagePayload(message),
   };
@@ -214,7 +287,10 @@ export async function getDesktopRoomThread(
     has_older?: boolean;
   }>(
     `/rooms/${encodeURIComponent(cloudRoomIdentifier)}/messages/${encodeURIComponent(trimmedThreadRootId)}/thread?${params.toString()}`,
-  );
+  ).catch(error => {
+    if (error instanceof DesktopApiError && error.status === 404) throw new Error("Thread not found.");
+    throw error;
+  });
   const summary = mapRoomMessageThreadSummary(
     page.summary ?? page.root.thread ?? null,
   );
@@ -401,6 +477,28 @@ export async function markDesktopRoomThreadRead(
   return { thread: mapped };
 }
 
+/** Forward pagination for unread counting, including threaded replies. */
+export async function getDesktopRoomMessagesAfter(
+  roomIdentifier: string,
+  afterMessageId: string | null,
+): Promise<{ messages: DesktopRoomMessage[]; hasMore: boolean }> {
+  if (!roomIdentifier.trim() || (afterMessageId && !parsePositivePgIntegerScopedId(afterMessageId, "msg"))) {
+    throw new Error("Invalid unread message cursor.");
+  }
+  if (isDesktopSmokeCheck()) return { messages: [], hasMore: false };
+  const storage = await resolveLocalAwareRoomStorageMode(roomIdentifier);
+  const page = storage.effectiveMode === "local"
+    ? await getLocalChatMessages(localRoomIdentifierForStorage(storage, roomIdentifier), {
+        after: afterMessageId || undefined,
+        limit: 100,
+        readerKey: await resolveLocalThreadReaderKey(),
+      })
+    : await apiFetch<{ messages: RoomMessagePayload[]; has_more: boolean }>(
+        `/rooms/${encodeURIComponent(cloudRoomIdentifierForStorage(storage, roomIdentifier))}/messages?limit=100${afterMessageId ? `&after=${encodeURIComponent(afterMessageId)}` : ""}`,
+      );
+  return { messages: page.messages.map(mapRoomMessagePayload), hasMore: page.has_more };
+}
+
 export async function getDesktopRoomMessagesBefore(
   roomIdentifier: string,
   beforeMessageId: string,
@@ -484,10 +582,17 @@ export async function getDesktopRoomMessage(
     storage,
     trimmedRoomIdentifier,
   );
-  const response = await apiFetch<{ message?: RoomMessagePayload | null }>(
-    `/rooms/${encodeURIComponent(cloudRoomIdentifier)}/messages/${encodeURIComponent(trimmedMessageId)}`,
-  );
-  return response.message ? mapRoomMessagePayload(response.message) : null;
+  try {
+    const response = await apiFetch<{ message?: RoomMessagePayload | null }>(
+      `/rooms/${encodeURIComponent(cloudRoomIdentifier)}/messages/${encodeURIComponent(trimmedMessageId)}`,
+    );
+    return response.message ? mapRoomMessagePayload(response.message) : null;
+  } catch (error) {
+    if (error instanceof DesktopApiError && error.status === 404) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 export async function getDesktopRoomLatestMessages(
@@ -537,6 +642,7 @@ export async function getDesktopRoomLatestMessages(
         const latest = page.messages?.at(-1) || null;
         return {
           roomIdentifier,
+          storageMode: storage.effectiveMode,
           latestMessageId: latest?.id || null,
           latestMessageAt: latest?.timestamp || null,
         };
@@ -823,6 +929,7 @@ export async function syncDesktopLocalChatRoom(
     skippedCount,
     syncedTaskCount: taskResult.syncedTaskCount,
     skippedTaskCount: taskResult.skippedTaskCount,
+    planningNote: await publishLocalBoardPlanning(localRoomIdentifier, cloudRoomIdentifier),
   };
 }
 
@@ -835,6 +942,48 @@ async function ensureLocalRoomPublishTarget(
   }
   if (!localRoom) {
     throw new Error("Only local rooms can be published.");
+  }
+  if (localRoom.gitRoom?.accessMode === "local" || /^local-[a-z0-9-]+-[a-f0-9]{10}$/.test(localRoom.roomIdentifier)) {
+    // Adding origin or reconnecting a folder never uploads local history. Only
+    // this explicit Publish action may attach its existing SQLite history to
+    // the authenticated provider room.
+    const context = { roomIdentifier: localRoom.roomIdentifier, gitRoom: localRoom.gitRoom };
+    const binding = findProjectBinding(await listProjectBindings(), context);
+    if (!binding) throw new Error("Connect this room to its project folder before publishing.");
+    const resolved = await resolveRoomIdentifierFromPath(binding.rootPath, { ignoreConfiguredRoom: true });
+    const repositoryRoom = canonicalProjectRoomIdentifier(resolved.roomIdentifier);
+    if (resolved.source !== "git_remote" || !/^github\.com\/[^/]+\/[^/]+$/.test(repositoryRoom || "")) {
+      throw new Error("Add this project's GitHub origin remote, then publish again. Your history is still local.");
+    }
+    const repository = mapDesktopRoomInfoPayload(repositoryRoom!, await getJoinedRoomInfo(repositoryRoom!));
+    if (!repository.authenticated || repository.gitRoom?.host !== "github.com" || !repository.gitRoom.repository.id
+      || roomInfoCacheKey(repository.identifier) !== roomInfoCacheKey(repositoryRoom)) {
+      throw new Error("Sign in with access to this project's GitHub room before publishing.");
+    }
+    // A first push may not have created origin/HEAD. Use GitHub's default
+    // branch, and the original room's ref rather than today's checkout.
+    const defaultBranch = repository.gitRoom.ref.defaultBranch || repository.gitRoom.ref.name;
+    if (localRoom.gitRoom?.ref.name && !defaultBranch) throw new Error("The repository's default branch could not be confirmed. Your history is still local.");
+    const target = activeGitHubRoomIdentifier({
+      repoRoom: repositoryRoom,
+      currentBranch: localRoom.gitRoom?.ref.name ?? null,
+      defaultBranch,
+    })!;
+    const hosted = target === repositoryRoom ? repository : mapDesktopRoomInfoPayload(target, await getJoinedRoomInfo(target));
+    if (!hosted.authenticated || hosted.gitRoom?.host !== "github.com" || hosted.gitRoom.repository.id !== repository.gitRoom.repository.id
+      || roomInfoCacheKey(hosted.identifier) !== roomInfoCacheKey(target)) {
+      throw new Error("Sign in with access to this project's GitHub room before publishing.");
+    }
+    // Do not attach history if the folder or its origin changed during join.
+    const currentBinding = findProjectBinding(await listProjectBindings(), context);
+    const current = currentBinding && await resolveRoomIdentifierFromPath(currentBinding.rootPath, { ignoreConfiguredRoom: true });
+    if (!currentBinding || currentBinding.id !== binding.id || currentBinding.rootPath !== binding.rootPath
+      || current?.source !== "git_remote" || canonicalProjectRoomIdentifier(current.roomIdentifier) !== repositoryRoom) {
+      throw new Error("The project changed while publishing. Reconnect the project and try again.");
+    }
+    await bindProjectRoot({ context: { roomIdentifier: hosted.identifier, gitRoom: hosted.gitRoom }, rootPath: currentBinding.rootPath, source: "git_remote" });
+    await linkLocalRoomToCloud({ roomIdentifier, cloudRoomIdentifier: hosted.identifier, gitRoom: hosted.gitRoom });
+    return hosted.identifier;
   }
   assertLocalRoomPublishable(localRoom);
 
@@ -1132,4 +1281,135 @@ export async function getDesktopRoomMessageInfo(
     `/rooms/${encodeURIComponent(cloudRoomIdentifier)}/messages/${encodeURIComponent(trimmedMessageId)}/info`,
   );
   return mapDesktopMessageInfoPayload(payload);
+}
+
+type MessageReceiptsPayload = {
+  receipts?: Array<{
+    message_id?: string; sent_at?: string;
+    agents?: Array<{
+      agent_key?: string; display_name?: string; provider?: string | null; owner_name?: string | null; mine?: boolean;
+      state?: string; activation_reason?: string; activation_reason_label?: string; reply_message_id?: string | null;
+      asked_at?: string; finished_at?: string | null;
+    }>;
+    readers?: Array<{ name?: string; avatar_url?: string | null; read_at?: string }>;
+    not_read?: Array<{ name?: string; avatar_url?: string | null }> | null;
+    no_wake?: Record<string, unknown> | null;
+  }>;
+};
+
+/** At most this many ids go in one request; the server refuses more. */
+export const MESSAGE_RECEIPTS_BATCH_LIMIT = 100;
+
+function count(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+}
+
+/** An unknown or malformed reason still says that nobody was woken, without a reason. */
+export function mapDesktopMessageNoWake(value: Record<string, unknown> | null | undefined): DesktopMessageNoWake | null {
+  if (!value || typeof value !== "object") return null;
+  switch (value.reason) {
+    case "no_agents": return { reason: "no_agents" };
+    case "thread_no_agents": return { reason: "thread_no_agents" };
+    case "ambiguous_mention": return {
+      reason: "ambiguous_mention",
+      handles: Array.isArray(value.handles) ? value.handles.filter((handle): handle is string => typeof handle === "string" && !!handle) : [],
+    };
+    case "no_mention_large_room": return { reason: "no_mention_large_room", agentCount: count(value.agent_count) };
+    case "routing_chose_none": return { reason: "routing_chose_none", agentCount: count(value.agent_count) };
+    case "recent_agent_left":
+      return typeof value.recent_agent === "string" && value.recent_agent
+        ? { reason: "recent_agent_left", agentCount: count(value.agent_count), recentAgent: value.recent_agent }
+        : { reason: "no_mention_large_room", agentCount: count(value.agent_count) };
+    default: return { reason: "unknown" };
+  }
+}
+
+export function mapDesktopMessageReceiptsPayload(payload: MessageReceiptsPayload): DesktopMessageReceipt[] {
+  return (payload.receipts ?? []).flatMap((receipt) => {
+    if (!receipt.message_id || !receipt.sent_at) return [];
+    return [{
+      messageId: receipt.message_id,
+      sentAt: receipt.sent_at,
+      agents: (receipt.agents ?? []).flatMap((agent) => agent.agent_key && agent.state && agent.asked_at ? [{
+        agentKey: agent.agent_key,
+        displayName: agent.display_name || agent.agent_key,
+        provider: agent.provider || null,
+        ownerName: agent.owner_name || null,
+        mine: agent.mine === true,
+        state: agent.state,
+        activationReason: agent.activation_reason || "",
+        activationReasonLabel: agent.activation_reason_label || "",
+        replyMessageId: agent.reply_message_id ?? null,
+        askedAt: agent.asked_at,
+        finishedAt: agent.finished_at ?? null,
+      }] : []),
+      readers: (receipt.readers ?? []).flatMap((reader) => reader.name && reader.read_at
+        ? [{ name: reader.name, avatarUrl: reader.avatar_url ?? null, readAt: reader.read_at }] : []),
+      notRead: Array.isArray(receipt.not_read)
+        ? receipt.not_read.flatMap((person) => person.name ? [{ name: person.name, avatarUrl: person.avatar_url ?? null }] : [])
+        : null,
+      noWake: mapDesktopMessageNoWake(receipt.no_wake),
+    }];
+  });
+}
+
+export interface DesktopRoomSuggestedReply {
+  messageId: string;
+  agentKey: string;
+  from: string;
+  text: string;
+}
+
+/** Reads one suggestion payload; anything malformed is no suggestion. */
+export function mapDesktopRoomSuggestedReply(payload: unknown): DesktopRoomSuggestedReply | null {
+  const suggestion = payload && typeof payload === "object" ? (payload as { suggestion?: unknown }).suggestion : null;
+  if (!suggestion || typeof suggestion !== "object") return null;
+  const { message_id, agent_key, from, text } = suggestion as Record<string, unknown>;
+  if (typeof message_id !== "string" || !parsePositivePgIntegerScopedId(message_id, "msg")) return null;
+  if (typeof text !== "string" || !text.trim()) return null;
+  return {
+    messageId: message_id,
+    agentKey: typeof agent_key === "string" ? agent_key : "",
+    from: typeof from === "string" && from.trim() ? from.trim() : "An agent",
+    text: text.trim(),
+  };
+}
+
+/**
+ * The reply an agent suggested for this person's composer. Cloud rooms only:
+ * the server keeps the suggestions and picks one.
+ */
+export async function getDesktopRoomSuggestedReply(roomIdentifier: string): Promise<DesktopRoomSuggestedReply | null> {
+  const trimmedRoomIdentifier = roomIdentifier.trim();
+  if (!trimmedRoomIdentifier || isDesktopSmokeCheck()) return null;
+  const storage = await resolveLocalAwareRoomStorageMode(trimmedRoomIdentifier);
+  if (storage.effectiveMode === "local") return null;
+  const cloudRoomIdentifier = cloudRoomIdentifierForStorage(storage, trimmedRoomIdentifier);
+  const payload = await apiFetch<unknown>(`/rooms/${encodeURIComponent(cloudRoomIdentifier)}/messages/suggested-reply`);
+  return mapDesktopRoomSuggestedReply(payload);
+}
+
+/**
+ * The sender's own receipts are cloud truth. A room kept on this computer has
+ * none, and the server leaves out every message this account did not send.
+ */
+export async function getDesktopRoomMessageReceipts(
+  roomIdentifier: string,
+  messageIds: readonly unknown[],
+): Promise<DesktopMessageReceipt[]> {
+  const trimmedRoomIdentifier = roomIdentifier.trim();
+  const ids = [...new Set(messageIds.flatMap((id) =>
+    typeof id === "string" && parsePositivePgIntegerScopedId(id.trim(), "msg") ? [id.trim()] : []))]
+    .slice(0, MESSAGE_RECEIPTS_BATCH_LIMIT);
+  if (!trimmedRoomIdentifier || ids.length === 0) return [];
+  if (isDesktopSmokeCheck()) return [];
+
+  const storage = await resolveLocalAwareRoomStorageMode(trimmedRoomIdentifier);
+  if (storage.effectiveMode === "local") return [];
+
+  const cloudRoomIdentifier = cloudRoomIdentifierForStorage(storage, trimmedRoomIdentifier);
+  const payload = await apiFetch<MessageReceiptsPayload>(
+    `/rooms/${encodeURIComponent(cloudRoomIdentifier)}/messages/receipts?ids=${encodeURIComponent(ids.join(","))}`,
+  );
+  return mapDesktopMessageReceiptsPayload(payload);
 }

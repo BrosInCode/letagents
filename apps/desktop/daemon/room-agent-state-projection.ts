@@ -5,12 +5,16 @@ import type {
 } from "./supervised-agent-inbox-store.js";
 import type { DaemonManifestEntry, DaemonManifestEntryView } from "./types.js";
 import type { WorkerSessionBinding } from "./worker-binding-store.js";
-import type { LifecycleCaptureAdmissionStatus } from "./lifecycle-projection-ledger.js";
+import type { LifecycleCaptureAdmissionStatus } from "./execution-capture-coordinator.js";
 
 export type RoomAgentLiveHandle = {
   workAttemptId: string;
   providerContinuationId: string | null;
 };
+
+/** What an owner reads while the daemon is still going to get the agent past a gap in its record by itself. */
+export const CONFIGURATION_RESTART_DETAIL = "The agent is restarting to apply its new settings. Messages wait until it is ready.";
+export const RECORD_RESTART_PENDING_DETAIL = "Part of this agent's activity record is missing. LetAgents restarts the agent when it is idle and continues with a new record; messages wait until then.";
 
 export type RoomAgentIngressHealth = {
   room_id: string;
@@ -33,9 +37,23 @@ export type RoomAgentStateProjectionInput = {
   currentHostGrantAvailable: boolean;
   liveHandle: RoomAgentLiveHandle | null;
   lifecycleAdmission?: LifecycleCaptureAdmissionStatus | null;
+  /**
+   * Set while admission is unavailable because the agent's execution record
+   * cannot be continued. Null: the daemon is still going to restart the
+   * agent by itself, so nothing needs its owner yet. A string: why it now
+   * does, in words for the owner.
+   */
+  recordRecovery?: string | null;
+  /**
+   * The owner asked for this restart (new settings): the runtime is being
+   * replaced on purpose. Delivery waits like any start still being verified.
+   */
+  configurationRestarting?: boolean;
   ingressHealth: RoomAgentIngressHealth | null;
   continuationRepair: Pick<ProviderContinuationRepair, "inbox_item_id" | "phase"> | null;
   receipts: readonly SupervisedInboxReceiptProjection[];
+  /** The inbox store's skip decision for the blocked FIFO head, if any. */
+  blockedHeadSkip?: { inbox_item_id: string; refusal: string | null } | null;
   activeTurn: RoomAgentActiveTurn;
   nowMs: number;
   workplaceLivenessStaleAfterMs: number;
@@ -117,24 +135,34 @@ export function projectRoomAgentManifestEntry(
   const head = nonfinal[0] ?? null;
   const blocked = receipts.find((receipt) => receipt.receipt_state === "blocked") ?? null;
   const hasCurrentBinding = bindingMatchesCurrentGeneration;
-  const waitingForDesktopGrant = entry.delivery_mode === "daemon_inbox" && !currentHostGrantAvailable;
-  const cutoverNeedsAttention = entry.provider === "codex"
-    && (entry.delivery_mode ?? "mcp_polling") === "mcp_polling"
-    && entry.delivery_cutover?.phase === "uncertain";
-  const admissionHeld = entry.delivery_mode === "daemon_inbox" && entry.desired_state === "running"
-    && ["starting", "recovering", "working", "idle"].includes(entry.observed_state)
-    && (input.lifecycleAdmission === "pending" || input.lifecycleAdmission === "unavailable");
-  const admissionDetail = input.lifecycleAdmission === "unavailable"
-    ? "The agent's readiness evidence is unavailable. Delivery is blocked until recovery is verified."
-    : "Waiting for verified agent readiness evidence before delivery can start.";
-  const inbox = cutoverNeedsAttention
-    ? {
-        state: "blocked" as const,
-        pending_count: nonfinal.length,
-        blocked_by_message_id: null,
-        detail: `Daemon inbox cutover needs attention; legacy polling remains fenced. ${entry.delivery_cutover?.error ?? "Exact turn state is uncertain."}`,
-      }
-    : activeContinuationRepair
+  const waitingForDesktopGrant = !currentHostGrantAvailable;
+  const runningStates = ["starting", "recovering", "working", "idle"];
+  // The owner asked for this restart: it is progress, whatever the old or new runtime's evidence says.
+  const settingsRestart = input.configurationRestarting === true
+    && entry.desired_state === "running"
+    && runningStates.includes(entry.observed_state)
+    && input.lifecycleAdmission !== "ready";
+  // Settings apply stops the room ingress before the new runtime is
+  // registered. The old runtime still reports ready, so admission is not
+  // held, but the stopped ingress is part of the restart the owner asked for.
+  const settingsIngressStop = input.configurationRestarting === true
+    && !settingsRestart
+    && entry.desired_state === "running"
+    && runningStates.includes(entry.observed_state)
+    && input.ingressHealth?.state === "stopped";
+  const admissionHeld = settingsRestart || (entry.desired_state === "running"
+    && runningStates.includes(entry.observed_state)
+    && (input.lifecycleAdmission === "pending" || input.lifecycleAdmission === "unavailable"));
+  // A record the daemon is about to get past by itself holds delivery like a
+  // start that is still being verified: it is not yet a matter for the owner.
+  const admission = settingsRestart ? "pending"
+    : input.lifecycleAdmission === "unavailable" && input.recordRecovery === null ? "pending" : input.lifecycleAdmission;
+  const admissionDetail = settingsRestart ? CONFIGURATION_RESTART_DETAIL
+    : input.lifecycleAdmission !== "unavailable"
+      ? "Waiting for verified agent readiness evidence before delivery can start."
+      : input.recordRecovery === null ? RECORD_RESTART_PENDING_DETAIL
+        : input.recordRecovery ?? "The agent's readiness evidence is unavailable. Delivery is blocked until recovery is verified.";
+  const inbox = activeContinuationRepair
       ? {
           state: "restoring_conversation" as const,
           pending_count: nonfinal.length,
@@ -143,7 +171,7 @@ export function projectRoomAgentManifestEntry(
         }
       : admissionHeld && !blocked
         ? {
-            state: input.lifecycleAdmission === "unavailable" ? "blocked" as const
+            state: admission === "unavailable" ? "blocked" as const
               : nonfinal.length ? "queued" as const : "empty" as const,
             pending_count: nonfinal.length,
             blocked_by_message_id: null,
@@ -179,9 +207,15 @@ export function projectRoomAgentManifestEntry(
                 detail: null,
               };
   const hasLiveDeliveryOwner = hasExactRoomAgentDeliveryOwner(input);
-  const connection = admissionHeld
+  const connection = settingsIngressStop && hasLiveDeliveryOwner
     ? {
-        state: input.lifecycleAdmission === "pending" ? "reconnecting" as const : "disconnected" as const,
+        state: "reconnecting" as const,
+        observed_at: entry.native_liveness?.observed_at ?? null,
+        detail: CONFIGURATION_RESTART_DETAIL,
+      }
+    : admissionHeld
+    ? {
+        state: admission === "pending" ? "reconnecting" as const : "disconnected" as const,
         observed_at: entry.native_liveness?.observed_at ?? null,
         detail: admissionDetail,
       }
@@ -214,9 +248,15 @@ export function projectRoomAgentManifestEntry(
     && ingressHealth.execution_generation_id === entry.provider_ref?.execution_generation_id,
   );
   const hasLiveIngressOwner = Boolean(hasCurrentBinding && credentialAvailable && ingressMatches);
-  const ingress = admissionHeld
+  const ingress = settingsIngressStop && hasLiveIngressOwner
     ? {
-        state: input.lifecycleAdmission === "unavailable" ? "blocked" as const : "starting" as const,
+        state: "starting" as const,
+        observed_at: entry.native_liveness?.observed_at ?? null,
+        detail: CONFIGURATION_RESTART_DETAIL,
+      }
+    : admissionHeld
+    ? {
+        state: admission === "unavailable" ? "blocked" as const : "starting" as const,
         observed_at: entry.native_liveness?.observed_at ?? null,
         detail: admissionDetail,
       }
@@ -233,7 +273,7 @@ export function projectRoomAgentManifestEntry(
           ? "The room observation loop has not started."
           : "Room observation is stopped because its exact binding or credential is unavailable.",
       };
-  const projectedTurn = activeContinuationRepair
+  const turn = activeContinuationRepair
     ? {
         state: "idle" as const,
         inbox_item_id: head?.inbox_item_id ?? null,
@@ -242,19 +282,31 @@ export function projectRoomAgentManifestEntry(
         detail: "Conversation restoration is happening before any model turn starts.",
       }
     : projectDeliveryTurn(head, hasLiveDeliveryOwner ? activeTurn : null);
-  const turn = cutoverNeedsAttention
+  const blockedHead = head?.state === "blocked" && !activeContinuationRepair ? head : null;
+  const skip = blockedHead && input.blockedHeadSkip?.inbox_item_id === blockedHead.inbox_item_id
+    ? input.blockedHeadSkip
+    : null;
+  const deliveryAttention: DaemonManifestEntryView["delivery_attention"] = blockedHead
+    && entry.desired_state !== "stopped"
     ? {
-        state: "failed" as const,
-        inbox_item_id: null,
-        source_message_id: null,
-        provider_turn_id: entry.delivery_cutover?.provider_turn_id ?? null,
-        detail: entry.delivery_cutover?.error ?? "Legacy polling turn cutover is uncertain; daemon ingress is fenced.",
+        reason: "message_blocked",
+        source_message_id: blockedHead.source_message_id,
+        blocked_since: blockedHead.updated_at,
+        detail: blockedHead.last_error,
+        waiting_count: nonfinal.length - 1,
+        // Same rule as the inbox store's providerWorkStarted.
+        provider_work_started: blockedHead.attempt_count !== 0 || Boolean(blockedHead.provider_turn_id || blockedHead.outcome),
+        retry: blockedHead.failure_code === "provider_continuation_missing" ? "restore_conversation"
+          : hasSavedReply(blockedHead.outcome) ? "publish_saved_reply"
+          : blockedHead.provider_turn_id ? "reread_saved_turn" : "start_turn",
+        can_skip: Boolean(skip && skip.refusal === null),
+        skip_unavailable_reason: skip?.refusal ?? null,
       }
-    : projectedTurn;
+    : null;
 
   return {
     ...entry,
-    ...(admissionHeld && input.lifecycleAdmission === "unavailable" && entry.condition === "none"
+    ...(admissionHeld && admission === "unavailable" && entry.condition === "none"
       ? { condition: "coordination_blocked" as const, last_error: blocked?.last_error ?? admissionDetail }
       : {}),
     // A replacement Cursor lane can be idle without a native process while
@@ -294,8 +346,17 @@ export function projectRoomAgentManifestEntry(
       turn,
       task: { state: "none", task_id: null, title: null },
     },
+    delivery_attention: deliveryAttention,
     delivery_receipts: deliveryReceipts,
   };
+}
+
+/** A normalized reply is saved; Retry posts it without asking the provider again. */
+function hasSavedReply(outcome: string | null): boolean {
+  try {
+    const parsed = outcome ? JSON.parse(outcome) as { kind?: unknown; text?: unknown } : null;
+    return parsed?.kind === "reply" && typeof parsed.text === "string" && Boolean(parsed.text.trim());
+  } catch { return false; }
 }
 
 function deriveLiveness<T extends string>(

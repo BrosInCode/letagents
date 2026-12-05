@@ -11,15 +11,17 @@ import type {
   RepoStatus,
 } from "../../ipc-types.js";
 import { buildRepoStatus } from "../../repo-status.js";
-import { workspaceRoot } from "../paths.js";
+import { workspaceRoot } from "#provider-runtime/paths.js";
 import { startRepoStatusWatch, stopRepoStatusWatch } from "../repo-status-watch.js";
-import { connectProjectToRoom, createRepoRoomWorktree, openRepoRoomFromPath, pickRepoRoom } from "../rooms.js";
+import { connectProjectToRoom, createProjectRoom, createRepoRoomWorktree, openRepoRoomFromPath, pickNewProjectParent, pickRepoRoom } from "../rooms.js";
 import {
+  disconnectProjectBinding,
   listProjectBindings,
   migrateLegacyProjectBindings,
 } from "../project-bindings-store.js";
 
 export function registerDesktopRepoIpcHandlers(targetIpcMain: IpcMain): void {
+  targetIpcMain.handle("desktop:repos:disconnect-project", async (_event, id: string) => disconnectProjectBinding(id));
   targetIpcMain.handle(
     "desktop:repos:get-status",
     async (_event, rootPath?: string | null): Promise<RepoStatus> => buildRepoStatus(rootPath || workspaceRoot),
@@ -36,10 +38,20 @@ export function registerDesktopRepoIpcHandlers(targetIpcMain: IpcMain): void {
     "desktop:repos:pick-room",
     async (): Promise<DesktopRepoRoomSelection> => pickRepoRoom(),
   );
+  targetIpcMain.handle("desktop:repos:pick-project-parent", async (): Promise<string | null> => pickNewProjectParent());
+  targetIpcMain.handle(
+    "desktop:repos:create-project",
+    async (_event, parentPath?: unknown, name?: unknown): Promise<DesktopRepoRoomSelection> =>
+      createProjectRoom(typeof parentPath === "string" ? parentPath : "", typeof name === "string" ? name : ""),
+  );
   targetIpcMain.handle(
     "desktop:repos:open-room",
-    async (_event, folderPath?: string | null): Promise<DesktopRepoRoomSelection> =>
-      openRepoRoomFromPath(folderPath || ""),
+    async (
+      _event,
+      folderPath?: string | null,
+      options?: { newProjectRoom?: unknown } | null,
+    ): Promise<DesktopRepoRoomSelection> =>
+      openRepoRoomFromPath(folderPath || "", { newProjectRoom: options?.newProjectRoom === true }),
   );
   targetIpcMain.handle(
     "desktop:repos:list-project-bindings",

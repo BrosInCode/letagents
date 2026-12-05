@@ -1,4 +1,8 @@
-import { readonly } from 'vue'
+import { apiFetch, roomPath } from "./room/api";
+import { mergeActivityEvents } from '../../../../shared/ui/activity/model'
+import { readonly, watch } from 'vue'
+import { activityUnread } from '../../../../shared/ui/activity/unread'
+import { useAuth } from './useAuth'
 import {
   discardAttachmentUpload,
   stageAttachmentUpload,
@@ -9,15 +13,9 @@ import {
 } from './room/data'
 import { createRoomFocusActions } from './room/focusRoomActions'
 import {
-  getReplyPreviewText,
   getSenderColor,
-  hasInlinePromptInjection,
   isHumanSender,
-  isVisibleRoomMessage,
-  isPromptOnlyRoomMessage,
-  normalizeAgentPromptKind,
   parseAgentIdentity,
-  resolveAgentIdentity,
 } from './room/identity'
 import { createRoomLifecycle } from './room/lifecycle'
 import { createRoomMessageActions } from './room/messageActions'
@@ -42,14 +40,17 @@ import {
   githubEventsSupported,
   isConnected,
   isLoadingOlderMessages,
+  olderMessagesError,
   isStreaming,
   joinError,
   lastSendError,
   messages,
   messagesHasOlder,
+  messagesLoaded,
   participantHiddenCount,
   participants,
   presence,
+  presenceLoaded,
   reasoningSessions,
   appendRoomMessage,
   removeReasoningSession,
@@ -83,6 +84,9 @@ export {
 } from './room/identity'
 export { mergeCreatedTask, taskFromCreateTaskResponse } from './room/taskActions'
 
+const activityViewer = useAuth().user
+watch(() => activityViewer.value?.id ?? null, id => activityUnread.setScope(id), { immediate: true, flush: 'sync' })
+
 const {
   refreshPresence,
   refreshParticipants,
@@ -115,6 +119,7 @@ const {
   refreshRoomBoard,
   refreshRoomFocusRooms,
   refreshRoomGitHubEvents,
+  loadOlderGitHubEvents,
   refreshRoomMessages,
   refreshTaskGithubStatus,
   refreshTasksAndPresence,
@@ -127,8 +132,8 @@ const {
   refreshPresence,
 })
 
-function scheduleGitHubRoomUpdates(roomIdentifier?: string | null) {
-  if (room.value && githubEventsSupported.value) {
+function scheduleGitHubRoomUpdates(roomIdentifier?: string | null, repairEvents = true) {
+  if (repairEvents && room.value && githubEventsSupported.value) {
     scheduleGitHubEventsRefresh(
       getGitHubEventsIdentifier(room.value),
       githubEventsSupported.value,
@@ -143,6 +148,7 @@ function scheduleGitHubRoomUpdates(roomIdentifier?: string | null) {
   }
 }
 
+let activeActivityScope: string | null = null
 const roomStream = createRoomStream({
   setConnectionState: (state) => {
     connectionState.value = state
@@ -156,8 +162,18 @@ const roomStream = createRoomStream({
   onGitHubMessage: () => {
     scheduleGitHubRoomUpdates()
   },
-  onGitHubEvent: (roomIdentifier) => {
-    scheduleGitHubRoomUpdates(roomIdentifier)
+  onGitHubEventReceived: (roomIdentifier, event) => {
+    if (activeActivityScope === activityUnread.scope && room.value?.identifier === roomIdentifier) activityUnread.receive(roomIdentifier, [event.id])
+  },
+  onGitHubEvent: (roomIdentifier, event) => {
+    if (!room.value || (roomIdentifier && roomIdentifier !== room.value.identifier && roomIdentifier !== room.value.projectId)) return
+    if (event) {
+      githubEvents.value = mergeActivityEvents(githubEvents.value, [event])
+      githubEventsAvailable.value = true
+      if (['workflow_run', 'workflow_job', 'pull_request_review_comment', 'pull_request_review_thread'].includes(event.event_type)) return
+    }
+    // Event bodies arrive over the room stream; only legacy invalidations need a fetch.
+    scheduleGitHubRoomUpdates(roomIdentifier, !event)
   },
   onTaskLifecycleMessage: () => {
     if (!room.value) return
@@ -208,6 +224,7 @@ const roomStream = createRoomStream({
 })
 
 function startStreaming(roomIdentifier: string, bootstrap = false) {
+  activeActivityScope = activityUnread.scope
   return roomStream.start(roomIdentifier, bootstrap)
 }
 
@@ -264,14 +281,36 @@ if (typeof window !== 'undefined') {
   })
 }
 
+export async function deleteRoomContent(roomIdentifier: string, input: { kind: 'message' | 'thread' | 'task' | 'attachment'; id: string; attachmentId?: string }): Promise<void> {
+  const path = input.kind === 'task' ? `tasks/${encodeURIComponent(input.id)}`
+    : `messages/${encodeURIComponent(input.id)}${input.kind === 'thread' ? '/thread' : input.kind === 'attachment' ? `/attachments/${encodeURIComponent(input.attachmentId || '')}` : ''}`
+  const result = await apiFetch(`${roomPath(roomIdentifier)}/${path}`, { method: 'DELETE' })
+  if (room.value?.identifier !== roomIdentifier) return
+  if (input.kind === 'task') {
+    tasks.value = tasks.value.filter(task => task.id !== input.id)
+    await refreshRoomBoard()
+  } else {
+    const removed = new Set<string>(result.message_ids || [])
+    messages.value = messages.value.filter(message => !removed.has(message.id)).map(message => ({
+      ...message,
+      reply_to: message.reply_to && removed.has(message.reply_to.id) ? null : message.reply_to,
+      attachments: input.kind === 'attachment' && message.id === input.id ? message.attachments?.filter(attachment => attachment.id !== input.attachmentId) : message.attachments,
+    }))
+    await refreshRoomMessages(null, true)
+  }
+}
+
 export function useRoom() {
   return {
     messages: readonly(messages),
     messagesHasOlder: readonly(messagesHasOlder),
+    messagesLoaded: readonly(messagesLoaded),
     isLoadingOlderMessages: readonly(isLoadingOlderMessages),
+    olderMessagesError: readonly(olderMessagesError),
     tasks: readonly(tasks),
     focusRooms: readonly(focusRooms),
     presence: readonly(presence),
+    presenceLoaded: readonly(presenceLoaded),
     boardHandoffPresence: readonly(boardHandoffPresence),
     participants: readonly(participants),
     participantHiddenCount: readonly(participantHiddenCount),
@@ -324,6 +363,7 @@ export function useRoom() {
     refreshRoomFocusRooms,
     refreshTaskGithubStatus,
     refreshRoomGitHubEvents,
+    loadOlderGitHubEvents,
     renameRoom,
     loadOlderMessages,
     restoreSession,

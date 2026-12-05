@@ -22,12 +22,15 @@
 
     <ol v-if="entries.length" class="agent-live-timeline" aria-label="Agent work activity">
       <li v-for="entry in entries" :key="`${entry.kind}:${entry.id}`" class="agent-live-entry" :data-kind="entry.kind" @pointerdown="preserveInspectedGroup(entry)" @focusin="preserveInspectedGroup(entry)">
-        <AgentInspectorLiveActions v-if="entry.kind === 'actions'" :entry="entry" :current="isFollowing" />
+        <AgentInspectorLiveActions
+          v-if="entry.kind === 'actions'" :entry="entry" :current="isFollowing" :background="backgroundFor(entry)"
+          @show-background="showBackground"
+        />
         <template v-else>
           <span class="agent-live-icon" aria-hidden="true"><component :is="entry.kind === 'reasoning' ? NotebookPen : MessageSquare" :size="14" :stroke-width="1.6" /></span>
           <div class="agent-live-note">
             <span class="agent-live-caption">{{ entry.kind === 'reasoning' ? 'Work note' : 'Agent update' }}</span>
-            <div class="agent-live-prose" v-html="renderDesktopMarkdown(entry.text, { block: true, mentions: false })"></div>
+            <MarkdownBlock class="agent-live-prose" :text="entry.text" :mentions="false" />
           </div>
         </template>
       </li>
@@ -38,19 +41,26 @@
       <span>Actions and agent updates will appear here as they arrive.</span>
     </div>
 
-    <div v-if="entries.length" class="agent-live-follow-bar">
-      <span v-if="lastUpdateLabel" :title="formatFullTimestamp(transcript.lastActivityAt!)">Last update: {{ lastUpdateLabel }}</span>
-      <button v-if="!followingLatest" type="button" @click="scrollFollower?.resume()"><ArrowDown :size="14" aria-hidden="true" />Follow latest</button>
-      <span v-else class="agent-live-following"><span v-if="isFollowing" aria-hidden="true"></span>{{ isFollowing ? 'Following live' : 'Latest activity' }}</span>
+    <div v-if="entries.length || background.length" class="agent-live-footer">
+      <AgentInspectorBackgroundCommands v-if="background.length" ref="backgroundDock" :commands="background" :entry-id="entryId ?? null" />
+      <div v-if="entries.length" class="agent-live-follow-bar">
+        <span v-if="lastUpdateLabel" :title="formatFullTimestamp(transcript.lastActivityAt!)">Last update: {{ lastUpdateLabel }}</span>
+        <button v-if="!followingLatest" type="button" @click="scrollFollower?.resume()"><ArrowDown :size="14" aria-hidden="true" />Follow latest</button>
+        <span v-else class="agent-live-following"><span v-if="isFollowing" aria-hidden="true"></span>{{ isFollowing ? 'Following live' : 'Latest activity' }}</span>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { formatDate } from "../../../../domain/formatters";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { useNow } from "../../../../composables/useNow";
 import { ArrowDown, MessageSquare, NotebookPen } from "@lucide/vue";
 import AgentInspectorLiveActions from "./AgentInspectorLiveActions.vue";
-import { renderDesktopMarkdown } from "../formatting/markdown";
+import AgentInspectorBackgroundCommands from "./AgentInspectorBackgroundCommands.vue";
+import { useBackgroundCommands } from "../../../../composables/useBackgroundCommands";
+import MarkdownBlock from "../formatting/MarkdownBlock.vue";
 import { followAgentLiveScroll } from "../../../../domain/agent-inspector-live-scroll";
 import { formatFullTimestamp } from "../../../../domain/time";
 import type { AgentInspectorWorkResource } from "../../../../domain/agent-inspector-work";
@@ -60,9 +70,10 @@ import {
   describeLiveToolCall,
   foldAgentStreamEvents,
   formatLiveWorkDuration,
+  liveBackgroundCommands,
   scopeAgentStreamEventsToWork,
 } from "../../../../domain/agent-inspector-live";
-import type { LiveToolPresentation, LiveTranscriptItem } from "../../../../domain/agent-inspector-live";
+import type { LiveBackgroundCommand, LiveToolPresentation, LiveTranscriptItem } from "../../../../domain/agent-inspector-live";
 import type { AgentInspectorLiveWorkProjection } from "../../../../domain/agent-inspector";
 import type { DesktopAgentStreamEvent } from "../../../../../../electron/ipc-types";
 
@@ -72,6 +83,8 @@ const props = defineProps<{
   supportsReasoning: boolean | null;
   resource: AgentInspectorWorkResource;
   activeSourceMessageId: string | null;
+  /** The agent's supervisor entry, for its owner's actions on background commands. */
+  entryId?: string | null;
 }>();
 
 const liveElement = ref<HTMLElement | null>(null);
@@ -88,11 +101,34 @@ const canShowCurrent = computed(() => canPresentCurrentAgentStream({ ...props.wo
 const currentRequest = computed(() => currentAgentRequest(props.resource, props.activeSourceMessageId));
 const scopedEvents = computed(() => !props.work.active || canShowCurrent.value ? scopeAgentStreamEventsToWork(props.feed.events, props.work) : []);
 const transcript = computed(() => foldAgentStreamEvents(scopedEvents.value, props.feed.ended));
-const now = ref(Date.now());
-let elapsedTimer: ReturnType<typeof setInterval> | null = null;
+// Commands that run in the background outlive the turn that started them: they come from the whole feed.
+const background = computed(() => liveBackgroundCommands(props.feed));
+const backgroundDock = ref<InstanceType<typeof AgentInspectorBackgroundCommands> | null>(null);
+
+/** The background command that one action row started: its call id ends with the provider's tool use id. */
+function backgroundFor(entry: LiveTraceEntry): LiveBackgroundCommand | null {
+  if (entry.kind !== "actions" || entry.actions.length !== 1) return null;
+  const callId = entry.actions[0]!.item.id;
+  return background.value.find((command) => command.toolUseId !== null && callId.endsWith(`:${command.toolUseId}`)) ?? null;
+}
+
+function showBackground(taskId: string): void {
+  backgroundDock.value?.open(taskId);
+}
+
+// The strip's Open asks for one command: it opens as soon as the feed has it.
+const backgroundCommandActions = useBackgroundCommands();
+watch(() => [backgroundCommandActions?.reveal.value, background.value.length] as const, async ([request]) => {
+  if (!request || request.entryId !== props.entryId || !background.value.some((command) => command.id === request.taskId)) return;
+  backgroundCommandActions!.reveal.value = null;
+  await nextTick();
+  showBackground(request.taskId);
+}, { immediate: true });
 
 const isFollowing = computed(() => availability.value === "active" && canShowCurrent.value);
 const availability = computed(() => agentLiveAvailability(props.work, props.feed.ended));
+// One shared 1 s clock, running only while the agent is being followed.
+const now = useNow(1_000, () => isFollowing.value);
 
 const presented = computed((): { item: LiveTranscriptItem; tool: LiveToolPresentation | null }[] =>
   transcript.value.items.filter(item => item.kind !== "reasoning" || props.supportsReasoning !== false).map((item) => ({
@@ -112,7 +148,7 @@ const actionCount = computed(() => transcript.value.items.filter(item => item.ki
 const lastUpdateLabel = computed(() => {
   const value = transcript.value.lastActivityAt;
   if (!value || !Number.isFinite(Date.parse(value))) return null;
-  return new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return formatDate("clockTime", value);
 });
 
 const workDurationLabel = computed(() => {
@@ -128,7 +164,8 @@ const workDurationLabel = computed(() => {
   const duration = formatLiveWorkDuration(
     props.work.startedAt,
     null,
-    now.value,
+    // Never older than the work start: the shared clock may be idle while not following.
+    Math.max(now.value, Date.now()),
   );
   return duration ? `Working for ${duration}` : "Work in progress";
 });
@@ -173,23 +210,6 @@ const emptyStateLabel = computed(() => {
   return "No recent actions are available.";
 });
 
-onMounted(syncElapsedTimer);
-
-watch([isFollowing, () => props.work.startedAt], syncElapsedTimer);
-
-onUnmounted(() => {
-  stopElapsedTimer();
-});
-
-function syncElapsedTimer(): void {
-  stopElapsedTimer();
-  now.value = Date.now();
-  if (!isFollowing.value) return;
-  elapsedTimer = setInterval(() => {
-    now.value = Date.now();
-  }, 1_000);
-}
-
 function turnStateFallback(state: AgentInspectorLiveWorkProjection["state"]): string {
   if (state === "dispatching") return "Preparing a response";
   if (state === "publishing") return "Sending the response";
@@ -209,12 +229,6 @@ function transitionDetail(state: AgentInspectorLiveWorkProjection["agentState"])
   if (state === "reconnecting") return "Reconnecting the room delivery path before work can continue.";
   if (state === "restoring_conversation") return "Restoring the private conversation before room work can continue.";
   return "Restoring room access before work can continue.";
-}
-
-function stopElapsedTimer(): void {
-  if (!elapsedTimer) return;
-  clearInterval(elapsedTimer);
-  elapsedTimer = null;
 }
 
 </script>

@@ -11,9 +11,9 @@ import {
 import { resolveGitRoot } from "../../repo-context.js";
 import {
   API_URL,
-  currentAgentIdentity,
-  currentAgentIdentityKey,
-  currentRoom,
+  getCurrentAgentIdentity,
+  getCurrentAgentIdentityKey,
+  getCurrentRoom,
   getLocalStatePath,
   getPendingDeviceAuth,
   getStoredAgentIdentity,
@@ -83,7 +83,7 @@ function apiUrlHint(health: OnboardingApiHealth): string | null {
 function authHint(authenticated: boolean): string | null {
   return authenticated
     ? null
-    : "Public Git Rooms and ad-hoc rooms can be joined without auth. Private Git Rooms require start_device_auth, browser verification, then poll_device_auth to persist a LetAgents token.";
+    : "Every room needs a sign-in. Run start_device_auth, finish the browser verification, then run poll_device_auth to save a LetAgents token. After that, a public Git Room needs a role on its GitHub repository, a room without a repository needs membership (ask with request_room_access), and a private Git Room needs access to the repository.";
 }
 
 export function registerGetOnboardingStatusTool(server: McpServer): void {
@@ -135,7 +135,9 @@ export function registerGetOnboardingStatusTool(server: McpServer): void {
       let nextStep = "join_room";
       if (!storedAuth && pendingAuth) {
         nextStep = "poll_device_auth";
-      } else if (savedCurrentRoom && !currentRoom) {
+      } else if (!authenticated) {
+        nextStep = "start_device_auth";
+      } else if (savedCurrentRoom && !getCurrentRoom()) {
         nextStep = "resume_room_session";
       }
 
@@ -155,9 +157,9 @@ export function registerGetOnboardingStatusTool(server: McpServer): void {
         token_expires_at: storedAuth?.expires_at ?? null,
         pending_device_auth: pendingAuth,
         agent_identity: toPublicAgentIdentity(
-          currentAgentIdentity ?? getStoredAgentIdentity(currentAgentIdentityKey),
+          getCurrentAgentIdentity() ?? getStoredAgentIdentity(getCurrentAgentIdentityKey()),
         ),
-        current_room: toPublicRoomState(currentRoom),
+        current_room: toPublicRoomState(getCurrentRoom()),
         saved_current_room: toPublicStoredRoomSession(savedCurrentRoom),
         detected_room_from_context: detectedRoom,
         configured_room_from_file: configRoom,

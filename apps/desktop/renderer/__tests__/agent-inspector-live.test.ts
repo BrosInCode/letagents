@@ -11,12 +11,15 @@ import { canPresentCurrentAgentStream, currentAgentRequest, presentAgentTrace, l
 
 import {
   agentLiveAvailability,
+  appendAgentInspectorLiveBatch,
   describeLiveToolCall,
   foldAgentStreamEvents,
   formatLiveWorkDuration,
+  liveBackgroundCommands,
   scopeAgentStreamEventsToWork,
 } from "../src/domain/agent-inspector-live";
 import type { DesktopAgentStreamEvent } from "../../electron/ipc-types";
+import { roomShellSource } from "./room-shell-source";
 
 function source(relative: string): string {
   return readFileSync(fileURLToPath(new URL(relative, import.meta.url)), "utf8");
@@ -165,7 +168,9 @@ test("fold ignores provider-native tool evidence and preserves started metadata 
   assert.deepEqual(transcript.items, [{
     kind: "tool", id: "c1", tool: "readToolCall", status: "completed",
     input: { path: "README.md" }, output: { totalLines: 54 }, error: null,
+    startedAt: "2026-07-31T00:00:00.000Z", outputTruncated: false, outputHidden: false,
   }]);
+  assert.deepEqual(transcript.background, []);
 });
 
 test("fold preserves first-appearance order across interleaved kinds", () => {
@@ -260,7 +265,7 @@ test("an unmatched running tool becomes interrupted when the live feed ends", ()
 test("the inspector wires a lazily-subscribed Live tab that starts and stops with focus", () => {
   const surface = source("../src/components/desktop/content/agent-inspector/AgentInspectorSurface.vue");
   const host = source("../src/components/desktop/content/agent-inspector/AgentInspectorHost.vue");
-  const shell = source("../src/components/desktop/content/DesktopRoomShell.vue");
+  const shell = roomShellSource();
 
   // A 5th tab that emits live-selected on open (the lazy-subscribe signal).
   assert.match(surface, /id="agent-inspector-live-tab"/);
@@ -276,8 +281,19 @@ test("the inspector wires a lazily-subscribed Live tab that starts and stops wit
   assert.match(shell, /watchAgentStream\?\.\(null\)/);
   assert.match(shell, /@live-dismissed="stopAgentInspectorLive"/);
   assert.match(shell, /onAgentStream\?\.\(\(batch\)/);
-  assert.match(shell, /priorEvents\.length \+ batch\.events\.length - AGENT_LIVE_FEED_LIMIT/,
-    "continuous local buffer eviction is counted as a visible gap");
+});
+
+test("only the Overview asks for the account's limits: on open and when its tab is picked, never on a poll", () => {
+  const surface = source("../src/components/desktop/content/agent-inspector/AgentInspectorSurface.vue");
+  const host = source("../src/components/desktop/content/agent-inspector/AgentInspectorHost.vue");
+  const shell = roomShellSource();
+  assert.match(/function applyInitialTab\(\): void \{[\s\S]*?\n\}/.exec(surface)?.[0] ?? "", /if \(selectedTab\.value === "overview"\) emit\("overview-selected"\)/);
+  assert.match(surface, /if \(tab === "overview"\) emit\("overview-selected"\)/);
+  assert.equal((host.match(/@overview-selected="emit\('overview-selected'\)"/g) ?? []).length, 2);
+  assert.match(shell, /@overview-selected="loadAgentInspectorWorkDetail\(agentInspectorWorkSourceMessageId, true, false, true\)"/);
+  // Every other read leaves the fourth argument out: it answers with the last reading.
+  const calls = shell.match(/loadAgentInspectorWorkDetail\([^)]*\)/g) ?? [];
+  assert.deepEqual(calls.filter((call) => /,\s*true\)$/.test(call) && call.split(",").length === 4), ["loadAgentInspectorWorkDetail(agentInspectorWorkSourceMessageId, true, false, true)"]);
 });
 
 test("describeLiveToolCall unwraps Cursor's mcpToolCall and strips the per-turn server alias", () => {
@@ -341,6 +357,8 @@ test("describeLiveToolCall degrades unknown tools to their bare name, never the 
   const native = describeLiveToolCall("shellToolCall", { command: "npm test" });
   assert.equal(native.headline, "Ran a shell command");
   assert.equal(native.detail, "npm test");
+  assert.equal(describeLiveToolCall("shellToolCall", { command: "/bin/zsh -lc 'echo '\"'\"'ready'\"'\"' && npm run dev'" }).detail,
+    "echo 'ready' && npm run dev", "Codex's login-shell wrapper is not part of the command");
   const opaque = describeLiveToolCall("somethingNew", { widget: 4 });
   assert.equal(opaque.headline, "somethingNew");
   assert.equal(opaque.detail, null);
@@ -636,4 +654,219 @@ test("Live failures show received errors and output excerpts outside disclosure 
     assert.equal(success.failure, null);
     assert.doesNotMatch(success.html, /class="agent-live-error"/);
   } finally { await vite.close(); }
+});
+
+test("a call whose command runs on in the background reads as started, not as an unfinished action", async () => {
+  const vite = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), appType: "custom", logLevel: "silent", server: { middlewareMode: true } });
+  try {
+    const component = (await vite.ssrLoadModule("/renderer/src/components/desktop/content/agent-inspector/AgentInspectorLiveActions.vue")).default;
+    // A Codex call of a turn that has ended: Codex still reports the item as in progress.
+    const item = { kind: "tool" as const, id: "codex:thread:turn-1:exec-1", tool: "shellToolCall", status: "running",
+      input: { command: "/bin/zsh -lc 'npm run dev'", cwd: "/work" }, output: null, error: null };
+    const entry = presentAgentTrace([item], false)[0]!;
+    assert.ok(entry.kind === "actions");
+    const background = { id: "exec-1", toolUseId: "exec-1", command: "npm run dev", description: null, status: "running" as const,
+      output: "VITE ready\n", outputTruncated: false, exitCode: null, startedAt: "2026-11-09T14:30:11Z", endedAt: null };
+    const running = await renderToString(createSSRApp(component, { entry, current: false, background }));
+    const summary = running.split("</summary>")[0]!;
+    assert.match(summary, /Started a background command/);
+    assert.match(summary, /In background/);
+    assert.match(summary, /lucide-square-terminal/, "a terminal, not an hourglass");
+    assert.match(summary, /title="npm run dev"/);
+    assert.doesNotMatch(summary, /Unfinished action|\/bin\/zsh|hourglass/);
+    assert.match(running.split("</summary>")[1]!, /\/bin\/zsh -lc/, "the exact input stays behind disclosure");
+    // Without its background command, the same call of an ended turn is unfinished.
+    assert.match(await renderToString(createSSRApp(component, { entry, current: false })), /Unfinished action · shell/);
+  } finally { await vite.close(); }
+});
+
+test("a Codex command that still runs when its turn ends runs in the background until Codex reports its end", () => {
+  const display = new ProviderLiveDisplay("thread");
+  const codex = (method: string, payload: Record<string, unknown>, observedAt = "2026-11-09T10:35:16Z") => sanitizeDaemonActivityEvent({
+    provider: "codex", method, kind: "item_lifecycle", summary: "", observed_at: observedAt, sequence: 1, status: "working",
+    payload_redacted: false, payload_truncated: false, durable_payload_ref: null, payload: { threadId: "thread", ...payload } });
+  const item = (id: string, command: string, status: string, extra: Record<string, unknown> = {}) => ({
+    type: "commandExecution", id, command, cwd: "/work", processId: "60781", source: "unifiedExecStartup", status, ...extra });
+  const background = (events: ReturnType<ProviderLiveDisplay["project"]>) => events.filter((event) => event.method === "item/backgroundCommand/updated")
+    .map((event) => event.payload as Record<string, unknown>);
+  const server = "/bin/zsh -lc 'npm run dev'";
+
+  display.project(codex("item/started", { turnId: "turn-1", item: item("exec-1", server, "inProgress") }));
+  display.project(codex("item/commandExecution/outputDelta", { turnId: "turn-1", itemId: "exec-1", delta: "VITE ready\r\n" }));
+  const atTurnEnd = background(display.project(codex("turn/completed", { turnId: "turn-1", turn: { id: "turn-1", status: "completed" } }, "2026-11-09T10:35:21Z")));
+  assert.deepEqual(atTurnEnd.map(({ taskId, toolUseId, command, status, output, startedAt, endedAt }) => ({ taskId, toolUseId, command, status, output, startedAt, endedAt })),
+    [{ taskId: "exec-1", toolUseId: "exec-1", command: "npm run dev", status: "running", output: "VITE ready\n", startedAt: "2026-11-09T10:35:16Z", endedAt: null }],
+    "the command runs on after its turn: it is a background command, shown without the login-shell wrapper");
+
+  // Codex goes on reporting its output between turns, under the turn that started it.
+  assert.equal(background(display.project(codex("item/commandExecution/outputDelta", { turnId: "turn-1", itemId: "exec-1", delta: "GET / 200\r\n" })))[0]!.output,
+    "VITE ready\nGET / 200\n");
+
+  // A command of the next turn that ends within its turn stays an ordinary call.
+  display.project(codex("item/started", { turnId: "turn-2", item: item("exec-2", "/bin/zsh -lc 'ls'", "inProgress") }));
+  assert.equal(display.project(codex("item/commandExecution/outputDelta", { turnId: "turn-2", itemId: "exec-2", delta: "a\n" }))[0]!.method, "item/toolCall/updated");
+  display.project(codex("item/completed", { turnId: "turn-2", item: item("exec-2", "/bin/zsh -lc 'ls'", "completed", { exitCode: 0 }) }));
+  assert.deepEqual(background(display.project(codex("turn/completed", { turnId: "turn-2", turn: { id: "turn-2", status: "completed" } }))), []);
+
+  // The owner's Stop: Codex ends the terminated session with exit code -1.
+  const ended = display.project(codex("item/completed", { turnId: "turn-1", item: item("exec-1", server, "failed", { exitCode: -1 }) }, "2026-11-09T10:38:56Z"));
+  assert.deepEqual(background(ended).map(({ status, exitCode, endedAt, output }) => ({ status, exitCode, endedAt, output })),
+    [{ status: "stopped", exitCode: -1, endedAt: "2026-11-09T10:38:56Z", output: "VITE ready\nGET / 200\n" }]);
+  const row = ended.find((event) => event.method === "item/toolCall/updated")!.payload as Record<string, unknown>;
+  assert.deepEqual([row.callID, row.status, row.error], ["codex:thread:turn-1:exec-1", "interrupted", null], "its call reads as interrupted, not failed");
+  assert.deepEqual(display.project(codex("item/commandExecution/outputDelta", { turnId: "turn-1", itemId: "exec-1", delta: "late\n" })), [], "nothing after its end");
+
+  // A background command that exits on its own completes, or fails with its exit code.
+  display.project(codex("item/started", { turnId: "turn-3", item: item("exec-3", "/bin/zsh -lc 'npm test'", "inProgress") }));
+  display.project(codex("turn/completed", { turnId: "turn-3", turn: { id: "turn-3", status: "completed" } }));
+  assert.deepEqual(background(display.project(codex("item/completed", { turnId: "turn-3", item: item("exec-3", "/bin/zsh -lc 'npm test'", "failed", { exitCode: 2 }) })))
+    .map(({ status, exitCode }) => ({ status, exitCode })), [{ status: "failed", exitCode: 2 }]);
+});
+
+test("Live layout remount retains the feed and subscription for the same agent/session", async () => {
+  const ts = (await import("typescript")).default;
+  const { runInNewContext } = await import("node:vm");
+  const { ref, watch, nextTick, effectScope } = await import("vue");
+  const text = roomShellSource();
+  const marker = '<script setup lang="ts">';
+  const script = text.slice(text.indexOf(marker) + marker.length, text.indexOf("</script>"));
+  const ast = ts.createSourceFile("shell.ts", script, ts.ScriptTarget.Latest, true);
+  const variables = new Set(["agentInspectorLiveFeed", "agentInspectorLiveIdentity", "agentInspectorRequestState"]);
+  const functions = new Set(["openAgentInspectorLive", "stopAgentInspectorLive"]);
+  const statements = ast.statements.filter(statement =>
+    (ts.isVariableStatement(statement) && statement.declarationList.declarations.some(declaration => variables.has(declaration.name.getText(ast))))
+    || (ts.isFunctionDeclaration(statement) && statement.name && functions.has(statement.name.text))
+    || (ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) && statement.expression.expression.getText(ast) === "watch" && statement.getText(ast).includes("agentInspectorLiveIdentity"))
+  ).map(statement => statement.getText(ast)).join("\n");
+  const projection = ref({ entryId: "agent-a", entry: { agentSessionId: "session-a", executionGenerationId: "generation-a" } });
+  const watches: Array<string | null> = [];
+  const scope = effectScope();
+  const live = scope.run(() => runInNewContext(ts.transpileModule(statements, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+    + "\n({open: openAgentInspectorLive, stop: stopAgentInspectorLive, feed: agentInspectorLiveFeed})", {
+    ref, watch, selectedAgentDetailProjection: projection,
+    loadAgentInspectorProviders() {}, openAgentInspectorWork() {},
+    desktopIpc: { supervisor: { watchAgentStream: (id: string | null) => watches.push(id) } },
+    supervisedAgentsSupported: { value: true },
+  }));
+  live.open();
+  live.feed.value.events.push(event({ sequence: 1 }));
+  const retained = live.feed.value;
+  live.open();
+  assert.equal(live.feed.value, retained, "a layout-only remount must not clear the retained feed");
+  assert.deepEqual(watches, ["agent-a"], "the same viewer must not reconnect");
+  projection.value.entry.agentSessionId = "session-b";
+  await nextTick();
+  assert.equal(live.feed.value.events.length, 0, "a changed session starts a new feed");
+  live.feed.value.events.push(event({ sequence: 2 }));
+  projection.value.entryId = "agent-b";
+  live.open();
+  assert.equal(live.feed.value.events.length, 0, "another agent must not inherit activity");
+  live.stop();
+  assert.equal(watches.at(-1), null, "closing still releases the native watch");
+  scope.stop();
+});
+
+test("a live output value takes the place of the earlier one of its call, in a batch and across batches", () => {
+  const output = (sequence: number, text: string) => event({ sequence, kind: "tool_lifecycle", method: "item/toolCall/updated", latestKey: "output:c1",
+    payload: { callID: "c1", tool: "shellToolCall", status: "running", output: text, outputProgress: true } });
+  let feed = { events: [event({ sequence: 1 }), output(2, "a\n")], ended: false, droppedEvents: 0 };
+  feed = appendAgentInspectorLiveBatch(feed, { entryId: "agent-a", events: [output(3, "a\nb\n"), event({ sequence: 4 }), output(5, "a\nb\nc\n")], ended: false, droppedEvents: 0, reset: false }, 3);
+  assert.deepEqual(feed.events.map(item => item.sequence), [1, 4, 5], "only the newest value of the key is kept, in its own place");
+  assert.equal(feed.droppedEvents, 0, "a replaced value is not a loss");
+  feed = appendAgentInspectorLiveBatch(feed, { entryId: "agent-a", events: [event({ sequence: 6 })], ended: false, droppedEvents: 0, reset: false }, 3);
+  assert.deepEqual(feed.events.map(item => item.sequence), [1, 4, 5, 6].slice(-3));
+  assert.equal(feed.droppedEvents, 1);
+});
+
+test("fold keeps a running command's newest output, its start time, and clears the live flags when it ends", () => {
+  const transcript = (events: DesktopAgentStreamEvent[]) => foldAgentStreamEvents(events).items[0] as any;
+  const started = event({ sequence: 1, observedAt: "2026-07-31T00:00:01.000Z", kind: "tool_lifecycle", method: "item/toolCall/updated",
+    payload: { callID: "c1", tool: "shellToolCall", status: "running", input: { command: "npm test" } } });
+  const progress = event({ sequence: 2, observedAt: "2026-07-31T00:00:05.000Z", kind: "tool_lifecycle", method: "item/toolCall/updated",
+    payload: { callID: "c1", tool: "shellToolCall", status: "running", input: { command: "npm test" }, output: "tail\n", outputTruncated: true, outputProgress: true } });
+  const done = event({ sequence: 3, kind: "tool_lifecycle", method: "item/toolCall/updated",
+    payload: { callID: "c1", tool: "shellToolCall", status: "completed", output: "all output" } });
+  assert.deepEqual([transcript([started, progress]).output, transcript([started, progress]).outputTruncated, transcript([started, progress]).startedAt],
+    ["tail\n", true, "2026-07-31T00:00:01.000Z"]);
+  const ended = transcript([started, progress, done]);
+  assert.deepEqual([ended.status, ended.output, ended.outputTruncated, ended.startedAt], ["completed", "all output", false, "2026-07-31T00:00:01.000Z"]);
+  assert.equal(transcript([started, progress, done, progress]).status, "completed", "a late output value cannot reopen an ended call");
+});
+
+test("a shell call that starts a background command and OpenCode's shell tool read as shell commands", () => {
+  assert.equal(describeLiveToolCall("shellToolCall", { command: "npm run dev", run_in_background: true }, { status: "completed", output: null, error: null }).headline,
+    "Started a background command");
+  assert.equal(describeLiveToolCall("shellToolCall", { command: "npm run dev", run_in_background: true }, { status: "pending", output: null, error: null }).headline,
+    "Requested: Starting a background command");
+  const bash = describeLiveToolCall("bash", { command: "ls" }, { status: "running", output: null, error: null });
+  assert.deepEqual([bash.headline, bash.detail], ["Running a shell command", "ls"]);
+  assert.equal(describeLiveToolCall("bash", { command: "ls" }, { status: "error", output: null, error: "boom" }).headline, "Command failed");
+  assert.equal(describeLiveToolCall("shellToolCall", { command: "npm run dev", isBackground: true }, { status: "completed", output: null, error: null }).headline,
+    "Started a background command", "Cursor's background flag");
+});
+
+test("background commands come from the whole feed, keep their end, and end with a feed that ended", () => {
+  const background = (sequence: number, status: string, extra: Record<string, unknown> = {}) => event({ sequence, kind: "tool_lifecycle",
+    method: "item/backgroundCommand/updated", latestKey: "background:task-1",
+    payload: { taskId: "task-1", toolUseId: "toolu_1", command: "npm run dev", description: null, status, output: "ready\n",
+      outputTruncated: false, exitCode: null, startedAt: "2026-07-31T00:00:00.000Z", endedAt: null, ...extra } });
+  const running = liveBackgroundCommands({ events: [event({ sequence: 1 }), background(2, "running")], ended: false });
+  assert.deepEqual(running, [{ id: "task-1", toolUseId: "toolu_1", command: "npm run dev", description: null, status: "running",
+    output: "ready\n", outputTruncated: false, exitCode: null, startedAt: "2026-07-31T00:00:00.000Z", endedAt: null }]);
+  assert.equal(liveBackgroundCommands({ events: [background(2, "running")], ended: true })[0]!.status, "lost");
+  const ended = liveBackgroundCommands({ events: [background(2, "running"), background(3, "completed", { exitCode: 0 })], ended: false });
+  assert.deepEqual([ended[0]!.status, ended[0]!.exitCode], ["completed", 0], "the end is kept");
+  const again = liveBackgroundCommands({ events: [background(2, "completed", { exitCode: 0 }), background(3, "running")], ended: false });
+  assert.equal(again[0]!.status, "running", "a newer running value wins: the command printed the exit line itself");
+  assert.deepEqual(liveBackgroundCommands({ events: [event({ sequence: 4, method: "item/backgroundCommand/updated", payload: { taskId: "x" } })], ended: false }), [],
+    "a shape the fold does not know is left out");
+  assert.deepEqual(foldAgentStreamEvents([background(2, "running")]).items, [], "a background command is not a timeline item");
+});
+
+test("the renderer's bounded list keeps a running background command, as the daemon does", () => {
+  const server = event({ sequence: 1, kind: "tool_lifecycle", method: "item/backgroundCommand/updated", latestKey: "background:t1",
+    payload: { taskId: "t1", command: "npm run dev", status: "running", output: "" } });
+  let feed = { events: [server], ended: false, droppedEvents: 0 };
+  feed = appendAgentInspectorLiveBatch(feed, { entryId: "agent-a", events: [2, 3, 4].map(sequence => event({ sequence })), ended: false, droppedEvents: 0, reset: false }, 3);
+  assert.deepEqual(feed.events.map(item => item.sequence), [1, 3, 4]);
+  assert.equal(feed.droppedEvents, 1);
+  assert.equal(liveBackgroundCommands(feed)[0]!.status, "running");
+});
+
+test("live tails hide a private key without its BEGIN or END line, and drop unprinted control characters", async () => {
+  const { liveOutputTail, plainTerminalText } = await import("../../../../shared/live-command-output.mjs");
+  assert.equal(liveOutputTail("a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n").text, "a\n[REDACTED PRIVATE KEY]\n");
+  assert.equal(liveOutputTail("MIIE\n-----END RSA PRIVATE KEY-----\nb\n").text, "[REDACTED PRIVATE KEY]\nb\n");
+  assert.equal(liveOutputTail(`${"x".repeat(50)}\n-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\nz\n`, { maxChars: 40 }).text,
+    "[REDACTED PRIVATE KEY]\nz\n", "a cut that removes the BEGIN line leaves no key body");
+  assert.equal(plainTerminalText("a\u0001b\u0007\tc"), "ab\tc");
+});
+
+test("a cut tail hides a key body longer than the tail, and armored PGP keys, but keeps hash lists", async () => {
+  const { liveOutputTail } = await import("../../../../shared/live-command-output.mjs");
+  // A key longer than the tail: only body lines are left, the BEGIN line is cut off and the END line has not come.
+  const body = Array.from({ length: 120 }, (_, index) => `MIIJKAIBAAKCAgEAu${index % 10}x+Hq3vZpQeR/7kLmNoPqRsTuVwXyZaBcDeFgHiJkLmNoPq`.slice(0, 64)).join("\n");
+  const longKey = liveOutputTail(`-----BEGIN RSA PRIVATE KEY-----\n${body}\n`);
+  assert.equal(longKey.cut, true);
+  assert.equal(longKey.text, "[REDACTED PRIVATE KEY]\n", "no body line is shown");
+  assert.equal(liveOutputTail("x\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n").text, "x\n[REDACTED PRIVATE KEY]\n");
+  // The same key indented in a YAML file.
+  const yaml = liveOutputTail(`key: |\n  -----BEGIN RSA PRIVATE KEY-----\n${body.split("\n").map((line) => `  ${line}`).join("\n")}\n`);
+  assert.equal(yaml.text, "[REDACTED PRIVATE KEY]\n", "no indented body line is shown");
+  // A cut list of commit hashes is not a key: lowercase hex has no mixed case.
+  const hashes = Array.from({ length: 200 }, (_, index) => `${index.toString(16).padStart(4, "0")}${"a1b2c3d4e5".repeat(4)}`).join("\n");
+  const hashTail = liveOutputTail(`${hashes}\n`);
+  assert.equal(hashTail.cut, true);
+  assert.doesNotMatch(hashTail.text, /REDACTED/);
+});
+
+test("Live batches retain local eviction and upstream loss counts until reset", () => {
+  const feed = { events: [event({ sequence: 1 }), event({ sequence: 2 })], ended: false, droppedEvents: 3 };
+  const batch = { entryId: "agent-a", events: [event({ sequence: 3 })], ended: false, droppedEvents: 2, reset: false };
+  const appended = appendAgentInspectorLiveBatch(feed, batch, 2);
+  assert.deepEqual(appended.events.map(item => item.sequence), [2, 3]);
+  assert.equal(appended.droppedEvents, 6);
+  const reset = appendAgentInspectorLiveBatch(appended, { ...batch, reset: true }, 2);
+  assert.deepEqual(reset.events.map(item => item.sequence), [3]);
+  assert.equal(reset.droppedEvents, 2);
 });

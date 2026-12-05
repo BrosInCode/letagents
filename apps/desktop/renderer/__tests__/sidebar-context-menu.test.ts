@@ -75,12 +75,14 @@ describe("sidebar room context menu items", () => {
     });
     assert.deepEqual(menuIds(groups), [
       "open-room",
+      "new-focus-room",
       "select-room",
       "pin-room",
       "rename-room",
       "copy-room-url",
       "toggle-project",
       "archive-room",
+      "delete-room",
     ]);
   });
 
@@ -114,6 +116,18 @@ describe("sidebar room context menu items", () => {
     assert.ok(!menuIds(read).includes("mark-room-read"));
   });
 
+  it("offers a local unread bookmark only for a signed-in room with a latest message", () => {
+    const menu = (latestMessageId: string | null, canManageRooms = true, hasUnread = false) => menuIds(buildSidebarRoomContextMenuItems({
+      entry: roomEntry({ latestMessageId, hasUnread }), canManageRooms,
+      isPrimaryRoom: false, hasProjectChildren: false, projectCollapsed: false,
+    }));
+    assert.ok(menu("msg_9").includes("mark-room-unread"));
+    assert.ok(!menu(null).includes("mark-room-unread"));
+    assert.ok(!menu("msg_9", false).includes("mark-room-unread"));
+    assert.ok(!menu("msg_9", true, true).includes("mark-room-unread"));
+    assert.ok(menu("msg_9", true, true).includes("mark-room-read"));
+  });
+
   it("keeps local navigation but hides account mutations while signed out", () => {
     const groups = buildSidebarRoomContextMenuItems({
       entry: roomEntry(),
@@ -128,6 +142,27 @@ describe("sidebar room context menu items", () => {
       "copy-room-url",
       "toggle-project",
     ]);
+  });
+
+  it("offers destructive deletion for primary, branch and focus rooms, but not synthetic groups", () => {
+    for (const kind of ["parent", "branch", "focus"] as const) {
+      const groups = buildSidebarRoomContextMenuItems({
+        entry: roomEntry({ kind }),
+        isPrimaryRoom: true,
+        hasProjectChildren: false,
+        projectCollapsed: false,
+      });
+      assert.deepEqual(groups.at(-1)?.at(-1), {
+        id: "delete-room", label: "Delete room…", danger: true,
+      });
+    }
+    const synthetic = buildSidebarRoomContextMenuItems({
+      entry: roomEntry({ roomIdentifier: null }),
+      isPrimaryRoom: false,
+      hasProjectChildren: true,
+      projectCollapsed: false,
+    });
+    assert.ok(!menuIds(synthetic).includes("delete-room"));
   });
 
   it("labels pinning from the entry's pinned state", () => {
@@ -284,6 +319,45 @@ describe("sidebar room context menu items", () => {
       projectCollapsed: true,
     }).flat().find((item) => item.id === "toggle-project");
     assert.equal(collapsed?.label, "Expand rooms");
+  });
+});
+
+describe("new focus room from the sidebar menu", () => {
+  const menuFor = (entry: RoomEntry, canManageRooms = true) => menuIds(buildSidebarRoomContextMenuItems({
+    entry,
+    isPrimaryRoom: false,
+    hasProjectChildren: false,
+    projectCollapsed: false,
+    canManageRooms,
+  }));
+
+  it("sits right under Open room on a signed-in main room", () => {
+    const groups = buildSidebarRoomContextMenuItems({
+      entry: roomEntry(),
+      isPrimaryRoom: true,
+      hasProjectChildren: true,
+      projectCollapsed: false,
+    });
+    assert.deepEqual(groups[0]?.map((item) => [item.id, item.label]), [
+      ["open-room", "Open room"],
+      ["new-focus-room", "New focus room..."],
+      ["select-room", "Select room"],
+    ]);
+  });
+
+  it("is offered on a Git Room's main room", () => {
+    assert.ok(menuFor(roomEntry({ gitRoom: gitRoom({ refType: "default_branch", refName: "main" }) })).includes("new-focus-room"));
+  });
+
+  it("is not offered where the server cannot make one", () => {
+    // A focus room of a focus room, a branch room row, a synthetic group with no room,
+    // a room that lives only on this device, and a signed-out app.
+    assert.ok(!menuFor(roomEntry({ kind: "focus", focusKey: "topic", parentRoomIdentifier: "ABCD-1234" })).includes("new-focus-room"));
+    assert.ok(!menuFor(roomEntry({ kind: "branch" })).includes("new-focus-room"));
+    assert.ok(!menuFor(roomEntry({ roomIdentifier: null })).includes("new-focus-room"));
+    assert.ok(!menuFor(roomEntry({ localOnly: true })).includes("new-focus-room"));
+    assert.ok(!menuFor(roomEntry({ gitRoom: { ...gitRoom(), accessMode: "local" } as DesktopGitRoomInfo })).includes("new-focus-room"));
+    assert.ok(!menuFor(roomEntry(), false).includes("new-focus-room"));
   });
 });
 

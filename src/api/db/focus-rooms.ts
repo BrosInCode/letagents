@@ -6,7 +6,9 @@ import type { FocusRoomConclusionDetails } from "../focus-rooms/conclusion.js";
 import { normalizeRoomDisplayName } from "../rooms/display-name.js";
 import { db } from "./client.js";
 import { id_sequences, rooms } from "./schema.js";
-import { getRoomScopedSequenceNames, isUniqueConstraintError } from "./utils.js";
+import { getRoomScopedSequenceNames, isDeletedRoomInsertError, isUniqueConstraintError, MAX_ROOM_CREATE_ATTEMPTS } from "./utils.js";
+import { findFocusRoomRowByKey } from "./focus-room-lookup.js";
+import { insertRoomRow } from "./room-rows.js";
 import { toProject } from "./mappers.js";
 import { buildFocusRoomId, getProjectById } from "./rooms.js";
 import { getTaskById } from "./tasks.js";
@@ -104,20 +106,11 @@ export async function getFocusRoomByKey(
   focusKey: string,
   options: { includeArchived?: boolean } = {}
 ): Promise<Project | undefined> {
-  const conditions = [
-    eq(rooms.parent_room_id, parentRoomId),
-    eq(rooms.focus_key, focusKey),
-    eq(rooms.kind, "focus"),
-  ];
-  if (!options.includeArchived) {
-    conditions.push(isNull(rooms.focus_archived_at));
-  }
-
-  const [focusRoom] = await db
-    .select()
-    .from(rooms)
-    .where(and(...conditions))
-    .limit(1);
+  const focusRoom = await findFocusRoomRowByKey({
+    parentRoomId,
+    focusKey,
+    includeArchived: Boolean(options.includeArchived),
+  });
 
   return focusRoom ? toProject(focusRoom) : undefined;
 }
@@ -128,6 +121,8 @@ export async function archiveFocusRoom(
 ): Promise<{ room: Project; archived: boolean } | null> {
   const focusRoom = await getFocusRoomByKey(parentRoomId, focusKey);
   if (!focusRoom) {
+    // No live row: answer with the most recently archived one, which is
+    // the row a concurrent or earlier archive call just archived.
     const archivedFocusRoom = await getFocusRoomByKey(parentRoomId, focusKey, {
       includeArchived: true,
     });
@@ -331,14 +326,14 @@ export async function createFocusRoomFromIntent(
   const normalizedTitle = normalizeFocusIntentTitle(intentTitle);
   const display_name = buildFocusRoomDisplayNameFromIntent(normalizedTitle, options?.displayName);
 
-  while (true) {
+  for (let attempt = 1; attempt <= MAX_ROOM_CREATE_ATTEMPTS; attempt += 1) {
     const id = await buildFocusRoomId();
     const focus_key = buildAdHocFocusKey(normalizedTitle);
     const created_at = new Date().toISOString();
 
     try {
       await db.transaction(async (tx) => {
-        await tx.insert(rooms).values({
+        await insertRoomRow(tx, {
           id,
           display_name,
           kind: "focus",
@@ -363,11 +358,14 @@ export async function createFocusRoomFromIntent(
 
       return { room, created: true };
     } catch (error) {
-      if (!isUniqueConstraintError(error)) {
+      // The focus id or the ad hoc key is taken (or the id was deleted for
+      // good): try the next id, a bounded number of times.
+      if (!isUniqueConstraintError(error) && !isDeletedRoomInsertError(error)) {
         throw error;
       }
     }
   }
+  throw new Error(`Could not create a focus room after ${MAX_ROOM_CREATE_ATTEMPTS} attempts`);
 }
 
 export async function createFocusRoomForTask(
@@ -395,7 +393,7 @@ export async function createFocusRoomForTask(
 
   const display_name = buildFocusRoomDisplayName(task, options?.displayName);
 
-  while (true) {
+  for (let attempt = 1; attempt <= MAX_ROOM_CREATE_ATTEMPTS; attempt += 1) {
     const id = await buildFocusRoomId();
     const created_at = new Date().toISOString();
 
@@ -407,7 +405,7 @@ export async function createFocusRoomForTask(
         if (options?.leaseFence && !(await acquireLeaseFenceTx(tx, options.leaseFence))) {
           throw new LeaseFenceStaleError();
         }
-        await tx.insert(rooms).values({
+        await insertRoomRow(tx, {
           id,
           display_name,
           kind: "focus",
@@ -432,7 +430,8 @@ export async function createFocusRoomForTask(
 
       return { room, task, created: true };
     } catch (error) {
-      if (!isUniqueConstraintError(error)) {
+      // A concurrent create for the same task won: return its room.
+      if (!isUniqueConstraintError(error) && !isDeletedRoomInsertError(error)) {
         throw error;
       }
 
@@ -446,4 +445,5 @@ export async function createFocusRoomForTask(
       }
     }
   }
+  throw new Error(`Could not create the focus room for ${task.id} after ${MAX_ROOM_CREATE_ATTEMPTS} attempts`);
 }

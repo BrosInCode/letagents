@@ -1,144 +1,93 @@
 <template>
-  <div class="desktop-long-message" data-testid="desktop-long-message">
-    <div
-      :id="contentId"
-      class="desktop-long-message-content"
-      :class="{ collapsed: isLong && !expanded }"
-      :data-testid="`desktop-long-message-content-${safeMessageId}`"
-    >
-      <div class="desktop-long-message-html" v-html="html" @click="handleInlineReferenceClick" />
-      <span v-if="isLong && !expanded" class="desktop-long-message-fade" aria-hidden="true" />
-    </div>
-
-    <div v-if="isLong" class="desktop-long-message-actions">
-      <span>{{ statsLabel }}</span>
-      <button
-        type="button"
-        :aria-expanded="expanded"
-        :aria-controls="contentId"
-        data-testid="desktop-long-message-toggle"
-        @click="expanded = !expanded"
-      >
-        {{ expanded ? "Collapse" : "Read more" }}
-      </button>
-      <button type="button" data-testid="desktop-open-reader" @click="openReader">
-        Open reader
-      </button>
-    </div>
-
-    <Teleport to="body">
-      <div
-        v-if="readerOpen"
-        class="desktop-reader-backdrop"
-        data-testid="desktop-reader-backdrop"
-        @click.self="closeReader"
-      >
-        <section
-          ref="readerDialog"
-          class="desktop-reader-dialog"
-          role="dialog"
-          aria-modal="true"
-          :aria-labelledby="readerTitleId"
-          tabindex="-1"
-          data-testid="desktop-reader-dialog"
-          @keydown.esc="closeReader"
-        >
-          <header class="desktop-reader-header">
-            <div>
-              <p>{{ statsLabel }}</p>
-              <h2 :id="readerTitleId">Message reader</h2>
-            </div>
-            <button type="button" @click="closeReader">Close</button>
-          </header>
-
-          <div
-            class="desktop-reader-content desktop-long-message-html"
-            v-html="html"
-            @click="handleInlineReferenceClick"
-          />
-
-          <footer class="desktop-reader-footer">
-            <button type="button" @click="copyText">{{ copyLabel }}</button>
-            <button class="primary" type="button" @click="closeReader">Done</button>
-          </footer>
-        </section>
-      </div>
-    </Teleport>
-  </div>
+  <LongMessageContent
+    ref="content"
+    :text="text"
+    :html="html"
+    :message-id="messageId"
+    :sender="sender"
+    :room-identifier="roomIdentifier"
+    content-class="desktop-long-message-html"
+    :show-reader-button="false"
+    :excerpt="messageExcerpt"
+    :intercept-click="interceptDesktopClick"
+    @message-reference-click="emit('message-reference-click', $event)"
+    @task-reference-click="emit('task-reference-click', $event)"
+  />
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue";
-
-import { useCopyIndicator } from "../../../composables/useCopyIndicator";
+import { computed, ref } from "vue";
+import LongMessageContent from "../../../../../../../shared/ui/LongMessageContent.vue";
+import type { MessageReaderSender } from "../../../../../../../shared/ui/message-reader";
+import type { PersonMenuPosition } from "../../../domain/person-context-menu";
+import { mentionKeyForClick, mentionMenuPosition } from "../../../domain/room-mention-links";
+import { LETAGENTS_ROOM_ORIGIN, resolveSameRoomMessageReference } from "../../../domain/room-urls";
 
 const props = withDefaults(defineProps<{
   text: string;
   html: string;
   messageId: string;
-  collapseAfterChars?: number;
-  collapseAfterLines?: number;
+  roomIdentifier?: string | null;
+  sender?: MessageReaderSender;
 }>(), {
-  collapseAfterChars: 1400,
-  collapseAfterLines: 18,
+  roomIdentifier: null,
 });
 
 const emit = defineEmits<{
   "message-reference-click": [messageId: string];
   "task-reference-click": [taskId: string];
+  "mention-click": [mentionKey: string, position: PersonMenuPosition];
 }>();
+const content = ref<InstanceType<typeof LongMessageContent> | null>(null);
+const canOpenReader = computed(() => content.value?.isLong ?? false);
+function openReader(): void { content.value?.openReader(); }
+defineExpose({ canOpenReader, openReader });
 
-const expanded = ref(false);
-const readerOpen = ref(false);
-const { copied, copy: copyToClipboard } = useCopyIndicator(1600);
-const readerDialog = ref<HTMLElement | null>(null);
-
-const lineCount = computed(() => props.text ? props.text.split(/\r\n|\r|\n/).length : 0);
-const characterCount = computed(() => props.text.length);
-const isLong = computed(() =>
-  characterCount.value > props.collapseAfterChars || lineCount.value > props.collapseAfterLines
-);
-const safeMessageId = computed(() => props.messageId.replace(/[^A-Za-z0-9_-]/g, "-") || "message");
-const contentId = computed(() => `desktop-message-content-${safeMessageId.value}`);
-const readerTitleId = computed(() => `desktop-message-reader-title-${safeMessageId.value}`);
-const statsLabel = computed(() => {
-  const lines = lineCount.value;
-  const chars = new Intl.NumberFormat().format(characterCount.value);
-  return `${lines} ${lines === 1 ? "line" : "lines"} / ${chars} chars`;
-});
-const copyLabel = computed(() => copied.value ? "Copied" : "Copy text");
-
-function openReader(): void {
-  readerOpen.value = true;
-  copied.value = false;
-  void nextTick(() => readerDialog.value?.focus());
-}
-
-function closeReader(): void {
-  readerOpen.value = false;
-}
-
-function handleInlineReferenceClick(event: MouseEvent): void {
-  const messageTarget = event.target instanceof Element
-    ? event.target.closest<HTMLElement>("[data-message-reference-id]")
-    : null;
-  const taskTarget = event.target instanceof Element
-    ? event.target.closest<HTMLElement>("[data-task-reference-id]")
-    : null;
-  const messageId = messageTarget?.dataset.messageReferenceId || "";
-  const taskId = taskTarget?.dataset.taskReferenceId || "";
-  if (!messageId && !taskId) return;
-  event.preventDefault();
-  event.stopPropagation();
-  readerOpen.value = false;
-  if (messageId) {
-    emit("message-reference-click", messageId);
-    return;
+/** Keep complete blocks and list items in the preview of an already sanitized message. */
+function messageExcerpt(html: string): string | null {
+  if (typeof document === "undefined" || html.includes('class="message-search-hit"')) return null;
+  const source = document.createElement("template");
+  source.innerHTML = html;
+  let characters = 0;
+  let lines = 0;
+  let end: Element | null = null;
+  for (const block of source.content.children) {
+    const items = block.matches("ul, ol") ? block.children : [block];
+    for (const item of items) {
+      const text = item.textContent ?? "";
+      characters += text.trim().length;
+      lines += Math.max(text.split("\n").length, item.querySelectorAll("br, li").length + 1);
+      if (characters > 520 || lines > 10 || item.matches("pre, .markdown-table-scroll")) {
+        if (!end) return null;
+        const range = document.createRange();
+        range.selectNodeContents(source.content);
+        range.setEndAfter(end);
+        const excerpt = document.createElement("template");
+        excerpt.content.append(range.cloneContents());
+        return excerpt.innerHTML;
+      }
+      if (!item.matches("h1, h2, h3, h4, h5, h6, hr")) end = item;
+    }
   }
-  emit("task-reference-click", taskId);
+  return null;
 }
 
-async function copyText(): Promise<void> {
-  await copyToClipboard(props.text);
+/** Mentions open the person menu; links to this room scroll to the message. */
+function interceptDesktopClick(event: MouseEvent): (() => void) | null {
+  const mentionKey = mentionKeyForClick(event, window.getSelection?.()?.toString() ?? "");
+  if (mentionKey) {
+    const element = (event.target as Element).closest("[data-mention-key]");
+    const position = mentionMenuPosition(event, element);
+    return () => emit("mention-click", mentionKey, position);
+  }
+
+  const anchor = event.target instanceof Element
+    ? event.target.closest<HTMLAnchorElement>("a[href]")
+    : null;
+  const targetMessageId = anchor
+    ? resolveSameRoomMessageReference(anchor.getAttribute("href") || "", props.roomIdentifier, LETAGENTS_ROOM_ORIGIN)
+    : null;
+  if (!targetMessageId) return null;
+  return () => emit("message-reference-click", targetMessageId);
 }
 </script>

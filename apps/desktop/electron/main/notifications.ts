@@ -5,6 +5,7 @@ import type {
   DesktopNotificationStatus,
   DesktopNotificationTarget,
 } from "../ipc-types.js";
+import { isIsolatedDesktopPreview } from "#provider-runtime/preview-mode.js";
 import { apiFetch } from "./auth.js";
 import {
   parseDesktopNotificationLaunchInfo,
@@ -23,6 +24,7 @@ const { app, Notification, pushNotifications } = electron as typeof import("elec
 const DESKTOP_BUNDLE_ID = "chat.letagents.desktop";
 const APNS_ENVIRONMENT = "production";
 let stateStore: DesktopNotificationStateStore | null = null;
+let badgeCount = 0;
 let initializationPromise: Promise<void> | null = null;
 const activationState = new DesktopNotificationActivationState();
 const restoredNotifications = new Map<string, Electron.Notification>();
@@ -38,7 +40,7 @@ function getStateStore(): DesktopNotificationStateStore {
 }
 
 function isNativeSupported(): boolean {
-  return process.platform === "darwin" && app.isPackaged;
+  return !isIsolatedDesktopPreview() && process.platform === "darwin" && app.isPackaged;
 }
 
 async function readState(): Promise<PersistedNotificationState> {
@@ -108,6 +110,7 @@ async function registerNativeDevice(): Promise<void> {
 function handleApnsNotification(_event: Electron.Event, userInfo: Record<string, unknown>): void {
   const target = parseDesktopNotificationTarget(userInfo.letagents);
   if (!target) return;
+  emitToMainWindow("desktop:notifications:received", target);
   void rememberTarget(target).then(attachNotificationHistory).catch((error) => {
     console.warn(`[desktop-notifications] Could not persist APNs target: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -116,7 +119,7 @@ function handleApnsNotification(_event: Electron.Event, userInfo: Record<string,
 }
 
 export function prepareDesktopNotifications(): void {
-  if (process.platform !== "darwin") return;
+  if (isIsolatedDesktopPreview() || process.platform !== "darwin") return;
   pushNotifications.on("received-apns-notification", handleApnsNotification);
 }
 
@@ -144,14 +147,16 @@ export async function initializeDesktopNotifications(): Promise<void> {
 export async function refreshDesktopNotificationRegistration(): Promise<void> {
   await initializeDesktopNotifications();
   await registerNativeDevice();
+  setDesktopNotificationBadgeCount(badgeCount);
   emitToMainWindow("desktop:notifications:status-changed", await getDesktopNotificationStatus());
 }
 
 export async function unregisterDesktopNotificationAccount(): Promise<void> {
+  setDesktopNotificationBadgeCount(0);
   await initializeDesktopNotifications();
   const current = await readState();
-  if (current.deviceToken) await deleteDevice().catch(() => undefined);
-  if (process.platform === "darwin") pushNotifications.unregisterForAPNSNotifications();
+  if (!isIsolatedDesktopPreview() && current.deviceToken) await deleteDevice().catch(() => undefined);
+  if (!isIsolatedDesktopPreview() && process.platform === "darwin") pushNotifications.unregisterForAPNSNotifications();
   current.deviceToken = null;
   await persistState();
 }
@@ -162,7 +167,7 @@ export async function getDesktopNotificationStatus(): Promise<DesktopNotificatio
   return {
     enabled: current.enabled,
     nativeSupported: isNativeSupported(),
-    nativeRegistered: Boolean(current.enabled && current.deviceToken && !current.lastError),
+    nativeRegistered: !isIsolatedDesktopPreview() && Boolean(current.enabled && current.deviceToken && !current.lastError),
     lastError: current.lastError,
   };
 }
@@ -171,19 +176,38 @@ export async function setDesktopNotificationsEnabled(enabled: boolean): Promise<
   await initializeDesktopNotifications();
   const current = await readState();
   current.enabled = enabled;
+  current.enabledChosen = true;
   current.lastError = null;
   await persistState();
   if (enabled) {
     await registerNativeDevice();
+    setDesktopNotificationBadgeCount(badgeCount);
   } else {
-    await deleteDevice().catch(() => undefined);
-    if (process.platform === "darwin") pushNotifications.unregisterForAPNSNotifications();
+    if (!isIsolatedDesktopPreview()) await deleteDevice().catch(() => undefined);
+    if (!isIsolatedDesktopPreview() && process.platform === "darwin") pushNotifications.unregisterForAPNSNotifications();
     current.deviceToken = null;
     await persistState();
   }
-  return getDesktopNotificationStatus();
+  const status = await getDesktopNotificationStatus();
+  emitToMainWindow("desktop:notifications:status-changed", status);
+  return status;
+}
+
+export function activateDesktopNotificationTarget(rawTarget: unknown): boolean {
+  const target = parseDesktopNotificationTarget(rawTarget);
+  if (!target) return false;
+  activateTarget(target);
+  return true;
 }
 
 export function takePendingDesktopNotificationActivation(): DesktopNotificationTarget | null {
   return activationState.takePending();
+}
+
+export function setDesktopNotificationBadgeCount(count: unknown): void {
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count > 2_147_483_647) {
+    throw new Error("Badge count must be a non-negative integer.");
+  }
+  badgeCount = count;
+  if (process.platform === "darwin" || process.platform === "linux") app.setBadgeCount(count);
 }

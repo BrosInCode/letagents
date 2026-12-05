@@ -7,6 +7,7 @@ import { EXECUTION_DELEGATION_DECISION_APPLICABILITY_MS } from "../../../shared/
 import type { HostApprovalCandidate, HostApprovalDecision, HostApprovalPresentation, HostApprovalReference, HostApprovalStatus } from "../shared/host-approvals.js";
 import type { CodexPermissionFileChange, ProviderPermissionRequest, ProviderPermissionObservation } from "../shared/provider-permissions.js";
 import { ApprovalExecutionReconciler } from "./approval-execution-reconciler.js";
+import { codexDenyDecision } from "#provider-runtime/agents/codex/deny-decision.js";
 import { ApprovalJournalError, type ApprovalAuthority, type ExecutionApprovalRecord } from "./execution-approval-journal.js";
 import type { ExecutionApprovalProjectionRecord } from "./execution-approval-projection-journal.js";
 import {
@@ -91,7 +92,7 @@ export type DelegatableApprovalAdmission = {
   sourceMessageId: string;
 };
 type Options = {
-  store: Pick<ManifestStore, "getEntry" | "prepareExecutionApprovalProjection" | "admitExecutionApprovalPlan" | "readLatestExecutionApproval" | "getExecutionApproval" | "listExecutionApprovals" | "selectHostApproval" | "beginExecutionApprovalDispatch" | "recordExecutionApprovalOutcome" | "closeExecutionApprovalRequest" | "validateExecutionApprovalAuthority" | "readHostToolContext" | "listHostToolRules" | "findHostToolRule" | "selectHostToolApproval" | "revokeHostToolRule" | "withdrawHostToolApproval">;
+  store: Pick<ManifestStore, "getEntry" | "getAgentConfiguration" | "prepareExecutionApprovalProjection" | "admitExecutionApprovalPlan" | "readLatestExecutionApproval" | "getExecutionApproval" | "listExecutionApprovals" | "selectHostApproval" | "beginExecutionApprovalDispatch" | "recordExecutionApprovalOutcome" | "closeExecutionApprovalRequest" | "validateExecutionApprovalAuthority" | "readHostToolContext" | "listHostToolRules" | "findHostToolRule" | "selectHostToolApproval" | "revokeHostToolRule" | "withdrawHostToolApproval">;
   inbox: Pick<SupervisedAgentInboxStore, "head">;
   provider: ProviderActionPort | undefined;
   currentHandle(agentId: string): ProviderActionHandle | undefined;
@@ -109,6 +110,13 @@ type Options = {
 const AUTOMATIC_REVIEW_TIMEOUT_MS = 10_000;
 const MAX_REQUESTS = 32;
 const MAX_PRESENTATION_BYTES = 24 * 1024;
+/** Providers whose permission requests this broker presents and answers. */
+const APPROVAL_PROVIDERS: readonly string[] = ["codex", "open-model", "claude-code", "antigravity"] satisfies readonly HostApprovalPresentation["provider"][];
+/** Native connections that carry those requests. */
+const APPROVAL_CONNECTIONS: readonly string[] = ["codex_app_server", "opencode_server", "claude_cli", "antigravity_acp"];
+/** Connections whose approvals settle only on exact native execution or closure evidence. */
+const RECONCILED_CONNECTIONS: readonly string[] = ["codex_app_server", "claude_cli", "antigravity_acp"];
+const SAVED_EDIT_WAITING = "You saved new settings for this agent. It keeps its old settings until it restarts. Your answer applies to this request only.";
 const CODEX_FILE_CHANGE_UNAVAILABLE = "Codex has requested file changes, but the actual edits are not available to inspect here. Decisions are disabled until those exact edits can be shown.";
 class ApprovalPreparationUnavailableError extends Error {}
 const id = z.string().min(1).max(256);
@@ -184,12 +192,12 @@ export class HostApprovalBroker {
     if (previous) previous.requests = [];
     const provider = this.options.provider;
     if (!provider?.observePermissions || !handle.providerConnection
-      || !["codex_app_server", "opencode_server", "claude_cli"].includes(handle.providerConnection.kind)) return () => {};
+      || !APPROVAL_CONNECTIONS.includes(handle.providerConnection.kind)) return () => {};
     const lane: Lane = { agentId, generation, handle, connection: { ...handle.providerConnection },
       controller: new AbortController(), revision: 0, state: "degraded", connectionId: null, requests: [],
       approvalExecutions: null, activityEpoch: 0, activeDecisions: 0, reviewed: new WeakSet(), reviewing: new Set() };
     this.lanes.set(agentId, lane);
-    if (["codex_app_server", "claude_cli"].includes(handle.providerConnection.kind)) {
+    if (RECONCILED_CONNECTIONS.includes(handle.providerConnection.kind)) {
       lane.approvalExecutions = new ApprovalExecutionReconciler({ provider, handle, store: this.options.store,
         isCurrent: () => this.current(lane), fenceCommit: this.options.fenceCommit,
         onChanged: () => this.options.onPermissionChanged?.(lane.agentId), nowMs: this.now });
@@ -204,14 +212,19 @@ export class HostApprovalBroker {
         return;
       }
       if (event.type === "snapshot" && event.requests.length <= MAX_REQUESTS) {
-        if (lane.state !== "pending" || lane.connectionId !== event.connectionId) lane.revision += 1;
+        // A snapshot after a lost lane or on another connection starts a new authority. The requests that it
+        // names are the only ones that can be answered; an equal request of the earlier authority is not kept.
+        const sameAuthority = lane.state === "pending" && lane.connectionId === event.connectionId;
+        if (!sameAuthority) lane.revision += 1;
         lane.state = "pending";
         lane.connectionId = event.connectionId;
-        // An unrelated new request or an identical OpenCode re-list does not
-        // revoke this request. Codex callbacks retain exact object identity;
+        // Under one authority, an unrelated new request or an identical OpenCode
+        // re-list does not revoke this request. Codex callbacks retain exact object identity;
         // a new callback with a reused JSON-RPC ID is never the old request.
-        lane.requests = event.requests.map(request => lane.requests.find(previous => previous.provider === request.provider
-          && (request.provider === "codex" ? previous.native === request.native : isDeepStrictEqual(previous.native, request.native))) ?? request);
+        lane.requests = sameAuthority
+          ? event.requests.map(request => lane.requests.find(previous => previous.provider === request.provider
+            && (request.provider === "codex" ? previous.native === request.native : isDeepStrictEqual(previous.native, request.native))) ?? request)
+          : [...event.requests];
       } else {
         lane.revision += 1;
         lane.state = event.type === "unavailable" ? "unavailable" : "degraded";
@@ -286,7 +299,7 @@ export class HostApprovalBroker {
       // A missing observation is not a verified empty pending-request list.
       // Keep failure visible even when no native request reached this lane.
       if (!lane.requests.length && (lane.state !== "pending" || !this.current(lane))
-        && ["codex", "open-model", "claude-code"].includes(entry.provider) && result.length < 64) {
+        && APPROVAL_PROVIDERS.includes(entry.provider) && result.length < 64) {
         result.push({ reference: null, recordedDecision: null, status: "unavailable",
           presentation: { agentId: entry.id, displayName: entry.display_name,
             provider: entry.provider as HostApprovalPresentation["provider"], title: "Approval unavailable",
@@ -325,9 +338,9 @@ export class HostApprovalBroker {
       if (shown.has(record.request.requestId) || underReview.has(record.request.requestId) || record.request.closedAtMs != null
         || !["requested", "decision_recorded", "dispatching", "lost"].includes(record.request.state)) continue;
       const entry = await this.options.store.getEntry(record.request.agentId);
-      if (!entry || entry.room_id !== roomId || !["codex", "open-model", "claude-code"].includes(entry.provider)) continue;
+      if (!entry || entry.room_id !== roomId || !APPROVAL_PROVIDERS.includes(entry.provider)) continue;
       result.push({ reference: reference(record), recordedDecision: recordedDecision(record),
-        presentation: { agentId: entry.id, displayName: entry.display_name, provider: entry.provider as "codex" | "open-model" | "claude-code",
+        presentation: { agentId: entry.id, displayName: entry.display_name, provider: entry.provider as HostApprovalPresentation["provider"],
           title: "Approval unavailable", details: "The native request is no longer available to inspect on this connection.",
           denyScope: entry.provider === "open-model" ? "session_pending" : "request" },
         status: record.decision?.dispatchId && record.request.applicationCertainty !== "impossible" ? "uncertain" : "unavailable",
@@ -383,7 +396,8 @@ export class HostApprovalBroker {
         if (!entry || !reviewer.applies(entry)) continue;
         for (const native of [...lane.requests]) {
           if (!this.current(lane)) break;
-          if (native.provider !== "open-model" || lane.reviewed.has(native.native)) continue;
+          // A request is reviewed as its own provider's request, and never one from Codex.
+          if (native.provider === "codex" || native.provider !== entry.provider || lane.reviewed.has(native.native)) continue;
           lane.reviewing.add(native.native);
           try {
             // A request that cannot be prepared yet is tried again when it is next listed.
@@ -391,6 +405,8 @@ export class HostApprovalBroker {
             const expected = prepared.candidate.reference;
             if (!expected || prepared.candidate.status !== "pending" || prepared.approval.decision
               || prepared.approval.request.state !== "requested") continue;
+            // The saved mode is not the one this runtime runs, so no automatic answer is given for it.
+            if (prepared.savedEditWaiting) continue;
             lane.reviewed.add(native.native);
             if (await this.reviewWithin(lane, signal => reviewer.review({ entry, request: native.native, signal })) !== "allow") continue;
             prepared.assertCurrent();
@@ -464,7 +480,9 @@ export class HostApprovalBroker {
     const raw = literal(inspectedRequest(native, fileChanges));
     return { agentId: entry.id, displayName: entry.display_name, provider: native.provider, title,
       details: Buffer.byteLength(raw) <= MAX_PRESENTATION_BYTES ? raw : "The request is too large to present safely. No decision can be sent.",
-      denyScope: native.provider === "open-model" ? "session_pending" : "request" };
+      denyScope: native.provider === "open-model" ? "session_pending"
+        : native.provider === "codex" && codexDenyDecision(native.native.method, native.native.params) === "cancel"
+          ? "request_and_turn" : "request" };
   }
 
   private async prepareCore(lane: Lane, native: ProviderPermissionRequest) {
@@ -481,9 +499,19 @@ export class HostApprovalBroker {
     if (!this.current(lane) || lane.state !== "pending" || !lane.connectionId || !lane.requests.includes(native)) throw new ApprovalPreparationUnavailableError("Approval unavailable.");
     if (Buffer.byteLength(literal(native.native)) > MAX_PRESENTATION_BYTES) throw new ApprovalPreparationUnavailableError("Approval presentation exceeds its limit.");
     const entry = await this.options.store.getEntry(lane.agentId);
-    if (!entry) throw new ApprovalPreparationUnavailableError("Approval authority changed.");
+    // The flat manifest entry never carries the applied revision, so it cannot
+    // name one. The revision this runtime started with is in its saved
+    // configuration; the journal still refuses a request while a newer saved
+    // configuration has not been applied.
+    const configuration = await this.options.store.getAgentConfiguration(lane.agentId);
+    if (!entry || !configuration) throw new ApprovalPreparationUnavailableError("Approval authority changed.");
     await assertAuthority(entry);
-    const correlated = await this.options.provider!.correlatePermissionTurn!(lane.handle, native);
+    // OpenCode answers its own compaction messages inside a turn. The head's
+    // turn lets correlation prove such a step belongs to it; the head is
+    // compared again below.
+    const roomTurnId = (await this.options.inbox.head(lane.agentId))?.provider_turn_id ?? undefined;
+    const correlated = await this.options.provider!.correlatePermissionTurn!(lane.handle, native,
+      roomTurnId ? { roomTurnId } : undefined);
     if (correlated.outcome !== "correlated") throw new ApprovalPreparationUnavailableError("Approval turn is unproven.");
     const requiresEdits = native.provider === "codex" && native.native.method === "item/fileChange/requestApproval";
     const fileChanges = requiresEdits ? correlated.fileChanges : undefined;
@@ -497,11 +525,12 @@ export class HostApprovalBroker {
     const owned: ApprovalAuthority = { inboxItemId: head.inbox_item_id, workAttemptId: lane.handle.workAttemptId,
       executionGenerationId: lane.generation, provider: native.provider,
       providerConnection: lane.connection as ApprovalAuthority["providerConnection"],
-      configurationRevision: entry.runtime_configuration_revision ?? 1 };
+      configurationRevision: configuration.runtime_configuration_revision };
     const requestId = approvalRequestId(lane.agentId, lane.connectionId, native.native.id);
     const requestSha256 = digest(inspected);
     let prior = await this.options.store.readLatestExecutionApproval(requestId);
     if (prior?.decision && !prior.decision.dispatchId && !prior.decision.withdrawnBeforeSend) {
+      // The journal tells the owner's own recorded choice, which stays retryable while a saved edit waits for a restart.
       try { await this.options.store.validateExecutionApprovalAuthority(reference(prior), owned); }
       catch (error) {
         if (error instanceof HostToolRuleRevokedError) {
@@ -551,17 +580,20 @@ export class HostApprovalBroker {
     await assertAuthority();
     assertCurrent();
     return { owned, approval, projection: admittedProjection, sourceMessageId: head.source_message_id,
-      assertCurrent, fileChanges, entry, now, kind: correlated.kind };
+      assertCurrent, fileChanges, entry, now, kind: correlated.kind,
+      savedEditWaiting: configuration.config_revision > configuration.runtime_configuration_revision };
   }
 
   private async prepare(lane: Lane, native: ProviderPermissionRequest) {
     const prepared = await this.prepareCore(lane, native);
     const presentation = this.presentation(prepared.entry, native,
-      native.provider === "claude-code"
+      native.provider === "claude-code" || native.provider === "antigravity"
         || (native.provider === "codex" && native.native.method === "mcpServer/elicitation/request") ? "Run a tool"
         : prepared.kind === "command" ? "Run a command"
         : prepared.kind === "file_change" ? "Change files" : "Grant for this turn", prepared.fileChanges);
-    if (this.options.hostActorId?.()) {
+    // A saved tool rule would outlive the configuration it was chosen under, so none is offered while an
+    // edit waits. A card that already holds a recorded decision keeps the presentation it was made against.
+    if (this.options.hostActorId?.() && (!prepared.savedEditWaiting || prepared.approval.decision)) {
       const scope = await resolveHostToolScope(prepared.entry, native, await this.options.store.readHostToolContext(prepared.owned.workAttemptId)).catch(() => null);
       prepared.assertCurrent();
       if (scope) presentation.alwaysAllow = scope;
@@ -570,7 +602,8 @@ export class HostApprovalBroker {
     const candidate: HostApprovalCandidate = { reference: reference(result.approval), presentation,
       recordedDecision: recordedDecision(result.approval),
       status: now >= result.approval.request.expiresAtMs ? "unavailable" : status(result.approval),
-      detail: now >= result.approval.request.expiresAtMs ? "This approval has expired. No new decision can be sent from this card." : null };
+      detail: now >= result.approval.request.expiresAtMs ? "This approval has expired. No new decision can be sent from this card."
+        : result.savedEditWaiting ? SAVED_EDIT_WAITING : null };
     return { ...result, candidate };
   }
 
@@ -614,8 +647,14 @@ export class HostApprovalBroker {
       decision: value.decision === "allow_always" ? "allow_once" : value.decision,
       projectionSha256: value.projectionSha256,
     }, async (prepared) => {
+      // A retry of a choice already recorded is judged against the digest that choice was made on. The card
+      // may differ from it now (a saved mode changes the tool scope inside the card) while the request does not.
+      const recorded = prepared.approval.decision;
+      const retry = value.decision !== "allow_always" && recorded?.decisionId === value.decisionId
+        && recorded.actorId === value.actorId && recorded.decision === value.decision
+        && recorded.projectionSha256 === value.projectionSha256;
       if (!isDeepStrictEqual(prepared.expected, value.expected)
-        || digest(prepared.presentation) !== value.projectionSha256) {
+        || (!retry && digest(prepared.presentation) !== value.projectionSha256)) {
         throw new Error("The displayed approval request has changed.");
       }
       const fence = (commit: () => Promise<void>) => this.options.fenceCommit(async () => {
@@ -625,6 +664,7 @@ export class HostApprovalBroker {
       const selection = { ...value, decision: value.decision === "allow_always" ? "allow_once" as const : value.decision,
         authority: prepared.approvalAuthority, atMs: this.now() };
       if (value.decision === "allow_always") {
+        if (!prepared.presentation.alwaysAllow) throw new Error("This request has no reusable tool permission.");
         const scope = hostToolScopeSchema.parse(prepared.presentation.alwaysAllow);
         if (this.options.hostActorId?.() !== value.actorId) throw new Error("The permission owner changed.");
         return this.options.store.selectHostToolApproval(selection, { scope, create: true }, fence);

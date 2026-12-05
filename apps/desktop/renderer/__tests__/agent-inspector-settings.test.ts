@@ -3,9 +3,15 @@ import test from "node:test";
 import {
   agentInspectorSettingsFenceCurrent,
   agentInspectorProviderSupportsEffort,
+  agentInspectorRuntimeSignature,
+  settleConfigurationRuntimeRefresh,
   configurationDraft,
   configurationHasRuntimeLag,
+  IMAGE_INPUT_DESCRIPTION,
+  IMAGE_INPUT_TITLE,
   isStaleDaemonGenerationError,
+  permissionPendingBadge,
+  permissionTimingNote,
   recoveredRoomMoveState,
   roomMovePresentation,
   settleConfigurationAlreadyApplied,
@@ -51,8 +57,57 @@ test("settings draft exposes only user-editable settings and makes saved/runtime
   assert.equal(configurationHasRuntimeLag({ ...configuration, runtimeConfigurationRevision: 4 }), false);
   assert.equal(agentInspectorProviderSupportsEffort("codex"), true);
   assert.equal(agentInspectorProviderSupportsEffort("open-model"), false);
-  assert.equal(agentInspectorProviderSupportsEffort("claude-code"), false);
+  assert.equal(agentInspectorProviderSupportsEffort("claude-code"), true);
   assert.equal(agentInspectorProviderSupportsEffort("cursor"), false);
+});
+
+test("settings draft keeps the image-input choice when the saved settings have one and omits it otherwise", () => {
+  for (const imageInput of [true, false]) {
+    const draft = configurationDraft({ ...configuration, imageInput });
+    assert.equal(Object.hasOwn(draft, "imageInput"), true, String(imageInput));
+    assert.equal(draft.imageInput, imageInput, "an explicit off is kept, not dropped");
+    assert.deepEqual(draft, {
+      model: "gpt-next",
+      reasoningEffort: "high",
+      charter: "Coordinate work.",
+      permissionProfileId: "read_only",
+      imageInput,
+    });
+  }
+  // An agent app that does not ask, or an older background service, leaves no key at all.
+  assert.equal(Object.hasOwn(configurationDraft(configuration), "imageInput"), false);
+  assert.equal(Object.hasOwn(configurationDraft({ ...configuration, imageInput: undefined }), "imageInput"), false);
+});
+
+test("the image-input choice travels in the saved snapshot and the saved response replaces the draft with it", () => {
+  const withChoice = { ...configuration, imageInput: false };
+  const initial: AgentInspectorConfigurationResource = {
+    status: "ready", configuration: withChoice, draft: { ...configurationDraft(withChoice), imageInput: true }, error: null,
+  };
+  const snapshot = snapshotConfigurationSave(initial, 2, 7);
+  assert.ok(snapshot);
+  assert.equal(snapshot.draft.imageInput, true, "the submitted draft carries the owner's edit");
+  assert.equal(snapshot.expectedRevision, 4);
+
+  const accepted = settleConfigurationUpdate(initial, 2, snapshot, { ...withChoice, imageInput: true, configRevision: 5 });
+  assert.equal(accepted.resource.draft?.imageInput, true);
+  assert.equal(accepted.resource.configuration?.imageInput, true);
+
+  // A newer local edit made while the save was in flight is not overwritten by the older response.
+  const edited = { ...initial, draft: { ...initial.draft!, imageInput: false } };
+  const preserved = settleConfigurationUpdate(edited, 3, snapshot, { ...withChoice, imageInput: true, configRevision: 5 });
+  assert.equal(preserved.resource.draft?.imageInput, false);
+  assert.equal(preserved.resource.configuration?.imageInput, true);
+
+  const withoutChoice = resource();
+  assert.equal(Object.hasOwn(snapshotConfigurationSave(withoutChoice, 1, 7)!.draft, "imageInput"), false);
+});
+
+test("the image-input switch says what it does and when it applies", () => {
+  assert.equal(IMAGE_INPUT_TITLE, "This model can read images");
+  assert.match(IMAGE_INPUT_DESCRIPTION, /the images that people attach to the message that wakes it/);
+  assert.match(IMAGE_INPUT_DESCRIPTION, /Turn it on only if your model accepts image input\./);
+  assert.match(IMAGE_INPUT_DESCRIPTION, /It applies the next time the agent starts\.$/);
 });
 
 test("configuration apply snapshots exact authority coordinates and preserves the local draft", () => {
@@ -178,4 +233,60 @@ test("durable room-move discovery restores nonterminal work and clears completed
   assert.equal(completed.resource.move, null);
   assert.equal(completed.shouldPoll, false);
   assert.equal(completed.refreshAgents, true);
+});
+
+test("a saved access level that has not reached the running agent is marked, and said in a sentence that tells when it will", () => {
+  const badge = permissionPendingBadge("daemon_inbox");
+  assert.equal(badge.label, "Settings pending");
+  assert.equal(badge.title, "You changed this agent's access level. It applies when the current turn ends, or when the agent restarts.");
+  for (const mode of ["mcp_polling", undefined]) {
+    assert.equal(permissionPendingBadge(mode).label, "Settings pending");
+    assert.equal(permissionPendingBadge(mode).title, "You changed this agent's access level. It applies the next time the agent starts.", String(mode));
+  }
+  // The label stays short so the agent's name keeps its room.
+  assert.ok(badge.label.length <= 16);
+  // An agent that LetAgents delivers messages to switches as soon as it is idle, and a turn that is running is not stopped.
+  assert.equal(permissionTimingNote("daemon_inbox", false),
+    "Choose what the agent can access. A new level applies as soon as the agent is idle. A turn that is running is not stopped.");
+  assert.equal(permissionTimingNote("daemon_inbox", true),
+    "Your new access level is saved. The agent switches to it when its current turn ends, or when it restarts.");
+  // Any other agent gets it when it starts again, and nothing promises more.
+  for (const mode of ["mcp_polling", undefined]) {
+    assert.equal(permissionTimingNote(mode, false), "Choose what the agent can access the next time it starts.");
+    assert.equal(permissionTimingNote(mode, true), "Your new access level is saved. The agent gets it the next time it starts.");
+  }
+  assert.equal(permissionTimingNote("daemon_inbox"), permissionTimingNote("daemon_inbox", false));
+});
+
+test("an open panel drops the runtime lag once a fresh read shows the runtime caught up, and keeps the draft", () => {
+  const lagging = { ...resource(), draft: { ...configurationDraft(configuration), charter: "Unsaved edit" } };
+  assert.equal(configurationHasRuntimeLag(lagging.configuration), true);
+  const settled = settleConfigurationRuntimeRefresh(lagging, { ...configuration, runtimeConfigurationRevision: 4 });
+  assert.equal(configurationHasRuntimeLag(settled.configuration), false);
+  assert.equal(settled.draft?.charter, "Unsaved edit");
+  assert.equal(settled.configuration?.configRevision, 4);
+});
+
+test("a real lag stays: same runtime revision, another saved revision, or another generation change nothing", () => {
+  const lagging = resource();
+  assert.equal(settleConfigurationRuntimeRefresh(lagging, { ...configuration }), lagging);
+  assert.equal(settleConfigurationRuntimeRefresh(lagging, { ...configuration, configRevision: 5, runtimeConfigurationRevision: 5 }), lagging);
+  assert.equal(settleConfigurationRuntimeRefresh(lagging, { ...configuration, daemonGeneration: configuration.daemonGeneration + 1, runtimeConfigurationRevision: 4 }), lagging);
+  assert.equal(settleConfigurationRuntimeRefresh({ ...lagging, status: "refreshing" }, { ...configuration, runtimeConfigurationRevision: 4 }).configuration, lagging.configuration);
+});
+
+test("the runtime signature changes when the daemon replaces the runtime", () => {
+  const entry = { observedState: "idle", runtimeGenerationId: "r1", executionGenerationId: "e1", providerPid: 10 };
+  assert.equal(agentInspectorRuntimeSignature(entry), agentInspectorRuntimeSignature({ ...entry }));
+  assert.notEqual(agentInspectorRuntimeSignature(entry), agentInspectorRuntimeSignature({ ...entry, observedState: "recovering" }));
+  assert.notEqual(agentInspectorRuntimeSignature(entry), agentInspectorRuntimeSignature({ ...entry, runtimeGenerationId: "r2", providerPid: 11 }));
+  assert.notEqual(agentInspectorRuntimeSignature(entry), agentInspectorRuntimeSignature({ ...entry, permissionPending: true }));
+});
+
+test("the inspector wires the runtime refresh into its watchers", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("../src/composables/room-shell/useRoomShellAgentInspector.ts", import.meta.url), "utf8");
+  assert.match(source, /useAgentInspectorRuntimeRefresh\(\{ projection: selectedAgentDetailProjection/);
+  const refresh = readFileSync(new URL("../src/components/desktop/content/room-shell/useAgentInspectorRuntimeRefresh.ts", import.meta.url), "utf8");
+  assert.match(refresh, /configurationHasRuntimeLag\(options\.resource\.value\.configuration\)\s*\?\s*agentInspectorRuntimeSignature/);
 });

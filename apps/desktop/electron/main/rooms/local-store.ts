@@ -27,6 +27,11 @@ import {
   validateLocalRoomArtifactInputs,
 } from "./artifacts/local-store.js";
 import { mapDesktopGitRoomPayload } from "./git-room.js";
+import { isDeviceLocalRoomId, isFolderDerivedLocalRoomId } from "../../../../../shared/local-room-identity.mjs";
+import { isServerListPending, isServerListedRoom, waitForFirstServerList } from "./server-listed-rooms.js";
+import { findProjectBinding } from "../../project-bindings.js";
+import { listProjectBindings } from "../project-bindings-store.js";
+import { withStatementCache } from "./prepared-statements.js";
 import {
   addColumnIfMissing,
   beginImmediate,
@@ -117,9 +122,10 @@ const localReviewLeaseActiveStatuses = new Set(["in_review", "blocked"]);
 let schemaInitialized = false;
 
 async function getDb(): Promise<SqliteDatabase> {
-  await mkdir(localFilesPath, { recursive: true });
   const database = await getLocalChatDatabase();
   if (!schemaInitialized) {
+    // Only needed once per process; every later call used to repeat this syscall.
+    await mkdir(localFilesPath, { recursive: true });
     database.exec(`
       CREATE TABLE IF NOT EXISTS local_rooms (
         room_id TEXT PRIMARY KEY,
@@ -168,6 +174,15 @@ async function getDb(): Promise<SqliteDatabase> {
       );
       CREATE INDEX IF NOT EXISTS local_tasks_room_status_idx
         ON local_tasks (room_id, status, updated_at);
+      CREATE TABLE IF NOT EXISTS local_deleted_rooms (room_id TEXT PRIMARY KEY NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS local_rooms_deleted_replay BEFORE INSERT ON local_rooms
+      WHEN EXISTS(SELECT 1 FROM local_deleted_rooms WHERE room_id=NEW.room_id)
+      BEGIN SELECT RAISE(ABORT, 'This room was permanently deleted.'); END;
+      CREATE TABLE IF NOT EXISTS local_deleted_task_keys (room_id TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY(room_id,key));
+      CREATE TRIGGER IF NOT EXISTS local_tasks_deleted_replay BEFORE INSERT ON local_tasks
+      WHEN EXISTS(SELECT 1 FROM local_deleted_rooms WHERE room_id=NEW.room_id)
+        OR EXISTS(SELECT 1 FROM local_deleted_task_keys WHERE room_id=NEW.room_id AND (key=NEW.sync_key OR key='cloud:' || NEW.synced_cloud_id))
+      BEGIN SELECT RAISE(ABORT, 'This task or room was permanently deleted.'); END;
       CREATE UNIQUE INDEX IF NOT EXISTS local_tasks_sync_key_idx
         ON local_tasks (room_id, sync_key)
         WHERE sync_key IS NOT NULL;
@@ -192,7 +207,7 @@ async function getDb(): Promise<SqliteDatabase> {
     ensureLocalTaskRevisionSchema(database);
     schemaInitialized = true;
   }
-  return database;
+  return withStatementCache(database);
 }
 
 export { getDb as getLocalTaskDatabase };
@@ -298,7 +313,7 @@ export function isLocalGitRoomIdentifier(identifier: string | null | undefined):
   return /^git-room:local:/i.test(identifier?.trim() || "");
 }
 
-function isLocalOnlyRoomIdentifier(identifier: string | null | undefined): boolean {
+export function isLocalOnlyRoomIdentifier(identifier: string | null | undefined): boolean {
   const value = identifier?.trim() || "";
   return /^local[_-]/i.test(value) || isLocalGitRoomIdentifier(value);
 }
@@ -498,6 +513,51 @@ export async function archiveLocalRoom(
   return setLocalRoomArchived(roomIdentifier, true);
 }
 
+/**
+ * A stub is a local record the app made by itself when it opened a server room
+ * whose id looks local: its name is its id, and it has no messages, no tasks,
+ * no git room and no project folder binding.
+ */
+async function isStubLocalRoom(room: DesktopLocalRoomInfo): Promise<boolean> {
+  if (room.displayName !== room.roomIdentifier || room.gitRoom || room.cloudRoomIdentifier) return false;
+  const database = await getDb();
+  for (const table of ["local_chat_messages", "local_tasks"]) {
+    try {
+      if (database.prepare(`SELECT 1 FROM ${table} WHERE room_id = ? LIMIT 1`).get(room.roomIdentifier)) return false;
+    } catch {
+      // The table is created on first use; a missing table holds nothing.
+    }
+  }
+  return !findProjectBinding(await listProjectBindings(), { roomIdentifier: room.roomIdentifier });
+}
+
+/**
+ * Whether this device holds a real local record with exactly this id (archived
+ * counts). A stub does not count. The one place main and the account list ask.
+ */
+export async function localRecordBlocksCloud(roomIdentifier: string): Promise<boolean> {
+  const record = await getLocalRoomIncludingArchived(roomIdentifier);
+  return Boolean(record) && !await isStubLocalRoom(record!);
+}
+
+/**
+ * A folder-derived id with no real local record while the signed-in account's
+ * first server list has not answered: it cannot be decided yet, so the read
+ * path must not create a local record for it.
+ */
+export async function folderRoomAwaitsServerList(roomIdentifier: string): Promise<boolean> {
+  const id = roomIdentifier.trim();
+  return isFolderDerivedLocalRoomId(id) && !isServerListedRoom(id)
+    && await isServerListPending() && !await localRecordBlocksCloud(id);
+}
+
+/** Every local room id this device holds, archived included. */
+export async function listLocalRoomIdentifiers(): Promise<Set<string>> {
+  const database = await getDb();
+  const rows = database.prepare("SELECT room_id FROM local_rooms").all() as { room_id: string }[];
+  return new Set(rows.map((row) => row.room_id));
+}
+
 export async function getLocalRoomIncludingArchived(
   roomIdentifier: string,
 ): Promise<DesktopLocalRoomInfo | null> {
@@ -611,11 +671,24 @@ export async function resolveLocalAwareRoomStorageMode(
 ): Promise<DesktopRoomStorageState> {
   const resolved = await resolveRoomStorageMode(roomIdentifier);
   const trimmedRoomIdentifier = resolved.roomIdentifier?.trim() || "";
-  const localRoom = trimmedRoomIdentifier
+  const foundLocalRoom = trimmedRoomIdentifier
     ? await getLocalRoom(trimmedRoomIdentifier)
       || await getLocalRoomByCloudRoom(trimmedRoomIdentifier)
     : null;
-  const localIdentifier = isLocalOnlyRoomIdentifier(trimmedRoomIdentifier);
+  // A folder-derived `local-<slug>-<hex>` id is cloud only when the server
+  // listed it for this account AND this device holds no local record with that
+  // exact id (archived counts). Anything else stays local, with no network call.
+  // A real local record means local, whatever the list says, and nothing waits.
+  // Otherwise the first read after a start waits once for the server's first
+  // list, so it does not decide "local" (and store a record) for a room the
+  // server owns.
+  const folderDerived = isFolderDerivedLocalRoomId(trimmedRoomIdentifier);
+  const blockedByRecord = folderDerived && await localRecordBlocksCloud(trimmedRoomIdentifier);
+  if (folderDerived && !blockedByRecord) await waitForFirstServerList();
+  const cloudProven = folderDerived && !blockedByRecord && isServerListedRoom(trimmedRoomIdentifier);
+  const localIdentifier = isDeviceLocalRoomId(trimmedRoomIdentifier, cloudProven);
+  // A stub record of a server room is ignored: it is not the room's local home.
+  const localRoom = cloudProven && foundLocalRoom?.roomIdentifier === trimmedRoomIdentifier ? null : foundLocalRoom;
   const localOnlyRoom = Boolean(localRoom && !localRoom.cloudRoomIdentifier);
   const requestedIdentifier = resolved.roomIdentifier;
   const requestedLocalRoom = Boolean(
@@ -1074,6 +1147,7 @@ export async function importLocalTasks(
   beginImmediate(database);
   try {
     for (const task of tasks) {
+      if (database.prepare("SELECT 1 FROM local_deleted_task_keys WHERE room_id=? AND key=?").get(roomId, `cloud:${task.id}`)) continue;
       database
         .prepare(`
           INSERT INTO local_tasks (
@@ -1133,16 +1207,32 @@ export async function importLocalTasks(
 export async function linkLocalRoomToCloud(input: {
   roomIdentifier: string;
   cloudRoomIdentifier: string;
+  gitRoom?: DesktopGitRoomInfo;
 }): Promise<void> {
   const database = await getDb();
   const now = new Date().toISOString();
-  database
-    .prepare(`
+  beginImmediate(database);
+  try {
+    const room = database.prepare("SELECT cloud_room_id FROM local_rooms WHERE room_id = ?").get(input.roomIdentifier) as { cloud_room_id: string | null } | undefined;
+    if (!room) throw new Error("The local room no longer exists.");
+    if (room.cloud_room_id && room.cloud_room_id !== input.cloudRoomIdentifier) {
+      throw new Error("This local history is already linked to a different cloud room.");
+    }
+    const other = database.prepare("SELECT room_id FROM local_rooms WHERE room_id != ? AND (room_id = ? OR cloud_room_id = ?) LIMIT 1")
+      .get(input.roomIdentifier, input.cloudRoomIdentifier, input.cloudRoomIdentifier);
+    if (other) throw new Error("This cloud room already has separate local history on this device. Your histories have been kept separate.");
+    database.prepare(`
       UPDATE local_rooms
-      SET cloud_room_id = ?, published_at = COALESCE(published_at, ?), updated_at = ?
+      SET cloud_room_id = ?, published_at = COALESCE(published_at, ?), updated_at = ?,
+          git_room_json = COALESCE(?, git_room_json)
       WHERE room_id = ?
     `)
-    .run(input.cloudRoomIdentifier, now, now, input.roomIdentifier);
+      .run(input.cloudRoomIdentifier, now, now, input.gitRoom ? JSON.stringify(input.gitRoom) : null, input.roomIdentifier);
+    database.exec("COMMIT");
+  } catch (error) {
+    rollback(database);
+    throw error;
+  }
 }
 
 export async function claimLocalTasksForPublish(
@@ -1250,4 +1340,65 @@ function touchLocalRoom(
   database
     .prepare("UPDATE local_rooms SET updated_at = ? WHERE room_id = ?")
     .run(timestamp, roomId);
+}
+
+
+export async function deleteLocalTask(roomId: string, taskId: string, validateOnly = false): Promise<void> {
+  if (!isLocalBoardOwner()) return requestDesktopBoardMutation("deleteLocalTask", [roomId, taskId, validateOnly]);
+  const database = await getDb();
+  beginImmediate(database);
+  try {
+    const task = database.prepare("SELECT * FROM local_tasks WHERE room_id=? AND task_id=?").get(roomId, taskId);
+    if (!task) throw new Error("Task not found.");
+    if (["assigned", "in_progress", "in_review", "blocked"].includes(String(task.status)) || task.review_lease_id) throw new Error("Cancel the task and release its review before deleting it.");
+    if (task.sync_started_at && Date.parse(String(task.sync_started_at)) > Date.now() - 5 * 60 * 1000) throw new Error("Wait for this task to finish publishing before deleting it.");
+    if (readLocalWorkLeases(database, roomId, taskId).length) throw new Error("Release this task's work lease before deleting it.");
+    if (!validateOnly) {
+      if (database.prepare("SELECT 1 FROM sqlite_master WHERE name='local_board_planning'").get()) {
+        const planning = database.prepare("SELECT document FROM local_board_planning WHERE room_id=?").get(roomId);
+        if (planning) {
+          const document = JSON.parse(String(planning.document));
+          if (document.tasks?.[taskId]) {
+            delete document.tasks[taskId];
+            database.prepare("UPDATE local_board_planning SET document=?,revision=revision+1 WHERE room_id=?").run(JSON.stringify(document), roomId);
+          }
+        }
+      }
+      for (const key of [task.sync_key, task.synced_cloud_id ? `cloud:${task.synced_cloud_id}` : null]) {
+        if (key) database.prepare("INSERT OR IGNORE INTO local_deleted_task_keys(room_id,key) VALUES (?,?)").run(roomId, key);
+      }
+      database.prepare("DELETE FROM local_tasks WHERE room_id=? AND task_id=?").run(roomId, taskId);
+      if (database.prepare("SELECT 1 FROM sqlite_master WHERE name='local_room_artifact_tasks'").get()) database.prepare("DELETE FROM local_room_artifact_tasks WHERE room_id=? AND task_id=?").run(roomId, taskId);
+    }
+    database.exec("COMMIT");
+  } catch (error) { rollback(database); throw error; }
+}
+
+export async function getLocalTaskIdForCloudTask(roomId: string, cloudId: string): Promise<string | null> {
+  const database = await getDb();
+  const row = database.prepare("SELECT task_id FROM local_tasks WHERE room_id=? AND synced_cloud_id=?").get(roomId, cloudId);
+  return row ? String(row.task_id) : null;
+}
+
+export async function rememberDeletedCloudTask(roomId: string, cloudId: string): Promise<void> {
+  const database = await getDb();
+  database.prepare("INSERT OR IGNORE INTO local_deleted_task_keys(room_id,key) VALUES (?,?)").run(roomId, `cloud:${cloudId}`);
+}
+
+export async function deleteLocalRoomRecord(roomId: string): Promise<void> {
+  if (!isLocalBoardOwner()) return requestDesktopBoardMutation("deleteLocalRoomRecord", [roomId]);
+  const database = await getDb();
+  beginImmediate(database);
+  try {
+    database.prepare("INSERT OR IGNORE INTO local_deleted_rooms(room_id) VALUES (?)").run(roomId);
+    const exists = (table: string) => database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+    if (exists("local_supervisor_sessions")) database.prepare("DELETE FROM local_supervisor_sessions WHERE grant_id IN (SELECT grant_id FROM local_supervisor_grants WHERE room_id=?)").run(roomId);
+    if (exists("local_supervisor_work_review_pages")) database.prepare("DELETE FROM local_supervisor_work_review_pages WHERE attempt_id IN (SELECT attempt_id FROM local_supervisor_work WHERE room_id=?)").run(roomId);
+    for (const table of ["local_supervisor_work", "local_supervisor_grants", "local_supervisor_message_routes",
+      "local_room_knowledge_outbox", "local_room_knowledge_request_outbox", "local_room_knowledge", "local_room_knowledge_revisions",
+      "local_board_planning", "local_room_artifact_tasks", "local_room_artifacts", "local_tasks", "local_rooms"]) {
+      if (database.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(table)) database.prepare(`DELETE FROM ${table} WHERE room_id=?`).run(roomId);
+    }
+    database.exec("COMMIT");
+  } catch (error) { rollback(database); throw error; }
 }

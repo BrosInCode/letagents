@@ -15,10 +15,12 @@ import { RenterTriggerRuntime } from "../../rental/renter-trigger.js";
 import { runDesktopAgentProviderPreflight } from "../agents/providers.js";
 import { getOrCreateDesktopHostId } from "../agents/state.js";
 import { readStoredAuth } from "../auth.js";
-import { apiUrl } from "../paths.js";
+import { DESKTOP_USER_AGENT } from "../client-identity.js";
+import { apiUrl } from "#provider-runtime/paths.js";
 import { emitRoomStreamEvent, getActiveRoomIdentifier } from "../room-stream.js";
 import { supervisorDaemonClient } from "../supervisor-daemon.js";
 import { emitToMainWindow } from "../window.js";
+import { supervisedAgentsSupported } from "../platform-capabilities.js";
 
 export function registerDesktopRentalDomainIpcHandlers(targetIpcMain: IpcMain): () => void {
   const renterTriggerRuntime = new RenterTriggerRuntime({
@@ -32,6 +34,7 @@ export function registerDesktopRentalDomainIpcHandlers(targetIpcMain: IpcMain): 
   // successful listing, session, or launch when the server is unavailable.
   const rentalApiClient = new RentalApiClient({
     apiBaseUrl: apiUrl,
+    userAgent: DESKTOP_USER_AGENT,
     async getAuthToken() {
       try {
         const stored = await readStoredAuth();
@@ -63,7 +66,11 @@ export function registerDesktopRentalDomainIpcHandlers(targetIpcMain: IpcMain): 
       else await rentalProviderEventPoller.stop();
     },
   );
+  // Lending and renting agents run them under the supervisor. Where agents are
+  // unsupported, every rental channel answers the existing { enabled: false }.
+  const rentalSupported = supervisedAgentsSupported();
   registerDesktopRentalIpcHandlers(targetIpcMain, {
+    enabled: rentalSupported ? undefined : false,
     renterTriggerRuntime,
     apiClient: rentalApiClient,
     launchCoordinator: rentalLaunchCoordinator,
@@ -71,7 +78,7 @@ export function registerDesktopRentalDomainIpcHandlers(targetIpcMain: IpcMain): 
   });
   let started = false;
   return () => {
-    if (started) return;
+    if (started || !rentalSupported) return;
     started = true;
     void rentalLaunchCoordinator.recover().catch((error) => {
       console.warn(`Rental launch recovery unavailable: ${error instanceof Error ? error.message : String(error)}`);

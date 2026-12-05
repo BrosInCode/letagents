@@ -7,6 +7,9 @@ import {
   applySidebarRoomOrder,
   isSidebarRoomReorderEnabled,
   orderedSidebarChildRooms,
+  promoteSidebarChildRoom,
+  promoteSidebarProject,
+  replaceSidebarProjectId,
   readStoredSidebarRoomOrder,
   rememberSidebarRoomOrder,
   reorderSidebarChildRooms,
@@ -48,6 +51,40 @@ function project(
 }
 
 describe("sidebar room order", () => {
+  it("keeps a published local project in its existing position and deduplicates its hosted entry", () => {
+    const order: SidebarRoomOrder = {
+      pinnedParentIds: ["pin"], roomParentIds: ["other", "local", "later", "hosted"],
+      childIdsByProject: { local: ["one"], hosted: ["two"], other: ["untouched"] },
+    };
+    const next = replaceSidebarProjectId(order, "local", "hosted");
+    assert.deepEqual(next, { pinnedParentIds: ["pin"], roomParentIds: ["other", "hosted", "local", "later"],
+      childIdsByProject: { local: ["one"], hosted: ["one", "two"], other: ["untouched"] } });
+    assert.deepEqual(applySidebarRoomOrder([project("hosted"), project("later"), project("other")], next)
+      .map((entry) => entry.id), ["other", "hosted", "later"]);
+    assert.deepEqual(applySidebarRoomOrder([project("hosted"), project("later"), project("local", { branches: ["one"] }), project("other")], next)
+      .map((entry) => entry.id), ["other", "hosted", "local", "later"]);
+    assert.deepEqual(replaceSidebarProjectId(next, "local", "hosted"), next);
+    assert.deepEqual(replaceSidebarProjectId({ ...order, pinnedParentIds: ["before", "local", "after"], roomParentIds: [] },
+      "local", "hosted").pinnedParentIds, ["before", "hosted", "local", "after"]);
+    assert.deepEqual(order.roomParentIds, ["other", "local", "later", "hosted"]);
+  });
+  it("promotes an explicit project open above saved manual order without changing pins or child order", () => {
+    const projects = [project("new"), project("a", { focuses: ["a1", "a2"] }), project("b"),
+      project("pin-a", { pinned: true }), project("pin-b", { pinned: true })];
+    const order: SidebarRoomOrder = { pinnedParentIds: ["pin-b", "pin-a"], roomParentIds: ["b", "a"],
+      childIdsByProject: { a: ["a2", "a1"] } };
+    const promoted = promoteSidebarProject(projects, order, "new")!;
+    assert.deepEqual(promoted.roomParentIds, ["new", "b", "a"]);
+    assert.deepEqual(promoted.pinnedParentIds, order.pinnedParentIds);
+    assert.deepEqual(promoted.childIdsByProject, order.childIdsByProject);
+    assert.deepEqual(promoteSidebarProject(projects, promoted, "new"), promoted);
+    assert.deepEqual(promoteSidebarProject(projects, promoted, "a")?.roomParentIds, ["a", "new", "b"]);
+    assert.deepEqual(promoteSidebarProject(projects, promoted, "pin-a")?.pinnedParentIds, ["pin-a", "pin-b"]);
+    assert.deepEqual(promoteSidebarProject(projects, promoted, "pin-a")?.roomParentIds, promoted.roomParentIds);
+    assert.equal(promoteSidebarProject(projects, promoted, "missing"), null);
+    // Merely receiving a room still honors manual ordering; promotion is explicit.
+    assert.deepEqual(applySidebarRoomOrder(projects, order).map((entry) => entry.id), ["pin-b", "pin-a", "b", "a", "new"]);
+  });
   it("reads only valid persisted room ids and tolerates broken storage", () => {
     const parsed = readStoredSidebarRoomOrder({
       getItem: () => JSON.stringify({
@@ -134,6 +171,46 @@ describe("sidebar room order", () => {
     }), null);
   });
 
+  it("puts a focus room made from the sidebar first under its main room, before the list holds it", () => {
+    const projects = applySidebarRoomOrder([
+      project("repo", { branches: ["branch-a"], focuses: ["focus-a", "focus-b"] }),
+      project("other", { focuses: ["focus-x"] }),
+    ], {
+      pinnedParentIds: [],
+      roomParentIds: [],
+      childIdsByProject: { repo: ["focus-b", "branch-a"], other: ["focus-x"] },
+    });
+    const order: SidebarRoomOrder = {
+      pinnedParentIds: [],
+      roomParentIds: ["repo", "other"],
+      childIdsByProject: { repo: ["focus-b", "branch-a"], other: ["focus-x"] },
+    };
+
+    const next = promoteSidebarChildRoom(projects, order, "repo", ["room:focus:focus_9", "room:focus:focus_9", ""]);
+    assert.deepEqual(next?.childIdsByProject, {
+      repo: ["room:focus:focus_9", "focus-b", "branch-a", "focus-a"],
+      other: ["focus-x"],
+    });
+    assert.deepEqual(next?.roomParentIds, ["repo", "other"], "the main rooms keep their order");
+
+    // Once the room list holds it, it is the first child row.
+    const listed = applySidebarRoomOrder([
+      project("repo", { branches: ["branch-a"], focuses: ["focus-a", "focus-b", "room:focus:focus_9"] }),
+    ], next!);
+    assert.deepEqual(orderedSidebarChildRooms(listed[0]).map((entry) => entry.id), [
+      "room:focus:focus_9", "focus-b", "branch-a", "focus-a",
+    ]);
+    // A preview of three still shows it.
+    assert.equal(previewSidebarProjectRooms({
+      rooms: orderedSidebarChildRooms(listed[0]),
+      activeEntryId: "none",
+      expanded: false,
+    })[0]?.id, "room:focus:focus_9");
+
+    assert.equal(promoteSidebarChildRoom(projects, order, "missing", ["room:focus:focus_9"]), null);
+    assert.equal(promoteSidebarChildRoom(projects, order, "repo", []), null);
+  });
+
   it("reorders subrooms inside one parent and rejects cross-parent moves", () => {
     const projects = [
       project("room-a", { branches: ["branch-a"], focuses: ["focus-a", "focus-b"] }),
@@ -162,7 +239,7 @@ describe("sidebar room order", () => {
       activeEntryId: "parent-room",
       expanded: false,
     });
-    assert.equal(visibleChildren.length, 8);
+    assert.equal(visibleChildren.length, 3);
     const lastVisible = visibleChildren.at(-1);
     assert.ok(lastVisible);
 
@@ -176,7 +253,7 @@ describe("sidebar room order", () => {
       lastVisible.id,
       -1,
     ), {
-      target: visibleChildren[6],
+      target: visibleChildren[1],
       placement: "before",
     });
   });

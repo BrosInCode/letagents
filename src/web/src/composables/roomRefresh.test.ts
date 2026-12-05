@@ -4,6 +4,8 @@ import test from 'node:test'
 import { createRoomRefreshController } from './room/refresh.js'
 import {
   activityLoading,
+  githubEvents,
+  githubEventsHasMore,
   resetRoomState,
   messages,
   room,
@@ -387,4 +389,112 @@ test('full-state gap repair can exclude the overlapping latest-message read', as
     false,
     'the stream generation owns the one bounded after-cursor message repair',
   )
+})
+
+
+test('Activity snapshot repair preserves incoming stream events and fences room changes', async (t) => {
+  resetRoomState({activityHistoryLoading:false, githubEventsLoading:false, connectionState:'idle'})
+  const controller = createRoomRefreshController({refreshParticipants:async()=>{},refreshPresence:async()=>{}})
+  const originalFetch = globalThis.fetch
+  let release!: () => void
+  let gate = new Promise<void>(resolve => {release=resolve})
+  globalThis.fetch = (async () => {await gate; return new Response(JSON.stringify({events:[{id:'snapshot',created_at:'2026-10-11T10:00:00Z'}],has_more:true}),{status:200,headers:{'Content-Type':'application/json'}})}) as typeof fetch
+  t.after(()=>{globalThis.fetch=originalFetch;resetRoomState({activityHistoryLoading:false,githubEventsLoading:false,connectionState:'idle'})})
+  room.value={identifier:'github.com/owner/repo',name:'github.com/owner/repo',projectId:'repo',kind:'main'} as never
+  const pending=controller.refreshRoomGitHubEvents()
+  githubEvents.value=[{id:'live',created_at:'2026-10-11T10:01:00Z'}] as never
+  release(); await pending
+  assert.deepEqual(githubEvents.value.map(event=>event.id),['snapshot','live'])
+  assert.equal(githubEventsHasMore.value,true)
+  gate=new Promise<void>(resolve=>{release=resolve})
+  const retired=controller.refreshRoomGitHubEvents()
+  room.value={identifier:'github.com/other/room',projectId:'other',kind:'main'} as never
+  githubEvents.value=[{id:'other-room'}] as never
+  release(); await retired
+  assert.deepEqual(githubEvents.value.map(event=>event.id),['other-room'])
+})
+
+test('Activity catchup and pagination keep unread identities and reject retired account/session responses', async (t) => {
+  const { activityUnread } = await import('../../../../shared/ui/activity/unread')
+  resetRoomState({ activityHistoryLoading: false, githubEventsLoading: false, connectionState: 'idle' })
+  const identifier = 'github.com/owner/repo'
+  const setRoom = () => { room.value = { identifier, name: identifier, projectId: 'repo', kind: 'main' } as never }
+  setRoom()
+  activityUnread.setScope('viewer-a')
+  const controller = createRoomRefreshController({ refreshParticipants: async () => {}, refreshPresence: async () => {} })
+  const originalFetch = globalThis.fetch
+  let release!: () => void
+  let gate = Promise.resolve()
+  let ids = ['history']
+  globalThis.fetch = (async () => {
+    const responseIds = [...ids]
+    await gate
+    return new Response(JSON.stringify({ events: responseIds.map(id => ({ id, created_at: '2026-10-01T00:00:00Z' })), has_more: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }) as typeof fetch
+  t.after(() => {
+    globalThis.fetch = originalFetch
+    activityUnread.setScope(null)
+    resetRoomState({ activityHistoryLoading: false, githubEventsLoading: false, connectionState: 'idle' })
+  })
+  gate = new Promise<void>(resolve => { release = resolve })
+  const initial = controller.refreshRoomGitHubEvents()
+  activityUnread.receive(identifier, ['during-load'])
+  release(); await initial
+  assert.equal(activityUnread.count(identifier), 1)
+  ids = ['history', 'during-load', 'catchup-a', 'catchup-b']
+  await controller.refreshRoomGitHubEvents()
+  assert.equal(activityUnread.count(identifier), 3)
+  ids = ['older-a', 'older-b']
+  await controller.loadOlderGitHubEvents()
+  assert.equal(activityUnread.count(identifier), 3, 'historical pagination is never new activity')
+  gate = new Promise<void>(resolve => { release = resolve })
+  ids = ['retired-account']
+  const retired = controller.refreshRoomGitHubEvents()
+  activityUnread.setScope('viewer-b')
+  githubEvents.value = []
+  release(); await retired
+  assert.deepEqual(githubEvents.value, [])
+  assert.equal(activityUnread.count(identifier), 0)
+  resetRoomState({ activityHistoryLoading: false, githubEventsLoading: false, connectionState: 'idle' }); setRoom()
+  gate = new Promise<void>(resolve => { release = resolve })
+  const oldSession = controller.refreshRoomGitHubEvents()
+  resetRoomState({ activityHistoryLoading: false, githubEventsLoading: false, connectionState: 'idle' }); setRoom()
+  release(); await oldSession
+  assert.deepEqual(githubEvents.value, [], 'leaving and returning to the same room does not accept retired responses')
+})
+
+
+test('deletion gap with no new messages replaces the loaded window', async (t) => {
+  resetRoomState({ activityHistoryLoading: false, githubEventsLoading: false, connectionState: 'connecting' })
+  room.value = { identifier: 'delete_gap', kind: 'main' } as never
+  messages.value = [{ id: 'msg_1', sender: 'human', source: 'browser', text: 'deleted', timestamp: new Date().toISOString() }]
+  const controller = createRoomRefreshController({ refreshParticipants: async () => {}, refreshPresence: async () => {} })
+  const original = globalThis.fetch
+  const requests: string[] = []
+  globalThis.fetch = (async (input: any) => {
+    requests.push(String(input))
+    return new Response(JSON.stringify({ messages: [], has_more: false, has_older: false }), { headers: { 'Content-Type': 'application/json' } })
+  }) as typeof fetch
+  t.after(() => { globalThis.fetch = original; resetRoomState({ activityHistoryLoading: false, githubEventsLoading: false, connectionState: 'idle' }) })
+  assert.equal((await controller.refreshRoomMessages('msg_1', true)).success, true)
+  assert.deepEqual(messages.value, [])
+  assert.equal(requests.length, 2)
+})
+
+
+test('authoritative deletion refresh preserves a successful send arriving during its read', async (t) => {
+  resetRoomState({ activityHistoryLoading: false, githubEventsLoading: false, connectionState: 'connecting' })
+  room.value = { identifier: 'delete_race', kind: 'main' } as never
+  messages.value = [{ id: 'msg_1', sender: 'human', source: 'browser', text: 'deleted', timestamp: new Date().toISOString() }]
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const original = globalThis.fetch
+  globalThis.fetch = (async () => { await gate; return new Response(JSON.stringify({ messages: [], has_older: false }), { headers: { 'Content-Type': 'application/json' } }) }) as typeof fetch
+  t.after(() => { globalThis.fetch = original; resetRoomState({ activityHistoryLoading: false, githubEventsLoading: false, connectionState: 'idle' }) })
+  const controller = createRoomRefreshController({ refreshParticipants: async () => {}, refreshPresence: async () => {} })
+  const refresh = controller.refreshRoomMessages(null, true)
+  messages.value.push({ id: 'msg_2', sender: 'human', source: 'browser', text: 'new send', timestamp: new Date().toISOString() })
+  release()
+  assert.equal((await refresh).success, true)
+  assert.deepEqual(messages.value.map(message => message.id), ['msg_2'])
 })

@@ -4,21 +4,34 @@ import {
 } from "../../local-state/storage.js";
 import type { StoredMcpWorker, StoredAgentSessionState } from "../../local-state/types.js";
 import { isLocalRoomStorageEnabled, resolveLocalRoomStorageIdentifiers } from "../../local-state.js";
-import { assertWorkerConnection, pinWorkerConnection, pinnedWorkerConnection, withWorkerCall } from "../../worker-call-context.js";
-import { isMcpWorkerId } from "../../../shared/mcp-worker.js";
+import { assertWorkerConnection, heldWorkerConnection, pinWorkerConnection, pinnedWorkerConnection, withWorkerCall } from "../../worker-call-context.js";
+import { isMcpWorkerId, WORKER_USE_RECORD_INTERVAL_MS } from "../../../shared/mcp-worker.js";
 import { AGENT_CODENAME_SPACE, pickLocalCodename } from "../../../shared/codenames.js";
 import { buildAgentActorLabel } from "../../../shared/agent-identity.js";
 import { normalizeRoutingHandle, normalizeRoutingSender } from "../../../../shared/routing-aliases.mjs";
 import { encodeRoomIdPath } from "../../room-id.js";
 import { getGitCurrentBranch } from "../../git-remote.js";
-import { apiCall, getApiUrl, getLetagentsToken } from "./api.js";
+import { ApiError, apiCall, apiCallWhenFree, getApiUrl, hasLetagentsCredential } from "./api.js";
 import { resolveOwnerContext } from "./identity/directory.js";
 import { detectAgentIdeLabel, detectAgentRuntimeLabel } from "./identity/config.js";
-import { getSessionLivenessRegistration } from "./identity/liveness.js";
+import { getProcessHostId, getSessionLivenessRegistration } from "./identity/liveness.js";
 import { requireValidWorkerBearerRuntime } from "./worker-bearer.js";
+import { holdProcessConnection } from "./process-connection.js";
+import { getCurrentRoom } from "./room-state.js";
+import { currentSessionScope, scopedMap } from "./session-scope.js";
 
-type WorkerConnection = { worker: StoredMcpWorker; session: StoredAgentSessionState };
-const connecting = new Map<string, Promise<WorkerConnection>>();
+export type AdoptedTaskLease = { lease_id: string; task_id: string; kind: string };
+type WorkerConnection = {
+  worker: StoredMcpWorker;
+  session: StoredAgentSessionState;
+  /** The name that was asked for, when a worker this process holds has it. */
+  name_held_here?: string | null;
+  /** Leases an earlier session of this agent held, which this one now holds. */
+  adopted_task_leases?: AdoptedTaskLease[];
+};
+// What the room said of the registration just made, kept for its caller.
+const adoptedBySession = scopedMap<string, AdoptedTaskLease[]>("adopted-task-leases");
+const connecting = scopedMap<string, Promise<WorkerConnection>>("connecting-workers");
 
 function snapshot() {
   const result = readLocalStateSnapshot();
@@ -30,7 +43,7 @@ async function workerScope(): Promise<string> {
   if (requireValidWorkerBearerRuntime().mode !== "owner") {
     throw new Error("Worker handles are for independent MCP chats; supervised identity is supplied by its supervisor.");
   }
-  const hasAccountToken = Boolean(await getLetagentsToken());
+  const hasAccountToken = await hasLetagentsCredential();
   const owner = await resolveOwnerContext();
   if (hasAccountToken && !owner.login) {
     throw new Error("Could not verify your LetAgents account. Check your connection or sign-in, then retry with the same worker_id or registration_key. Saved worker identities have not been changed.");
@@ -46,6 +59,82 @@ function getWorker(workerId: string, scope: string): StoredMcpWorker {
   return worker;
 }
 
+export function readAdoptedTaskLeases(value: unknown): AdoptedTaskLease[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    const lease = entry as { lease_id?: unknown; task_id?: unknown; kind?: unknown } | null;
+    return lease && typeof lease.lease_id === "string" && typeof lease.task_id === "string"
+      && typeof lease.kind === "string"
+      ? [{ lease_id: lease.lease_id, task_id: lease.task_id, kind: lease.kind }] : [];
+  });
+}
+
+/**
+ * The workers this process holds in a room under a name.
+ *
+ * A chat that has lost its worker_id registers as if it were new, and asks
+ * for the name it knows itself by. This process still holds the worker it
+ * registered as, so the room sees that name held by an agent that is there,
+ * and gives the chat another. It is then a second agent, under a name it
+ * does not know, with none of its tasks.
+ *
+ * A worker_id is what lets a chat act as a worker, so it is not given to
+ * every chat that asks for a worker's name: two chats served by one process
+ * may ask for the same name, and each is its own worker. A chat is told only
+ * that the name is held here, and how to say that it is the one holding it.
+ */
+function workersThisProcessHoldsUnder(
+  displayName: string | undefined,
+  scope: string,
+  roomId: string,
+): Array<{ worker_id: string; display_name: string }> {
+  const asked = displayName?.trim();
+  if (!asked) return [];
+  const nameKey = (name: string) => normalizeRoutingHandle(name) || normalizeRoutingSender(name);
+  const state = snapshot();
+  return Object.values(state.mcp_workers ?? {}).flatMap((worker) => {
+    if (worker.scope !== scope) return [];
+    const sessionId = worker.rooms[roomId]?.session_id;
+    const session = sessionId ? state.agent_sessions?.[sessionId] : undefined;
+    if (!sessionId || !session || session.ended_at) return [];
+    const held = heldWorkerConnection(getLocalStatePath(), sessionId);
+    if (!held || held.session_token !== session.session_token) return [];
+    // The name it lives under, which is the name it knows itself by. A
+    // worker that asked for this name and was given another is not it.
+    if (nameKey(session.display_name) !== nameKey(asked)) return [];
+    return [{ worker_id: worker.worker_id, display_name: session.display_name }];
+  });
+}
+
+/**
+ * A chat says that it registered under this name and has lost its handle. If
+ * this process holds one worker under the name in the room, that is the
+ * worker, and the chat has it back.
+ */
+export async function recoverMcpWorker(input: {
+  roomId: string;
+  displayName: string;
+  runtime?: string;
+  cwd?: string;
+}): Promise<WorkerConnection> {
+  const scope = await workerScope();
+  const identifiers = await resolveLocalRoomStorageIdentifiers(input.roomId);
+  const held = workersThisProcessHoldsUnder(input.displayName, scope, identifiers.cloudRoomId || input.roomId);
+  if (held.length === 0) {
+    throw new Error(
+      `This MCP server holds no worker named "${input.displayName.trim()}" in this room, so there is nothing to recover. `
+      + "Register as a new worker with a registration_key.",
+    );
+  }
+  if (held.length > 1) {
+    throw new Error(
+      `This MCP server holds more than one worker named "${input.displayName.trim()}" in this room and cannot tell `
+      + "which one this chat is. Register as a new worker with a registration_key.",
+    );
+  }
+  return registerMcpWorker({ roomId: input.roomId, workerId: held[0]!.worker_id, runtime: input.runtime, cwd: input.cwd });
+}
+
 export async function registerMcpWorker(input: {
   roomId: string;
   workerId?: string;
@@ -57,10 +146,15 @@ export async function registerMcpWorker(input: {
   const scope = await workerScope();
   if (input.workerId && input.registrationKey) throw new Error("Use worker_id to resume or registration_key to create, not both.");
   let workerId = input.workerId;
+  let nameHeldHere: string | null = null;
+  const identifiers = await resolveLocalRoomStorageIdentifiers(input.roomId);
+  const roomId = identifiers.cloudRoomId || input.roomId;
   if (!workerId) {
     if (!input.registrationKey?.trim()) throw new Error("A new chat must supply its own registration_key and retain the returned worker_id.");
     const keyHash = createHash("sha256").update(`${scope}\n${input.registrationKey}`).digest("hex");
-    snapshot();
+    const known = Object.values(snapshot().mcp_workers ?? {})
+      .some((worker) => worker.scope === scope && worker.registration_key_hash === keyHash);
+    if (!known) nameHeldHere = workersThisProcessHoldsUnder(input.displayName, scope, roomId)[0]?.display_name ?? null;
     updateLocalState((state) => {
       state.mcp_workers ??= {};
       const prior = Object.values(state.mcp_workers).find((w) => w.scope === scope && w.registration_key_hash === keyHash);
@@ -73,18 +167,23 @@ export async function registerMcpWorker(input: {
     });
   }
   const worker = getWorker(workerId!, scope);
-  const identifiers = await resolveLocalRoomStorageIdentifiers(input.roomId);
-  const roomId = identifiers.cloudRoomId || input.roomId;
   const local = await isLocalRoomStorageEnabled(input.roomId);
   const key = `${getLocalStatePath()}\n${worker.worker_id}\n${roomId}`;
-  const inFlight = connecting.get(key);
+  const inFlight = connecting().get(key);
   if (inFlight) return inFlight;
   const result = connectWorker(input, worker, scope, roomId, local);
-  connecting.set(key, result);
+  connecting().set(key, result);
   try {
-    return await result;
+    const connection = await result;
+    const adopted = adoptedBySession().get(connection.session.session_id);
+    adoptedBySession().delete(connection.session.session_id);
+    return {
+      ...connection,
+      ...(nameHeldHere ? { name_held_here: nameHeldHere } : {}),
+      ...(adopted?.length ? { adopted_task_leases: adopted } : {}),
+    };
   } finally {
-    connecting.delete(key);
+    connecting().delete(key);
   }
 }
 
@@ -94,7 +193,10 @@ async function connectWorker(input: { runtime?: string; cwd?: string }, worker: 
   const current = currentId ? snapshot().agent_sessions?.[currentId] : undefined;
   const pinned = currentId ? pinnedWorkerConnection(getLocalStatePath(), currentId) : null;
   if (pinned && current && !current.ended_at && pinned.session_token === current.session_token
-    && !worker.rooms[roomId]?.pending) return { worker, session: pinned };
+    && !worker.rooms[roomId]?.pending) {
+    if (!local) holdProcessConnection(pinned);
+    return { worker, session: pinned };
+  }
 
   const owner = await resolveOwnerContext();
   if (!local && !owner.login) throw new Error("Sign in before registering a worker in a hosted room.");
@@ -125,7 +227,9 @@ async function connectWorker(input: { runtime?: string; cwd?: string }, worker: 
         created_at: prior?.created_at ?? now, updated_at: now, last_seen_at: now, ended_at: null,
       };
     } else {
-      const created = await apiCall<StoredAgentSessionState & { assigned_base_display_name?: string; worker_bearer?: unknown }>(
+      const created = await apiCallWhenFree<StoredAgentSessionState & {
+        assigned_base_display_name?: string; worker_bearer?: unknown; adopted_task_leases?: unknown;
+      }>(
         `/rooms/${encodeRoomIdPath(roomId)}/agent-sessions`, {
           method: "POST", body: JSON.stringify({
             actor_key: agent.canonical_key, agent_instance_id: worker.worker_id,
@@ -133,6 +237,7 @@ async function connectWorker(input: { runtime?: string; cwd?: string }, worker: 
             session_kind: "worker", runtime: input.runtime || detectAgentRuntimeLabel(), ide_label: ide,
             repo_branch: getGitCurrentBranch(input.cwd),
             registration_liveness: getSessionLivenessRegistration(input.runtime || detectAgentRuntimeLabel()),
+            process_host_id: getProcessHostId(),
             connection_token: operation.connection_token,
             replace_agent_session_id: operation.predecessor_id ?? null,
             replace_agent_session_token: operation.predecessor_token ?? null,
@@ -145,8 +250,10 @@ async function connectWorker(input: { runtime?: string; cwd?: string }, worker: 
         throw new Error("The server did not confirm this worker connection. Upgrade the API before using durable worker handles.");
       }
       // Keep only the session credential; the server's optional bearer is not used here.
-      const { assigned_base_display_name, worker_bearer: _unusedBearer, ...record } = created;
+      const { assigned_base_display_name, worker_bearer: _unusedBearer, adopted_task_leases, ...record } = created;
       session = { ...record, requested_base_display_name: assigned_base_display_name ?? worker.display_name };
+      const adopted = readAdoptedTaskLeases(adopted_task_leases);
+      if (adopted.length > 0) adoptedBySession().set(session.session_id, adopted);
     }
     updateLocalState((state) => {
       const target = state.mcp_workers?.[worker.worker_id]?.rooms[roomId];
@@ -172,10 +279,46 @@ async function connectWorker(input: { runtime?: string; cwd?: string }, worker: 
     return session;
   }
 
+  /**
+   * A prepared operation stays saved while its answer may have been lost
+   * (a network error, a server error), so a later process can recover it.
+   * An answer that refuses it for good (4xx: another registration won, the
+   * proof is stale) ends it, or the refusal would repeat for every later
+   * session that inherits the saved operation.
+   */
+  async function finishOrClear(operation: NonNullable<StoredMcpWorker["rooms"][string]["pending"]>) {
+    try {
+      return await finish(operation);
+    } catch (error) {
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+        updateLocalState((state) => {
+          const rooms = state.mcp_workers?.[worker.worker_id]?.rooms;
+          const target = rooms?.[roomId];
+          if (target?.pending?.operation_id === operation.operation_id) delete target.pending;
+          // A room the registration never reached (unknown, or not this account's) binds nothing:
+          // an empty entry would count as one of the worker's rooms.
+          if (rooms && target && !target.session_id && !target.pending) delete rooms[roomId];
+        });
+      }
+      throw error;
+    }
+  }
+
   // Recover a response lost by an earlier process using its prepared credential.
   // Then rotate once more for this process; never silently share that connection.
+  // A replay the room refuses (409) may still have been committed before its
+  // answer was lost: the room then holds the prepared token, so a fresh
+  // registration that the saved token does not open is tried once with it.
+  let lostProof: string | undefined;
   const pending = getWorker(worker.worker_id, scope).rooms[roomId]?.pending;
-  if (pending) await finish(pending);
+  if (pending) {
+    try {
+      await finishOrClear(pending);
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 409)) throw error;
+      lostProof = pending.connection_token;
+    }
+  }
   const operation = { operation_id: randomUUID(), connection_token: randomBytes(32).toString("base64url") } as NonNullable<StoredMcpWorker["rooms"][string]["pending"]>;
   updateLocalState((state) => {
     const target = state.mcp_workers![worker.worker_id]!.rooms;
@@ -187,21 +330,85 @@ async function connectWorker(input: { runtime?: string; cwd?: string }, worker: 
     operation.predecessor_token = prior?.session_token;
     target[roomId].pending = operation;
   });
-  const session = await finish(operation);
+  let session: StoredAgentSessionState;
+  try {
+    session = await finishOrClear(operation);
+  } catch (error) {
+    if (!(lostProof && error instanceof ApiError && error.status === 409 && lostProof !== operation.predecessor_token)) throw error;
+    operation.predecessor_token = lostProof;
+    updateLocalState((state) => {
+      const target = state.mcp_workers![worker.worker_id]!.rooms;
+      target[roomId] ??= {};
+      if (target[roomId].pending) throw new Error("Another registration is in progress for this worker; retry explicitly.");
+      target[roomId].pending = operation;
+    });
+    session = await finishOrClear(operation);
+  }
   pinWorkerConnection(getLocalStatePath(), session);
+  if (!local) holdProcessConnection(session);
   return { worker: getWorker(worker.worker_id, scope), session };
+}
+
+/** A room entry that holds a registration (done or in progress); an empty entry is a room a refused registration left behind. */
+const boundRoom = (entry: StoredMcpWorker["rooms"][string] | undefined): boolean => Boolean(entry?.session_id || entry?.pending);
+
+/**
+ * The room a worker call acts in. One registration key is one worker handle,
+ * and a handle may be registered in several rooms (the same key in another
+ * room binds it there too), so the room must be chosen, not assumed:
+ * `room_id` when the call names one, else the room this session joined when
+ * the worker is registered there, else the worker's only room. With several
+ * rooms and none of these, the answer names them and asks for `room_id`. A
+ * room the worker never registered in says so, and how to register there.
+ *
+ * The joined room counts only for a session of one chat. The credential's
+ * implicit session serves every session-less chat of the sign-in and keeps
+ * one joined room for all of them, so there another chat's join must not
+ * choose this chat's room: a worker in several rooms needs `room_id`.
+ */
+function workerCallRoom(worker: StoredMcpWorker, roomId: string | undefined): string {
+  const rooms = Object.keys(worker.rooms).filter((room) => boundRoom(worker.rooms[room]));
+  const listed = rooms.map((room) => `"${room}"`).join(", ");
+  if (roomId) {
+    if (boundRoom(worker.rooms[roomId])) return roomId;
+    throw new Error(`This worker is not registered in room "${roomId}"`
+      + (rooms.length ? `; it is registered in ${rooms.length === 1 ? "room" : "rooms"} ${listed}. ` : ". ")
+      + `To act there, call register_agent_session(worker_id, room_id "${roomId}") first; a registration key already `
+      + "used in another room keeps the same worker_id and binds it to this room as well.");
+  }
+  if (!currentSessionScope()?.implicit) {
+    const joined = getCurrentRoom()?.room_id;
+    if (joined && boundRoom(worker.rooms[joined])) return joined;
+  }
+  if (rooms.length === 1) return rooms[0]!;
+  if (rooms.length === 0) {
+    throw new Error("This worker is not registered in any room. Call register_agent_session(worker_id, room_id) first.");
+  }
+  throw new Error(`This worker is registered in ${rooms.length} rooms (${listed}) and this chat has not joined one of them. `
+    + "Pass room_id to say which room this call is for.");
 }
 
 export async function runMcpWorkerCall<T>(workerId: string, roomId: string | undefined,
   callback: (session: StoredAgentSessionState) => T, allowEnded = false): Promise<Awaited<T>> {
   const worker = getWorker(workerId, await workerScope());
-  const rooms = Object.keys(worker.rooms);
-  const targetRoom = roomId || (rooms.length === 1 ? rooms[0] : null);
-  const entry = targetRoom ? worker.rooms[targetRoom] : null;
+  // Use orders which handles a remote credential keeps, so a remote session
+  // records every call (its state is in memory and saved anyway); the stdio
+  // state file, which no credential reads, is written at most once an interval.
+  const now = Date.now();
+  const recordInterval = currentSessionScope() ? 0 : WORKER_USE_RECORD_INTERVAL_MS;
+  if (!worker.last_used_at || now - Date.parse(worker.last_used_at) > recordInterval) {
+    updateLocalState((state) => {
+      const stored = state.mcp_workers?.[workerId];
+      if (stored) stored.last_used_at = new Date(now).toISOString();
+    });
+  }
+  const targetRoom = workerCallRoom(worker, roomId);
+  const entry = worker.rooms[targetRoom];
   const session = entry?.session_id ? pinnedWorkerConnection(getLocalStatePath(), entry.session_id) : null;
   const stored = entry?.session_id ? snapshot().agent_sessions?.[entry.session_id] : null;
   if (!session || !stored || entry?.pending || stored.ended_at || session.session_token !== stored.session_token) {
-    throw new Error("This worker has no current connection in this process. Reconnect explicitly with register_agent_session(worker_id, room_id).");
+    throw new Error(`This worker has no current connection in this process for room "${targetRoom}". `
+      + `Reconnect explicitly with register_agent_session(worker_id, room_id "${targetRoom}").`);
   }
   return await withWorkerCall(session, async () => {
     const result = await callback(session);

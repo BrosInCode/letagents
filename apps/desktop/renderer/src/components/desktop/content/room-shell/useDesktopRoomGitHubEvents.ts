@@ -1,3 +1,6 @@
+import { normalizeRoomIdentifier } from '../../../../domain/sidebar-rooms';
+import { activityUnread } from '../../../../../../../../shared/ui/activity/unread';
+import { provideRoomMessageLinkPreviews, useRoomMessageLinkPreviews } from "../../../../composables/useRoomMessageLinkPreviews";
 import {
   computed,
   onBeforeUnmount,
@@ -14,7 +17,8 @@ import type {
 import { mergeDesktopGitHubEventsPage } from "../../../../domain/desktop-room-snapshots";
 import { roomSupportsGitHubIntegration } from "../../../../domain/git-rooms";
 import { desktopIpc } from "../../../../ipc/index.js";
-import type { ComposerEventPreview } from "../room-chat/RoomComposerEventChips.vue";
+import { providePullRequestDiffContext } from "../../../../composables/usePullRequestDiffContext";
+import type { ComposerEventPreview } from "../room-chat/composer-event-preview";
 import { buildComposerEventPreview } from "../room-chat/composer-event-preview";
 import {
   isLowSignalGitHubCheckMessage,
@@ -22,6 +26,7 @@ import {
 } from "../desktop-chat-message/github-event";
 import type { GitHubEventPresentation } from "../desktop-chat-message/types";
 import type { RoomTab, RoomTabId } from "./types";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 type RoomTabIndicatorTone = NonNullable<NonNullable<RoomTab["indicator"]>["tone"]>;
 
@@ -42,10 +47,11 @@ export function useDesktopRoomGitHubEvents(options: {
   const eventsSelectedEventId = ref<string | null>(null);
   const eventsLoadedOlderWithoutMatches = ref(false);
   const composerGitHubEventPreviews = ref<ComposerEventPreview[]>([]);
-  const eventsUnseenCount = ref(0);
+  const unreadRevision = ref(0);
+  const stopUnread = activityUnread.subscribe(() => { unreadRevision.value += 1; });
+  const eventsUnseenCount = computed(() => { void unreadRevision.value; return activityUnread.count(normalizeRoomIdentifier(options.room.value.identifier) || ""); });
   const eventsUnseenTone = ref<RoomTabIndicatorTone>("info");
   const composerGitHubEventTimers = new Map<string, number>();
-  let githubEventsRefreshTimer: number | null = null;
 
   const githubRepository = computed(() =>
     options.connectedRepository.value
@@ -53,6 +59,19 @@ export function useDesktopRoomGitHubEvents(options: {
     || eventsPage.value?.githubRoomIdentifier
     || null
   );
+  provideRoomMessageLinkPreviews(useRoomMessageLinkPreviews(
+    computed(() => options.localGitRoom.value ? "" : options.room.value.identifier),
+    computed(() => {
+      const room = options.room.value;
+      const gitRoomRepository = room.gitRoom?.host.toLowerCase() === "github.com" ? room.gitRoom.repository.fullName : null;
+      return gitRoomRepository || githubRepository.value
+        || (room.kind === "focus" ? repoRepositoryFromRoomIdentifier(room.parentRoomId ?? "") : null);
+    }),
+  ));
+  providePullRequestDiffContext({
+    room: computed(() => options.room.value.identifier),
+    repository: computed(() => options.githubConnected.value ? githubRepository.value : null),
+  });
   const showEventsTab = computed(() =>
     !options.localGitRoom.value && (
       roomSupportsGitHubIntegration(options.room.value)
@@ -77,34 +96,29 @@ export function useDesktopRoomGitHubEvents(options: {
     eventsTaskFilterId.value = null;
     eventsSelectedEventId.value = null;
     eventsError.value = null;
+    eventsLoading.value = false;
+    eventsLoadingOlder.value = false;
     eventsLoadedOlderWithoutMatches.value = false;
     clearComposerGitHubEventPreviews();
-    resetEventsIndicator();
   });
 
   watch(options.activeTab, (tab) => {
     if (tab === "events" && showEventsTab.value && !eventsPage.value && !eventsLoading.value) {
       void refreshGitHubEvents().catch(() => undefined);
     }
-    if (tab === "events") resetEventsIndicator();
   }, { flush: "sync" });
 
   watch(() => options.messages.value.at(-1)?.id || null, () => {
     const latestMessage = options.messages.value.at(-1);
     if (!latestMessage || !showEventsTab.value || !shouldRefreshEventsForMessage(latestMessage)) return;
     if (!shouldPreviewComposerEvent(latestMessage)) {
-      scheduleGitHubEventsRefresh(options.activeTab.value === "events" ? 250 : 900);
       return;
     }
     ingestComposerGitHubEvent(latestMessage);
-    scheduleGitHubEventsRefresh(options.activeTab.value === "events" ? 250 : 900);
   });
 
   onBeforeUnmount(() => {
-    if (githubEventsRefreshTimer !== null) {
-      window.clearTimeout(githubEventsRefreshTimer);
-      githubEventsRefreshTimer = null;
-    }
+    stopUnread();
     clearComposerGitHubEventPreviews();
   });
 
@@ -117,15 +131,20 @@ export function useDesktopRoomGitHubEvents(options: {
 
   async function refreshGitHubEvents(): Promise<void> {
     if (!showEventsTab.value || !desktopIpc.room?.getGitHubEvents) return;
+    const identifier = options.room.value.identifier;
+    const scope = activityUnread.scope;
     eventsLoading.value = true;
     eventsError.value = null;
     try {
-      const nextPage = await desktopIpc.room.getGitHubEvents(options.room.value.identifier, { limit: 100 });
+      const nextPage = await desktopIpc.room.getGitHubEvents(identifier, { limit: 100 });
+      if (options.room.value.identifier !== identifier || activityUnread.scope !== scope) return;
+      activityUnread.observeLatest(normalizeRoomIdentifier(identifier) || "", nextPage.events.map(event => event.id));
       eventsPage.value = mergeDesktopGitHubEventsPage(eventsPage.value, nextPage);
     } catch (error) {
-      eventsError.value = error instanceof Error ? error.message : "GitHub events could not be loaded.";
+      if (options.room.value.identifier !== identifier || activityUnread.scope !== scope) return;
+      eventsError.value = safeUserVisibleErrorDetail(error, "GitHub events could not be loaded.");
     } finally {
-      eventsLoading.value = false;
+      if (options.room.value.identifier === identifier && activityUnread.scope === scope) eventsLoading.value = false;
     }
   }
 
@@ -133,20 +152,25 @@ export function useDesktopRoomGitHubEvents(options: {
     if (!showEventsTab.value || !desktopIpc.room?.getGitHubEvents || eventsLoadingOlder.value) return;
     const after = eventsPage.value?.events.at(-1)?.id || null;
     if (!after) return;
+    const identifier = options.room.value.identifier;
+    const scope = activityUnread.scope;
     eventsLoadingOlder.value = true;
     eventsError.value = null;
     eventsLoadedOlderWithoutMatches.value = false;
     const beforeCount = eventsPage.value?.events.length || 0;
     try {
-      const nextPage = await desktopIpc.room.getGitHubEvents(options.room.value.identifier, { limit: 100, after });
+      const nextPage = await desktopIpc.room.getGitHubEvents(identifier, { limit: 100, after });
+      if (options.room.value.identifier !== identifier || activityUnread.scope !== scope) return;
+      activityUnread.observeHistory(normalizeRoomIdentifier(identifier) || "", nextPage.events.map(event => event.id));
       eventsPage.value = mergeDesktopGitHubEventsPage(eventsPage.value, nextPage);
       eventsLoadedOlderWithoutMatches.value = Boolean(
         nextPage.events.length && (eventsPage.value?.events.length || 0) === beforeCount,
       );
     } catch (error) {
-      eventsError.value = error instanceof Error ? error.message : "Older GitHub events could not be loaded.";
+      if (options.room.value.identifier !== identifier || activityUnread.scope !== scope) return;
+      eventsError.value = safeUserVisibleErrorDetail(error, "Older GitHub events could not be loaded.");
     } finally {
-      eventsLoadingOlder.value = false;
+      if (options.room.value.identifier === identifier && activityUnread.scope === scope) eventsLoadingOlder.value = false;
     }
   }
 
@@ -192,21 +216,10 @@ export function useDesktopRoomGitHubEvents(options: {
     await desktopIpc.auth?.openVerification?.(url);
   }
 
-  function scheduleGitHubEventsRefresh(delayMs: number): void {
-    if (!showEventsTab.value) return;
-    if (githubEventsRefreshTimer !== null) window.clearTimeout(githubEventsRefreshTimer);
-    githubEventsRefreshTimer = window.setTimeout(() => {
-      githubEventsRefreshTimer = null;
-      void refreshGitHubEvents().catch(() => undefined);
-    }, delayMs);
-  }
-
   function ingestComposerGitHubEvent(message: DesktopRoomMessage): void {
     if (options.activeTab.value === "events" || isLowSignalGitHubCheckMessage(message)) return;
     const event = parseGitHubEvent(message);
     if (!event) return;
-    eventsUnseenCount.value = Math.min(99, eventsUnseenCount.value + 1);
-    eventsUnseenTone.value = eventTabIndicatorTone(event.tone);
     addComposerGitHubEventPreview(message.id, event);
   }
 
@@ -248,9 +261,8 @@ export function useDesktopRoomGitHubEvents(options: {
     composerGitHubEventPreviews.value = [];
   }
 
-  function resetEventsIndicator(): void {
-    eventsUnseenCount.value = 0;
-    eventsUnseenTone.value = "info";
+  function acknowledgeEvents(ids: readonly string[]): void {
+    activityUnread.acknowledge(normalizeRoomIdentifier(options.room.value.identifier) || "", ids);
   }
 
   function findEventByUrl(url: string): NonNullable<DesktopGitHubEventsPage["events"][number]> | null {
@@ -273,6 +285,7 @@ export function useDesktopRoomGitHubEvents(options: {
     eventsSelectedEventId: readonly(eventsSelectedEventId),
     eventsLoadedOlderWithoutMatches,
     composerGitHubEventPreviews,
+    acknowledgeEvents,
     eventsUnseenCount,
     eventsUnseenTone,
     githubRepository,
@@ -311,11 +324,4 @@ export function normalizeExactGitHubUrl(url: string | null | undefined): string 
 
 export function normalizeGitHubObjectUrl(url: string | null | undefined): string | null {
   return normalizeExactGitHubUrl(url)?.replace(/[#?].*$/, "") ?? null;
-}
-
-function eventTabIndicatorTone(tone: GitHubEventPresentation["tone"]): RoomTabIndicatorTone {
-  if (tone === "emerald") return "success";
-  if (tone === "rose") return "danger";
-  if (tone === "amber") return "warning";
-  return "info";
 }

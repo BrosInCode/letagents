@@ -45,6 +45,7 @@ const projectionRetryModule = testDatabaseUrl
 const projectionReadinessModule = testDatabaseUrl
   ? await import("../db/messages/projection-readiness.js")
   : null;
+const { captureStatement, explainRead } = await import("./statement-read.js");
 
 const db = dbClientModule?.db;
 const pool = dbClientModule?.pool;
@@ -1777,6 +1778,17 @@ test("PG send-time routing unions rotation aliases before choosing one durable r
         'Other', 'Cursor', NOW(), NOW(), NOW())`,
     [room.id, oldAlias, newAlias, owner, conflictingOwner],
   );
+  // Mid-rotation: the old session is the one still holding a connection, so
+  // it is the one there to answer until the rotation completes.
+  await pool!.query(
+    `INSERT INTO room_agent_delivery_sessions (
+       room_id, delivery_key, actor_label, agent_key, agent_instance_id, display_name,
+       agent_session_id, session_kind, runtime, transport, active_connection_count,
+       last_connected_at, created_at, updated_at
+     ) VALUES ($1, 'agent_session:rotation_old', $2, 'test/rotated', 'rotation-old', 'RotatedOld',
+       'rotation_old', 'worker', 'test', 'long_poll', 1, NOW(), NOW(), NOW())`,
+    [room.id, oldAlias],
+  );
 
   const assertSingleRotatedReceipt = async (messageId: string, reason: string) => {
     const receipts = await pool!.query<{ agent_key: string; agent_session_id: string; activation_reason: string }>(
@@ -2033,16 +2045,17 @@ test("PG send-time task-owner routing ignores expired leases and preserves the e
         'Owner', 'Cursor', NOW(), NOW(), NOW())`,
     [room.id, owner],
   );
+  const expiredOwnerTask = await dbModule!.createTask(room.id, "Expired owner work", owner);
   await pool!.query(
     `INSERT INTO task_leases (
        id, room_id, task_id, kind, status, agent_key, agent_instance_id,
        agent_session_id, actor_label, expires_at, created_by, created_at, updated_at
      ) VALUES (
-       'lease_expired_task_owner', $1, 'task_expired_owner', 'work', 'active',
+       'lease_expired_task_owner', $1, $3, 'work', 'active',
        'owner/task-worker', 'task-owner-new', 'task_owner_new', 'New task worker',
        NOW() - INTERVAL '1 hour', $2, NOW(), NOW()
      )`,
-    [room.id, owner],
+    [room.id, owner, expiredOwnerTask.id],
   );
 
   const expiredFollowUp = await addMessage!(room.id, "Human", "continue", { source: "browser" });
@@ -2127,22 +2140,38 @@ test("PG send-time routing persists a 6,000-recipient broadcast in bounded chunk
     assert.equal(broadcastOverlay.account_agent_routing.recipient_agent_sessions?.length, 6_000);
   }
   assert.ok(overlayMs < 2_000, `6,000-recipient overlay took ${overlayMs.toFixed(1)}ms`);
-  const batchedOverlays = await getMessageAccountAgentRoutings!(
-    db!,
-    room.id,
-    [owner, unrelatedOwner],
-    [{
-      number: Number(broadcast.id.slice(4)),
-      thread_root_number: null,
-      routing_snapshot_version: 1,
-      publisher_account_id: owner,
-      publisher_agent_key: null,
-      reply_to_number: null,
-      sender: "Human",
-      source: "browser",
-      text: "@everyone status",
-    }],
+  const { result: batchedOverlays, read: overlayRead } = await captureStatement(pool!, /WITH live_successor AS/, () =>
+    getMessageAccountAgentRoutings!(
+      db!,
+      room.id,
+      [owner, unrelatedOwner],
+      [{
+        number: Number(broadcast.id.slice(4)),
+        thread_root_number: null,
+        routing_snapshot_version: 1,
+        publisher_account_id: owner,
+        publisher_agent_key: null,
+        reply_to_number: null,
+        sender: "Human",
+        source: "browser",
+        text: "@everyone status",
+      }],
+    ));
+  // The clock above depends on the machine; this does not. The overlay reads
+  // one receipt and one session for each recipient. A statement that left the
+  // session join to the planner read 3,000 sessions for each receipt here.
+  assert.ok(overlayRead, "the overlay sent its receipt statement");
+  const overlayPlan = await explainRead(pool!, overlayRead.text, overlayRead.values);
+  assert.ok(
+    overlayPlan.rowsRead("message_agent_receipts") <= 6_000,
+    `receipt rows read: ${overlayPlan.rowsRead("message_agent_receipts")}`,
   );
+  assert.ok(
+    overlayPlan.rowsRead("room_agent_sessions") <= 6_000,
+    `session rows read: ${overlayPlan.rowsRead("room_agent_sessions")}`,
+  );
+  // About 3 pages for each recipient; the statement above touched 588,000.
+  assert.ok(overlayPlan.pages <= 60_000, `pages touched: ${overlayPlan.pages}`);
   assert.equal(
     batchedOverlays.get(owner)?.get(Number(broadcast.id.slice(4)))?.recipient_agent_keys.length,
     6_000,
@@ -3785,7 +3814,8 @@ test("PG thread inbox: bounded page over a ~2,000-message room", runOptions, asy
   assert.equal(page.threads.length, limit);
   assert.equal(page.has_more, true);
   assert.equal(page.unread_thread_count, projectedThreadCount);
-  assert.ok(queryCount > 0 && queryCount <= 5, `expected at most 5 bounded queries, got ${queryCount}`);
+  // One of these reads the page's reactions; like the rest it does not grow with the room.
+  assert.ok(queryCount > 0 && queryCount <= 6, `expected at most 6 bounded queries, got ${queryCount}`);
 
   const deepCursor = await pool!.query<{ latest_reply_number: number }>(
     `SELECT latest_reply_number

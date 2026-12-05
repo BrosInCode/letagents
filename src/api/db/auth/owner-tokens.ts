@@ -4,6 +4,7 @@ import { db } from "../client.js";
 import { accounts, owner_tokens } from "../schema.js";
 import { hashToken, nextPrefixedId } from "../utils.js";
 import type { OwnerToken, OwnerTokenAccount } from "../types.js";
+import { retireWakeRulesForCredential } from "../wake-rule-credentials.js";
 
 export async function createOwnerToken(input: {
   accountId: string;
@@ -31,7 +32,11 @@ export async function createOwnerToken(input: {
 }
 
 export async function getOwnerTokenAccountByToken(token: string): Promise<OwnerTokenAccount | null> {
-  const tokenHash = hashToken(token);
+  return getOwnerTokenAccountByTokenHash(hashToken(token));
+}
+
+/** The owner token account for a SHA-256 hex token hash (remote MCP sessions keep only the hash). */
+export async function getOwnerTokenAccountByTokenHash(tokenHash: string): Promise<OwnerTokenAccount | null> {
 
   const [ownerToken] = await db
     .select({
@@ -58,5 +63,10 @@ export async function getOwnerTokenAccountByToken(token: string): Promise<OwnerT
 }
 
 export async function deleteOwnerTokenById(tokenId: string): Promise<void> {
-  await db.delete(owner_tokens).where(eq(owner_tokens.token_id, tokenId));
+  await db.transaction(async (tx) => {
+    const [deleted] = await tx.delete(owner_tokens).where(eq(owner_tokens.token_id, tokenId))
+      .returning({ token_hash: owner_tokens.token_hash });
+    // Webhook and email wake rules the token registered stop with it.
+    if (deleted) await retireWakeRulesForCredential(tx, "token", deleted.token_hash);
+  });
 }

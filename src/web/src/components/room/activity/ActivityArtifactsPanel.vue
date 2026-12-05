@@ -1,38 +1,7 @@
 <template>
-  <section v-if="artifacts.length" class="activity-artifacts" aria-label="Shared artifacts">
-    <div class="activity-artifacts-header">
-      <div>
-        <h3>Shared artifacts</h3>
-        <p>{{ artifacts.length === 1 ? '1 linked workflow object' : `${artifacts.length} linked workflow objects` }}</p>
-      </div>
-      <span class="activity-group-count">{{ artifacts.length }}</span>
-    </div>
-
-    <div class="activity-artifact-list">
-      <article
-        v-for="artifact in visibleArtifacts"
-        :key="artifact.identity_key"
-        class="activity-artifact-row"
-      >
-        <div class="activity-artifact-main">
-          <div class="activity-artifact-title-line">
-            <span class="activity-artifact-kind" :data-kind="artifact.kind">
-              {{ artifactKindLabel(artifact.kind) }}
-            </span>
-            <a
-              v-if="artifact.url"
-              :href="artifact.url"
-              target="_blank"
-              rel="noreferrer"
-              :title="artifact.url"
-            >
-              {{ artifactTitle(artifact) }}
-            </a>
-            <strong v-else>{{ artifactTitle(artifact) }}</strong>
-          </div>
-          <p>{{ artifactMeta(artifact) }}</p>
-        </div>
-
+  <AgentChanges :records="records" :query="query">
+    <template #default="{ record }">
+      <template v-for="artifact in [artifactsById.get(record.id)!]" :key="artifact.identity_key">
         <div
           v-if="artifact.kind === 'change_summary' && artifact.detail"
           class="activity-artifact-changes"
@@ -81,51 +50,45 @@
           </p>
         </div>
 
-        <div v-if="artifact.linked_task_ids.length" class="activity-artifact-task-list">
-          <span
-            v-for="taskId in artifact.linked_task_ids"
-            :key="`${artifact.identity_key}:${taskId}`"
-            class="activity-artifact-task"
-            :title="taskTitle(taskId)"
-          >
-            {{ taskId }}
-          </span>
-        </div>
-      </article>
-    </div>
-
-    <button
-      v-if="canToggle"
-      class="activity-artifacts-toggle"
-      type="button"
-      @click="expanded = !expanded"
-    >
-      {{ expanded ? 'Show fewer artifacts' : `Show all ${artifacts.length} artifacts` }}
-    </button>
-  </section>
+        <p v-if="!artifact.detail && !record.url && !record.branch && !record.tasks.length">No further details were shared.</p>
+      </template>
+    </template>
+  </AgentChanges>
 </template>
 
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
+import AgentChanges from '../../../../../../shared/ui/agents/AgentChanges.vue'
+import { agentChange } from '../../../../../../shared/ui/agents/changes'
+import {
+  CHANGE_SUMMARY_FILE_COLLAPSED_LIMIT,
+  changeSummaryHeadline,
+  findLinkedPullRequest,
+  retainExpandableChangeArtifacts,
+  splitChangeSummaryFiles,
+  type ChangeArtifactRef,
+  type LinkedPullRequest,
+} from '../../../../../../shared/ui/change-artifacts'
 import type {
   RoomSharedArtifact,
-  RoomSharedArtifactKind,
   RoomTask,
 } from '@/composables/useRoom'
 
 const props = defineProps<{
   artifacts: readonly RoomSharedArtifact[]
   tasks: readonly RoomTask[]
+  query?: string
   prRepo?: { host: string; owner: string; name: string } | null
 }>()
 
-const COLLAPSED_ARTIFACT_LIMIT = 5
-const CHANGE_FILE_COLLAPSED_LIMIT = 3
-const expanded = ref(false)
-const canToggle = computed(() => props.artifacts.length > COLLAPSED_ARTIFACT_LIMIT)
-const visibleArtifacts = computed(() =>
-  expanded.value ? props.artifacts : props.artifacts.slice(0, COLLAPSED_ARTIFACT_LIMIT)
-)
+const artifactsById = computed(() => new Map(props.artifacts.map(artifact => [artifact.identity_key, artifact])))
+const records = computed(() => props.artifacts.map(artifact => agentChange({
+  id: artifact.identity_key, kind: artifact.kind, provider: artifact.provider,
+  title: artifact.title, number: artifact.artifact_number, state: artifact.state,
+  time: artifact.updated_at || artifact.first_seen_at, url: artifact.url, branch: artifact.ref,
+  tasks: artifact.linked_task_ids.map(id => props.tasks.find(task => task.id === id)?.title || id),
+})))
+function artifactTitle(artifact: RoomSharedArtifact) { return records.value.find(record => record.id === artifact.identity_key)!.title }
 
 type ChangeSummaryDetail = NonNullable<RoomSharedArtifact['detail']>
 const expandedChanges = ref<Set<string>>(new Set())
@@ -143,17 +106,15 @@ function toggleChange(artifact: RoomSharedArtifact): void {
   expandedChanges.value = next
 }
 function visibleChangeFiles(artifact: RoomSharedArtifact): ChangeSummaryDetail['files'] {
-  const files = changeFiles(artifact)
-  return isChangeExpanded(artifact) ? files : files.slice(0, CHANGE_FILE_COLLAPSED_LIMIT)
+  return splitChangeSummaryFiles(changeFiles(artifact), isChangeExpanded(artifact)).visible
 }
 function collapsedHiddenCount(artifact: RoomSharedArtifact): number {
-  if (isChangeExpanded(artifact)) return 0
-  return Math.max(0, changeFiles(artifact).length - CHANGE_FILE_COLLAPSED_LIMIT)
+  return splitChangeSummaryFiles(changeFiles(artifact), isChangeExpanded(artifact)).hiddenCount
 }
 // The disclosure only makes sense when there are more files than the collapsed
 // limit; a shrink to <= limit removes it even if the row was previously expanded.
 function changeToggleVisible(artifact: RoomSharedArtifact): boolean {
-  return changeFiles(artifact).length > CHANGE_FILE_COLLAPSED_LIMIT
+  return changeFiles(artifact).length > CHANGE_SUMMARY_FILE_COLLAPSED_LIMIT
 }
 // Globally-unique, collision-safe DOM ids: an SSR-stable per-instance base
 // (useId) plus a per-artifact counter keyed by the full unique identity_key —
@@ -184,85 +145,34 @@ function changeToggleLabel(artifact: RoomSharedArtifact): string {
 watch(
   () => props.artifacts,
   (artifacts) => {
-    const next = new Set<string>()
-    for (const artifact of artifacts) {
-      if (
-        expandedChanges.value.has(artifact.identity_key) &&
-        artifact.kind === 'change_summary' &&
-        changeFiles(artifact).length > CHANGE_FILE_COLLAPSED_LIMIT
-      ) {
-        next.add(artifact.identity_key)
-      }
-    }
+    const next = retainExpandableChangeArtifacts(expandedChanges.value, artifacts.map(changeArtifactRef))
     if (next.size !== expandedChanges.value.size) expandedChanges.value = next
   },
 )
 function filePathLabel(file: ChangeSummaryDetail['files'][number]): string {
   return file.previousPath ? `${file.previousPath} → ${file.path}` : file.path
 }
-// Associate a change_summary with a PR on the same branch (ref), scoped to the
-// room's known repository since branch names aren't globally unique. Candidates
-// must be same-branch PRs whose URL structurally verifies against the repo and
-// carry a usable number+URL. Selection fails closed on ambiguity: a unique open
-// PR, or (when none are open) a single lone candidate; otherwise no link.
-// Suppressed when the repo is unknown. Computed once, keyed by identity_key.
-interface LinkedPr {
-  number: number
-  url: string
-  state: string | null
-}
-// Structurally verify a PR URL against the room repo + number (not a substring —
-// a deceptive host or a /pull/N that disagrees with the number must fail).
-function pullRequestUrlMatches(
-  url: string,
-  scope: { host: string; owner: string; name: string },
-  n: number,
-): boolean {
-  let parsed: URL
-  try {
-    parsed = new URL(url)
-  } catch {
-    return false
+/** The web (API) artifact in the shape the shared helpers read. */
+function changeArtifactRef(artifact: RoomSharedArtifact): ChangeArtifactRef {
+  return {
+    id: artifact.identity_key,
+    kind: artifact.kind,
+    ref: artifact.ref,
+    url: artifact.url,
+    number: artifact.artifact_number,
+    state: artifact.state,
+    fileCount: artifact.kind === 'change_summary' ? changeFiles(artifact).length : 0,
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
-  if (parsed.host.toLowerCase() !== scope.host.toLowerCase()) return false
-  const segments = parsed.pathname.split('/').filter(Boolean)
-  return (
-    segments.length >= 4 &&
-    segments[0].toLowerCase() === scope.owner.toLowerCase() &&
-    segments[1].toLowerCase() === scope.name.toLowerCase() &&
-    segments[2] === 'pull' &&
-    segments[3] === String(n)
-  )
 }
+type LinkedPr = LinkedPullRequest
+// Each change summary's pull request, by branch, verified against the room's
+// repository (fails closed on ambiguity; see the shared helper).
 const changeSummaryPrLinks = computed(() => {
   const map = new Map<string, LinkedPr>()
-  const scope = props.prRepo
-  if (!scope?.host || !scope.owner || !scope.name) return map
-  for (const artifact of props.artifacts) {
-    if (artifact.kind !== 'change_summary') continue
-    const ref = artifact.ref?.trim()
-    if (!ref) continue
-    const candidates = props.artifacts.filter(
-      (c): c is RoomSharedArtifact & { url: string; artifact_number: number } =>
-        c.kind === 'pull_request' &&
-        c.ref?.trim() === ref &&
-        c.artifact_number !== null &&
-        typeof c.url === 'string' &&
-        pullRequestUrlMatches(c.url, scope, c.artifact_number),
-    )
-    if (!candidates.length) continue
-    const open = candidates.filter((c) => (c.state ?? '').toLowerCase() === 'open')
-    // Fail closed on ambiguity (fork / differing base branch can share a head ref):
-    // a unique open PR, or a single lone candidate when none are open; else no link.
-    const chosen =
-      open.length === 1
-        ? open[0]
-        : open.length === 0 && candidates.length === 1
-          ? candidates[0]
-          : null
-    if (!chosen) continue
-    map.set(artifact.identity_key, { number: chosen.artifact_number, url: chosen.url, state: chosen.state })
+  const refs = props.artifacts.map(changeArtifactRef)
+  for (const ref of refs) {
+    const link = findLinkedPullRequest(ref, refs, props.prRepo ?? null)
+    if (link) map.set(ref.id, link)
   }
   return map
 })
@@ -274,52 +184,6 @@ function prStateSuffix(link: LinkedPr): string {
   return state && state.toLowerCase() !== 'open' ? ` (${state})` : ''
 }
 
-function changeSummaryHeadline(detail: ChangeSummaryDetail): string {
-  const parts = [`${detail.changedFileCount} ${detail.changedFileCount === 1 ? 'file' : 'files'}`]
-  if (detail.additions) parts.push(`+${detail.additions}`)
-  if (detail.deletions) parts.push(`−${detail.deletions}`)
-  return parts.join('  ')
-}
-
-function artifactKindLabel(kind: RoomSharedArtifactKind): string {
-  switch (kind) {
-    case 'pull_request':
-      return 'PR'
-    case 'merge_request':
-      return 'MR'
-    case 'check_run':
-      return 'Check'
-    case 'change_summary':
-      return 'Changes'
-    default:
-      return kind.replace('_', ' ')
-  }
-}
-
-function artifactTitle(artifact: RoomSharedArtifact): string {
-  if (artifact.title?.trim()) return artifact.title
-  if (artifact.ref?.trim()) return artifact.ref
-  if (artifact.artifact_number !== null) {
-    return `${artifactKindLabel(artifact.kind)} #${artifact.artifact_number}`
-  }
-  if (artifact.artifact_id?.trim()) return artifact.artifact_id
-  return artifactKindLabel(artifact.kind)
-}
-
-function artifactMeta(artifact: RoomSharedArtifact): string {
-  const parts = [
-    artifact.provider,
-    artifact.state,
-    artifact.ref ? `ref ${artifact.ref}` : null,
-    artifact.artifact_number !== null ? `#${artifact.artifact_number}` : null,
-  ].filter(Boolean)
-  return parts.join(' · ')
-}
-
-function taskTitle(taskId: string): string {
-  const task = props.tasks.find((item) => item.id === taskId)
-  return task ? `${task.id}: ${task.title}` : taskId
-}
 </script>
 
 <style scoped>

@@ -1,10 +1,30 @@
+import { getRoomCompanyAppearance } from "../db/organizations.js";
 import { registerConversationRoutingRoutes } from "../routes/rooms/conversation-routing.js";
+import { registerRoomTrackerFilterRoutes } from "../routes/rooms/tracker-filters.js";
+import { updateTaskLinkingTicket } from "../connectors/card-merge.js";
+import { getDefaultTrackerSync } from "../connectors/sync.js";
+import { registerTrackerWebhookRoutes } from "../routes/connectors/tracker-webhooks.js";
+import { registerRoomSettingsRoutes } from "../routes/rooms/settings.js";
+import { registerRoomHistorySummaryRoutes } from "../routes/rooms/history-summary.js";
+import { registerRoomNotificationPreferenceRoutes } from "../routes/rooms/notification-preferences.js";
+import { registerAgentAskRoutes } from "../routes/agent-asks.js";
 import { registerRoomKnowledgeRoutes } from "../routes/rooms/knowledge.js";
+import { registerWakeRuleRoutes } from "../routes/rooms/wake-rules.js";
+import { registerJobAgentRoutes } from "../routes/rooms/jobs.js";
+import { registerRoomInviteRoutes } from "../routes/rooms/invites.js";
+import { registerRoomMemberRoutes } from "../routes/rooms/members.js";
+import { registerDemoMarkRoutes } from "../routes/rooms/demo-marks.js";
+import { resolveParticipantRoom } from "../routes/rooms/messages/helpers.js";
+import { liveDemoHub } from "../live-demos/service.js";
+import { claimRoomAsCreator } from "../db/room-members.js";
+import { registerWakeRuleLinkRoutes } from "../routes/wake-rule-links.js";
+import { registerContentDeletionRoutes } from "../routes/rooms/content-deletion.js";
+import { drainAttachmentDeletions } from "../messages/attachment-deletion.js";
+import { registerApiV1Routes } from "../v1/router.js";
 import type { Express } from "express";
 
 import { upsertAccountRoomRecent } from "../account-room-membership.js";
 import {
-  assignProjectAdminIfRoomHasNoAdmins,
   concludeFocusRoom,
   getGitHubAppInstallationById,
   getGitHubAppRepositoryByRoomId,
@@ -28,9 +48,9 @@ import { fetchPullRequestUnifiedDiff } from "../github/pull-request-diff.js";
 import { toGitHubWebhookId } from "../github/app-sync.js";
 import {
   getProjectAccessRoomId,
-  isRepoBackedProject,
-  isRepoBackedRoomId,
   replyRepoRoomAccessDecision,
+  replyRoomMembershipDecision,
+  resolveRoomMembershipDecision,
   requireGitRoomAdmin as requireAdmin,
   requireGitRoomParticipant as requireParticipant,
   resolveGitHubRoomEntryDecision,
@@ -40,10 +60,12 @@ import {
   resolveProjectRoomEntryDecision,
   resolveRepoRoomAccessDecision,
 } from "../rooms/access.js";
+import { isRepoAccessRoom, isRepoRoomLocator } from "../rooms/room-nature.js";
 import {
   resolveCanonicalRoomRequestId,
   resolveExistingRoomRequest,
   resolveRoomOrReply,
+  resolveRoomRequestOrReply,
 } from "../rooms/resolution.js";
 import { normalizeOptionalString } from "../tasks/coordination-inputs.js";
 import {
@@ -59,8 +81,21 @@ import {
 import { requireWorkerRequestAgentIdentity } from "../request/agent-identity.js";
 import { resolveRequestAuth } from "../request/auth.js";
 import { registerAccountRoomRoutes } from "../routes/account/rooms.js";
+import { registerAccountActivityStreamRoute } from "../routes/account/activity-stream.js";
+import { registerAccountUnreadRoutes } from "../routes/account/unread.js";
+import { registerMyWorkRoute } from "../routes/account/my-work.js";
+import { registerConnectorRoutes } from "../routes/account/connectors/index.js";
+import { registerTrackerRuleRoutes } from "../routes/account/connectors/rules.js";
+import { registerJevMetricsRoute } from "../routes/account/connectors/jev-metrics.js";
+import { AccountActivityHub } from "../account-activity/hub.js";
+import { databaseAccountActivityLoaders } from "../account-activity/loaders.js";
+import { getAccountRoomsForAccount } from "../account-room-membership/list.js";
+import { presenceChangeEvents } from "./presence-change-events.js";
 import { registerAppLoginRoutes } from "../routes/auth/app-login.js";
+import { registerOrganizationConsentRoutes } from "../routes/auth/organization-consent.js";
 import { registerConversationRoutes } from "../routes/conversations.js";
+import { registerAccountOrganizationRoutes } from "../routes/account/organizations.js";
+import { registerOrganizationRoomRoutes } from "../routes/account/organization-rooms.js";
 import {
   registerAuthRoutes,
   registerGitHubAppCallbackRoute,
@@ -152,6 +187,10 @@ import { registerExecutionApprovalPublicationRoutes } from "../routes/execution-
 import { registerCommandReviewRoutes } from "../routes/command-reviews.js";
 import { registerRoomAgentWorkRoutes } from "../routes/rooms/agent-work.js";
 import { registerWebRoutes } from "../routes/web/index.js";
+import { registerRemoteMcpRoutes } from "../routes/mcp/remote.js";
+import { registerMcpOAuthRoutes } from "../routes/mcp/oauth.js";
+import { RemoteMcpSessions } from "../remote-mcp/sessions.js";
+import { InProcessDispatcher } from "../remote-mcp/in-process-dispatch.js";
 import {
   createListing,
   updateListing,
@@ -173,16 +212,22 @@ import { provisionRentalRoomForProvider } from "../rental/room-projection.js";
 import { publicRentalProviders } from "../rental/provider-hosts.js";
 import { rentalActivityEvents } from "../rental/activity-emitter.js";
 import { handleGitHubWebhookEvent } from "../github/webhook-handler.js";
+import { replayStoredPullRequestMergeForTask } from "../github/room-event-projection/stored-merge-replay.js";
 import { ensureTaskGitRoomForActiveWorkLease } from "../github/task-git-room.js";
 import {
+  contentDeletionEvents,
   artifactEvents,
   agentApprovalEvents,
   agentWorkEvents,
   executionDelegationEvents,
   githubRoomEvents,
   messageEvents,
+  messageReactionEvents,
+  messagePinEvents,
   reasoningEvents,
+  roomResourceEvents,
   taskEvents,
+  wakeRuleEvents,
   emitProjectMessage,
 } from "./events.js";
 import {
@@ -190,6 +235,7 @@ import {
   setRoomEventBridgeInterestPredicate,
 } from "./event-bridge.js";
 import { messageInfoEvents } from "./message-info-events.js";
+import { roomJoinRequestEvents } from "../rooms/join-request-events.js";
 import { createRoomEventBroker, type RoomEventBroker } from "./room-event-broker.js";
 import {
   createRoomMessageOverlayBatcher,
@@ -202,18 +248,28 @@ import {
   enforceTaskAdmissionPreconditions,
   enforceTaskCoordinationMutation,
   isTrustedAgentCreator,
-  maybeEmitStaleWorkPrompt,
   rememberAgentRoomParticipant,
   rememberHumanRoomParticipant,
   rememberRoomParticipantFromMessage,
   validateOwnerTokenTaskActorKey,
 } from "./room-services.js";
 
+let attachmentCleanupTimer: ReturnType<typeof setInterval> | null = null;
 let sharedRoomEventBroker: RoomEventBroker | null = null;
 let sharedRoomMessageOverlayBatcher: RoomMessageOverlayBatcher | null = null;
+let sharedAccountActivityHub: AccountActivityHub | null = null;
+
+function getAccountActivityHub(): AccountActivityHub {
+  if (!sharedAccountActivityHub) {
+    sharedAccountActivityHub = new AccountActivityHub(databaseAccountActivityLoaders);
+    sharedAccountActivityHub.attach({ presence: presenceChangeEvents, messages: messageEvents, tasks: taskEvents, github: githubRoomEvents });
+  }
+  return sharedAccountActivityHub;
+}
 
 function getRoomEventBroker(): RoomEventBroker {
   sharedRoomEventBroker ??= createRoomEventBroker({
+    contentDeletionEvents,
     messageEvents,
     taskEvents,
     githubRoomEvents,
@@ -222,23 +278,44 @@ function getRoomEventBroker(): RoomEventBroker {
     agentApprovalEvents,
     agentWorkEvents,
     executionDelegationEvents,
+    wakeRuleEvents,
+    messageReactionEvents,
+    messagePinEvents,
+    roomResourceEvents,
+    joinRequestEvents: roomJoinRequestEvents,
     rentalActivityEvents,
     messageInfoEvents,
     bridgeLossEvents: roomEventBridgeLossEvents,
   });
-  setRoomEventBridgeInterestPredicate((roomId) => sharedRoomEventBroker?.hasInterest(roomId) ?? false);
+  // The sidebar's activity stream needs a room's events too, even when no room stream is open on it here.
+  setRoomEventBridgeInterestPredicate((roomId) =>
+    (sharedRoomEventBroker?.hasInterest(roomId) ?? false) || (sharedAccountActivityHub?.watches(roomId) ?? false));
   return sharedRoomEventBroker;
 }
 
+let sharedRemoteMcpSessions: RemoteMcpSessions | null = null;
+
+export function remoteMcpSessionsForTest(): RemoteMcpSessions | null {
+  return sharedRemoteMcpSessions;
+}
+
 export function closeApiRouteEventBroker(): void {
+  sharedRemoteMcpSessions?.close();
+  sharedRemoteMcpSessions = null;
+  if (attachmentCleanupTimer) clearInterval(attachmentCleanupTimer);
+  attachmentCleanupTimer = null;
   sharedRoomEventBroker?.close();
   sharedRoomEventBroker = null;
   sharedRoomMessageOverlayBatcher?.close();
   sharedRoomMessageOverlayBatcher = null;
+  sharedAccountActivityHub?.close();
+  sharedAccountActivityHub = null;
   setRoomEventBridgeInterestPredicate(null);
 }
 
 export function registerApiRoutes(app: Express): void {
+  attachmentCleanupTimer ??= setInterval(() => { void drainAttachmentDeletions().catch(() => {}); }, 60_000);
+  attachmentCleanupTimer.unref();
   const roomEventBroker = getRoomEventBroker();
   sharedRoomMessageOverlayBatcher ??= createRoomMessageOverlayBatcher();
   const roomMessageOverlayBatcher = sharedRoomMessageOverlayBatcher;
@@ -246,7 +323,7 @@ export function registerApiRoutes(app: Express): void {
     getProjectById,
     resolveExistingRoomRequest,
     getGitRoomBindingForRoom,
-    isRepoBackedRoomId,
+    isRepoBackedRoomId: isRepoRoomLocator,
     resolveGitHubRoomEntryDecision,
     resolveProjectRoomEntryDecision,
   } satisfies RoomEntryRouteDeps;
@@ -259,6 +336,7 @@ export function registerApiRoutes(app: Express): void {
   const githubIntegrationRouteDeps = {
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireAdmin,
     requireParticipant,
     getProjectAccessRoomId,
@@ -268,8 +346,8 @@ export function registerApiRoutes(app: Express): void {
   const legacyProjectRouteDeps = {
     resolveRequestAuth,
     resolveCanonicalRoomRequestId,
-    isRepoBackedRoomId,
-    isRepoBackedProject,
+    isRepoBackedRoomId: isRepoRoomLocator,
+    isRepoBackedProject: isRepoAccessRoom,
     resolveRepoRoomAccessDecision,
     resolveProjectRepoRoomAccessDecision,
     replyRepoRoomAccessDecision,
@@ -278,6 +356,8 @@ export function registerApiRoutes(app: Express): void {
     rememberHumanRoomParticipant,
     rememberAccountRoom: upsertAccountRoomRecent,
     getGitRoomBindingForRoom,
+    resolveRoomMembershipDecision,
+    replyRoomMembershipDecision,
   } satisfies LegacyProjectRouteDeps;
 
   const legacyProjectMessageRouteDeps = {
@@ -288,6 +368,7 @@ export function registerApiRoutes(app: Express): void {
     requireParticipant,
     parseOptionalAgentPromptKind,
     parseOptionalReplyToMessageId,
+    parseOptionalThreadRootMessageId,
     shouldIncludePromptOnlyMessages,
     emitProjectMessage,
     rememberRoomParticipantFromMessage,
@@ -319,6 +400,7 @@ export function registerApiRoutes(app: Express): void {
     resolveRequestProjectRepoAccessRoomName,
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireParticipant,
     parseOptionalAgentPromptKind,
     parseOptionalReplyToMessageId,
@@ -332,10 +414,10 @@ export function registerApiRoutes(app: Express): void {
   const roomPresenceRouteDeps = {
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireAdmin,
     requireParticipant,
     rememberAgentRoomParticipant,
-    maybeEmitStaleWorkPrompt,
     emitProjectMessage,
   } satisfies RoomPresenceRouteDeps;
 
@@ -343,6 +425,7 @@ export function registerApiRoutes(app: Express): void {
     reasoningEvents,
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireParticipant,
   } satisfies RoomReasoningRouteDeps;
 
@@ -353,6 +436,7 @@ export function registerApiRoutes(app: Express): void {
     concludeFocusRoom,
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireAdmin,
     requireParticipant,
     resolveProjectRole,
@@ -374,8 +458,13 @@ export function registerApiRoutes(app: Express): void {
     getTaskById,
     getTaskOwnershipState,
     updateTask,
+    updateTaskLinkingTicket,
+    refreshLinkedTicket: async (roomId: string, externalRef: string) => {
+      await getDefaultTrackerSync()?.refreshLinkedCard(roomId, externalRef);
+    },
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireAdmin,
     requireParticipant,
     resolveProjectRole,
@@ -394,11 +483,13 @@ export function registerApiRoutes(app: Express): void {
     getGitRoomBindingForRoom,
     ensureTaskGitRoomForActiveWorkLease,
     emitProjectMessage,
+    replayStoredPullRequestMerge: replayStoredPullRequestMergeForTask,
   } satisfies RoomTaskRouteDeps;
 
   const roomEventRouteDeps = {
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireParticipant,
     getProjectAccessRoomId,
   } satisfies RoomEventRouteDeps;
@@ -407,6 +498,7 @@ export function registerApiRoutes(app: Express): void {
     artifactEvents,
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireParticipant,
     getActiveTaskLeases,
     getRoomSharedArtifactByIdentityKey,
@@ -432,6 +524,7 @@ export function registerApiRoutes(app: Express): void {
     ensureTaskGitRoomForActiveWorkLease,
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireAdmin,
     requireParticipant,
     normalizeOptionalString,
@@ -445,8 +538,10 @@ export function registerApiRoutes(app: Express): void {
   } satisfies RoomBoardRouteDeps;
 
   const roomMetadataRouteDeps = {
+    getRoomCompanyAppearance,
     resolveCanonicalRoomRequestId,
     resolveRoomOrReply,
+    resolveRoomRequestOrReply,
     requireAdmin,
     updateProjectDisplayName,
     resolveProjectRole,
@@ -455,20 +550,23 @@ export function registerApiRoutes(app: Express): void {
   } satisfies RoomMetadataRouteDeps;
 
   const roomJoinRouteDeps = {
+    getRoomCompanyAppearance,
     resolveCanonicalRoomRequestId,
-    isRepoBackedRoomId,
+    isRepoBackedRoomId: isRepoRoomLocator,
     resolveRepoRoomAccessDecision,
     replyRepoRoomAccessDecision,
     resolveRoomOrReply,
     getProjectAccessRoomId,
     getGitRoomBindingForRoom,
-    isRepoBackedProject,
+    isRepoBackedProject: isRepoAccessRoom,
     resolveProjectRepoRoomAccessDecision,
     resolveProjectRole,
     rememberHumanRoomParticipant,
     rememberAccountRoom: upsertAccountRoomRecent,
-    assignInitialProjectAdmin: ({ projectId, accountId }) =>
-      assignProjectAdminIfRoomHasNoAdmins(projectId, accountId),
+    resolveExistingRoomRequest,
+    claimRoomAsCreator: ({ projectId, accountId }) => claimRoomAsCreator(projectId, accountId),
+    resolveRoomMembershipDecision,
+    replyRoomMembershipDecision,
     toRoomResponse,
   } satisfies RoomJoinRouteDeps;
 
@@ -480,15 +578,30 @@ export function registerApiRoutes(app: Express): void {
   registerGitHubIntegrationSetupRoute(app, githubIntegrationRouteDeps);
 
   registerHealthRoutes(app);
+  // Remote MCP tool calls run this same app in process (no network, no token).
+  sharedRemoteMcpSessions?.close();
+  sharedRemoteMcpSessions = new RemoteMcpSessions({ dispatcher: new InProcessDispatcher(app) });
+  registerRemoteMcpRoutes(app, { sessions: sharedRemoteMcpSessions });
+  registerMcpOAuthRoutes(app);
 
   registerGitHubAppCallbackRoute(app);
 
   registerGitHubWebhookRoutes(app, githubWebhookRouteDeps);
+  registerTrackerWebhookRoutes(app);
 
   registerAuthRoutes(app);
   registerAppLoginRoutes(app);
+  registerOrganizationConsentRoutes(app);
   registerConversationRoutes(app);
   registerAccountRoomRoutes(app);
+  registerAccountUnreadRoutes(app);
+  registerAccountActivityStreamRoute(app, { hub: getAccountActivityHub(), getAccountRoomsForAccount });
+  registerMyWorkRoute(app);
+  registerConnectorRoutes(app);
+  registerTrackerRuleRoutes(app);
+  registerJevMetricsRoute(app);
+  registerAccountOrganizationRoutes(app);
+  registerOrganizationRoomRoutes(app);
   registerDesktopPushRoutes(app);
 
   registerGitHubIntegrationRoutes(app, githubIntegrationRouteDeps);
@@ -501,7 +614,15 @@ export function registerApiRoutes(app: Express): void {
 
   registerRoomJoinRoutes(app, roomJoinRouteDeps);
   registerRoomMessageRoutes(app, roomMessageRouteDeps);
+  registerDemoMarkRoutes(app, {
+    resolveProjectRole,
+    liveDemoHub,
+    participantRoom: (req, res) => resolveParticipantRoom(req, res, roomMessageRouteDeps),
+  });
   registerRoomKnowledgeRoutes(app, roomMessageRouteDeps);
+  registerWakeRuleRoutes(app, roomMessageRouteDeps);
+  registerJobAgentRoutes(app, roomMessageRouteDeps);
+  registerWakeRuleLinkRoutes(app);
   registerRoomPresenceRoutes(app, roomPresenceRouteDeps);
   registerSupervisorHostGrantRoutes(app, roomPresenceRouteDeps);
   registerExecutionDelegationRoutes(app, roomPresenceRouteDeps);
@@ -520,6 +641,13 @@ export function registerApiRoutes(app: Express): void {
   registerRoomArtifactRoutes(app, roomArtifactRouteDeps);
   registerRoomPullRequestDiffRoutes(app, roomPullRequestDiffRouteDeps);
   registerConversationRoutingRoutes(app, { ...roomMetadataRouteDeps, requireParticipant });
+  registerRoomTrackerFilterRoutes(app, { ...roomMetadataRouteDeps, requireParticipant });
+  registerRoomSettingsRoutes(app, { ...roomMetadataRouteDeps, requireParticipant });
+  registerRoomHistorySummaryRoutes(app, { ...roomMetadataRouteDeps, requireParticipant });
+  registerRoomNotificationPreferenceRoutes(app, roomMessageRouteDeps);
+  registerRoomMemberRoutes(app, roomMessageRouteDeps);
+  registerRoomInviteRoutes(app, roomMessageRouteDeps);
+  registerAgentAskRoutes(app, roomMessageRouteDeps);
   registerRoomMetadataRoutes(app, roomMetadataRouteDeps);
   registerRentalProviderRoutes(app, {
     createListing,
@@ -549,4 +677,7 @@ export function registerApiRoutes(app: Express): void {
       return room.id;
     },
   });
+  registerContentDeletionRoutes(app, { resolveCanonicalRoomRequestId, resolveRoomOrReply, requireParticipant, requireAdmin, resolveProjectRole });
+  // The LetAgents API (shared/api contract); its routes are listed in v1/areas.ts.
+  registerApiV1Routes(app);
 }

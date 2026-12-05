@@ -1,529 +1,313 @@
 <template>
-  <div
-    class="desktop-modal-backdrop"
-    data-testid="new-room-modal"
-    @click.self="requestClose"
-  >
-    <section
-      ref="dialogElement"
-      class="desktop-new-room-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="new-room-title"
-      :aria-describedby="descriptionId"
-      :aria-busy="busy ? 'true' : 'false'"
-      tabindex="-1"
-      @keydown.esc.prevent="requestClose"
-      @keydown.tab="handleDialogTab"
-    >
-      <header class="desktop-new-room-header">
-        <div class="desktop-new-room-heading">
-          <p class="desktop-new-room-kicker">New room</p>
-          <h2 id="new-room-title">{{ title }}</h2>
-          <p :id="descriptionId">{{ description }}</p>
-        </div>
-        <div class="desktop-new-room-header-actions">
-          <button
-            v-if="showBack"
-            class="desktop-new-room-back"
-            type="button"
-            :disabled="busy"
-            data-testid="new-room-back"
-            @click="emit('back')"
-          >
-            Back
-          </button>
-          <button
-            class="desktop-modal-close"
-            type="button"
-            aria-label="Close new room dialog"
-            :disabled="busy"
-            @click="requestClose"
-          >
-            <X aria-hidden="true" />
-          </button>
-        </div>
-      </header>
+  <div class="desktop-modal-backdrop" data-testid="new-room-modal" @click.self="requestClose">
+    <section ref="dialogElement" class="desktop-new-room-modal desktop-new-room-flow" :data-step="visibleStep" role="dialog" aria-modal="true"
+      aria-labelledby="new-room-title" :aria-busy="busy" :data-input="inputMode" tabindex="-1"
+      @pointerdown.capture="inputMode = 'pointer'" @keydown.capture="inputMode = 'keyboard'"
+      @keydown.esc.prevent="handleEscape" @keydown.tab="handleDialogTab">
+      <NewRoomFrame tab="" :tabs="[]" :show-tabs="false" :title="title" description="">
+        <template #header-actions>
+          <button class="new-room-icon-button" type="button" aria-label="Close new room dialog" :disabled="!canDismiss" @click="requestClose"><X aria-hidden="true" /></button>
+        </template>
 
-      <div class="desktop-new-room-body" :data-step="step">
-        <!-- Chooser -->
-        <div v-if="step === 'chooser'" class="desktop-new-room-chooser" data-testid="new-room-chooser">
-          <button
-            v-for="intent in intents"
-            :key="intent.id"
-            class="desktop-new-room-choice"
-            type="button"
-            :data-primary="intent.primary ? 'true' : 'false'"
-            :data-testid="intent.testId"
-            :disabled="busy"
-            @click="handleIntent(intent.event)"
-          >
-            <span class="desktop-new-room-icon">
-              <component :is="intent.icon" aria-hidden="true" />
-            </span>
-            <span class="desktop-new-room-copy">
-              <strong>{{ intent.title }}</strong>
-              <small>{{ intent.description }}</small>
-            </span>
-            <span v-if="intent.primary" class="desktop-new-room-choice-cta">Continue</span>
-          </button>
+        <div v-if="projectPicker" class="desktop-new-room-modes" aria-label="Project source">
+          <button type="button" :aria-pressed="visibleStep === 'project'" :disabled="busy" data-testid="new-room-existing-project" @click="emit('chooseProject')">Open existing</button>
+          <button type="button" :aria-pressed="visibleStep === 'new_project'" :disabled="busy" data-testid="new-room-new-project" @click="emit('chooseNewProject')">New project</button>
         </div>
 
-        <!-- Project -->
-        <div v-else-if="step === 'project'" class="desktop-new-room-step" data-testid="new-room-project-step">
-          <button
-            class="desktop-new-room-action-button primary desktop-new-room-full-button"
-            type="button"
-            :disabled="busy"
-            data-testid="new-room-open-project"
-            @click="emit('openProject')"
-          >
-            {{ projectSelection ? "Change folder" : "Choose project folder" }}
-          </button>
-
-          <div
-            v-if="projectSelection"
-            class="desktop-new-room-project-preview"
-            data-testid="new-room-project-preview"
-          >
-            <dl>
-              <div>
-                <dt>Project folder</dt>
-                <dd :title="projectSelection.folderLabel">{{ projectSelection.folderLabel }}</dd>
-              </div>
-              <div>
-                <dt>Found using</dt>
-                <dd>{{ projectSelection.sourceLabel }}</dd>
-              </div>
-              <div>
-                <dt>Room</dt>
-                <dd :title="projectSelection.roomName">{{ projectSelection.roomName }}</dd>
-              </div>
-
-              <div v-if="projectSelection.repoStatus?.branch">
-                <dt>Branch</dt>
-                <dd>{{ projectSelection.repoStatus.branch }}</dd>
-              </div>
-            </dl>
-            <p v-if="projectSelection.warning" class="desktop-new-room-warning">
-              {{ projectSelection.warning }}
-            </p>
-            <button
-              class="desktop-new-room-action-button primary desktop-new-room-full-button"
-              type="button"
-              :disabled="busy"
-              data-testid="new-room-confirm-project"
-              @click="emit('confirmProject')"
-            >
-              Open project room
-            </button>
-          </div>
-        </div>
-
-        <!-- Standalone -->
-        <form
-          v-else-if="step === 'standalone'"
-          class="desktop-new-room-step"
-          data-testid="new-room-standalone-step"
-          @submit.prevent="emit('createStandalone')"
-        >
-          <label class="desktop-new-room-field">
-            <span>Room name</span>
-            <input
-              v-model="roomName"
-              type="text"
-              maxlength="80"
-              placeholder="Team sync"
-              autocomplete="off"
-              spellcheck="false"
-              :disabled="busy"
-              data-testid="new-room-name-input"
-            />
+        <form v-if="visibleStep === 'new_project'" id="new-room-create-form" data-testid="new-room-create-project-step" @submit.prevent="emit('createProject')">
+          <label class="new-room-field">
+            <span>Project name</span>
+            <input v-model="projectName" type="text" maxlength="80" placeholder="e.g. pocket-notes" autocomplete="off"
+              :disabled="busy" :aria-invalid="Boolean(projectCreationError)" :aria-describedby="projectCreationError ? 'new-room-create-error' : undefined" data-testid="new-room-project-name" />
           </label>
-
-          <fieldset class="desktop-new-room-storage" :disabled="busy">
-            <legend>Storage</legend>
-            <label class="desktop-new-room-storage-option" data-testid="new-room-storage-cloud">
-              <input v-model="storage" type="radio" value="cloud" />
-              <span>
-                <strong>Shared online</strong>
-                <small>Creates an invite code teammates can use.</small>
-              </span>
-            </label>
-            <label class="desktop-new-room-storage-option" data-testid="new-room-storage-local">
-              <input v-model="storage" type="radio" value="local" />
-              <span>
-                <strong>Only on this Mac</strong>
-                <small>Stays on this device until you publish it.</small>
-              </span>
-            </label>
-          </fieldset>
-
-          <button
-            class="desktop-new-room-action-button primary desktop-new-room-full-button"
-            type="submit"
-            :disabled="busy || !canSubmitStandalone"
-            data-testid="new-room-create-standalone"
-            :aria-busy="activeAction === 'create_standalone' ? 'true' : 'false'"
-          >
-            {{ storage === "local" ? "Create local room" : "Create shared room" }}
-          </button>
+          <div class="new-room-field-heading"><span>Location</span><button class="desktop-new-room-text-button" type="button" :disabled="busy" :aria-expanded="showParentPath" @click="showParentPath = !showParentPath">Enter path</button></div>
+          <div class="new-room-folder">
+            <FolderOpen aria-hidden="true" />
+            <div><strong>{{ parentLabel }}</strong><small :title="projectParent">{{ projectParent }}</small></div>
+            <button class="new-room-button" type="button" :disabled="busy" data-testid="new-room-pick-project-parent" @click="emit('pickProjectParent')">{{ activeAction === 'pick_project_parent' ? 'Choosing…' : projectParent ? 'Change' : 'Browse' }}</button>
+          </div>
+          <label v-if="showParentPath" class="new-room-field desktop-new-room-path-field">
+            <span>Location path</span><input v-model="projectParent" type="text" :placeholder="pathExamples.parent" autocomplete="off" autocapitalize="off" spellcheck="false" :disabled="busy" data-testid="new-room-project-parent" />
+          </label>
+          <p v-if="projectParent.trim()" class="new-room-hint desktop-new-room-destination" data-testid="new-room-project-destination">New folder <span>{{ joinLocalPath(projectParent, projectName.trim() || 'your-project') }}</span></p>
+          <p v-if="projectCreationError" id="new-room-create-error" class="new-room-error" role="alert">{{ projectCreationError }}</p>
         </form>
 
-        <!-- Join -->
-        <form
-          v-else-if="step === 'join'"
-          class="desktop-new-room-step"
-          data-testid="new-room-join-step"
-          @submit.prevent="emit('join')"
-        >
-          <label class="desktop-new-room-field">
-            <span>Invite code or room URL</span>
-            <input
-              ref="joinInputElement"
-              v-model="joinCode"
-              type="text"
-              placeholder="ABCD-1234 or https://letagents.chat/in/…"
-              autocomplete="off"
-              autocapitalize="characters"
-              spellcheck="false"
-              :disabled="busy"
-              :aria-invalid="joinError ? 'true' : 'false'"
-              :aria-describedby="joinError ? 'new-room-join-error' : 'new-room-join-hint'"
-              data-testid="new-room-join-input"
-            />
-            <small id="new-room-join-hint" class="desktop-new-room-hint">
-              Paste an invite code or a LetAgents room link.
-            </small>
-            <small
-              v-if="joinError"
-              id="new-room-join-error"
-              class="desktop-new-room-field-error"
-              role="alert"
-            >
-              {{ joinError }}
-            </small>
-          </label>
-          <button
-            class="desktop-new-room-action-button primary desktop-new-room-full-button"
-            type="submit"
-            :disabled="busy || !canSubmitJoin"
-            data-testid="new-room-join-submit"
-            :aria-busy="activeAction === 'join' ? 'true' : 'false'"
-          >
-            Join room
-          </button>
+        <div v-else-if="visibleStep === 'project'" data-testid="new-room-project-step">
+          <div class="new-room-field-heading"><span>Project folder</span><button type="button" class="desktop-new-room-text-button" :disabled="busy" :aria-expanded="showProjectPath" @click="showProjectPath = !showProjectPath">Enter path</button></div>
+          <div class="new-room-folder">
+            <FolderOpen aria-hidden="true" />
+            <div><strong>{{ projectSelection?.folderLabel || 'On this device' }}</strong><small :title="projectSelection?.repoPath || ''">{{ projectSelection?.repoPath }}</small></div>
+            <button class="new-room-button" type="button" :disabled="busy" data-testid="new-room-open-project" @click="emit('openProject')">{{ activeAction === 'pick_project' ? 'Choosing…' : 'Browse' }}</button>
+          </div>
+          <form v-if="showProjectPath || projectPathError" class="new-room-field desktop-new-room-path-field" data-testid="new-room-project-path-form" @submit.prevent="emit('openProjectPath')">
+            <label for="new-room-project-path-input">Folder path</label>
+            <div class="desktop-new-room-path-row">
+              <input id="new-room-project-path-input" ref="projectPathInputElement" v-model="projectPath" type="text" :placeholder="pathExamples.project" autocomplete="off" autocapitalize="off" spellcheck="false" :disabled="busy" :aria-invalid="Boolean(projectPathError)" :aria-describedby="projectPathError ? 'new-room-project-path-error' : undefined" data-testid="new-room-project-path-input" />
+              <button class="new-room-button" type="submit" :disabled="busy || !projectPath.trim()" data-testid="new-room-project-path-submit">{{ activeAction === 'open_project_path' ? 'Opening…' : 'Use path' }}</button>
+            </div>
+            <small v-if="projectPathError" id="new-room-project-path-error" class="new-room-error" role="alert">{{ projectPathError }}</small>
+          </form>
+          <section v-if="recentProjectFolders.length" class="desktop-new-room-recent" aria-labelledby="new-room-recent-title" data-testid="new-room-recent-folders">
+            <h3 id="new-room-recent-title">Recent folders</h3>
+            <button v-for="folder in recentProjectFolders" :key="folder.path" type="button" :disabled="busy" :title="folder.path" data-testid="new-room-recent-folder" @click="emit('openProjectPath', folder.path)">
+              <FolderOpen aria-hidden="true" /><span><strong>{{ folder.label }}</strong><small>{{ folder.path }}</small></span><ChevronRight aria-hidden="true" />
+            </button>
+          </section>
+        </div>
+
+        <form v-else-if="visibleStep === 'standalone'" id="new-room-blank-form" class="desktop-room-draft" data-testid="new-room-standalone-step"
+          @submit.prevent="submitDraft">
+          <div class="desktop-room-draft-scope">
+            <template v-if="projectSelection">
+              <CompanyAvatar v-if="projectOwner" :login="projectOwner" :avatar-url="projectCompany?.avatarUrl ?? null" size="s" />
+              <Laptop v-else aria-hidden="true" />
+              {{ projectOwner || projectLocation }}
+            </template>
+            <FilterDropdown v-else-if="organizationOptions.length > 1" class="desktop-room-picker desktop-room-organization-picker" data-testid="new-room-organization"
+              :model-value="organizationId" label="Organization" :options="organizationOptions" :disabled="busy" @update:model-value="selectOrganization">
+              <template #trigger="{ option }">
+                <CompanyAvatar v-if="option" :class="{ 'desktop-room-personal-avatar': option.id === 'personal' }" :login="option.label" :avatar-url="companyFor(option.id)?.avatarUrl ?? null" size="s" />
+                <span>{{ option?.label }}</span>
+              </template>
+              <template #option="{ option }">
+                <CompanyAvatar :class="{ 'desktop-room-personal-avatar': option.id === 'personal' }" :login="option.label" :avatar-url="companyFor(option.id)?.avatarUrl ?? null" size="s" />
+                <span class="work-option-label">{{ option.label }}</span>
+              </template>
+            </FilterDropdown>
+            <template v-else><UserRound aria-hidden="true" /> Personal</template>
+            <span aria-hidden="true">/</span>
+            {{ projectSelection ? 'Project room' : 'Room' }}
+          </div>
+
+          <div v-if="projectSelection" :key="projectSelection.repoPath ?? projectSelection.roomIdentifier" class="desktop-room-project" :data-reveal="revealProject" data-testid="new-room-project-preview">
+            <div class="desktop-room-draft-identity">
+              <span class="desktop-room-draft-mark"><Folder aria-hidden="true" /></span>
+              <div class="desktop-room-draft-title">
+                <span>{{ projectSelection.roomName }}</span>
+                <small v-if="projectRepository">{{ projectRepository }}</small>
+              </div>
+            </div>
+            <div class="desktop-room-project-connection">
+              <div class="desktop-room-project-row">
+                <button type="button" class="desktop-room-project-pick" :disabled="busy" :title="projectSelection.repoPath ?? ''" aria-label="Change project" @click="emit('chooseProject')">
+                  <FolderOpen aria-hidden="true" /><span>{{ projectSelection.repoPath || projectSelection.folderLabel }}</span>
+                </button>
+                <button type="button" class="new-room-icon-button" aria-label="Remove project" :disabled="busy" @click="emit('removeProject')"><X aria-hidden="true" /></button>
+              </div>
+              <div v-if="projectSelection.repoStatus?.branch" class="desktop-room-project-branch">
+                <GitBranch aria-hidden="true" />{{ projectSelection.repoStatus.branch }}
+              </div>
+            </div>
+          </div>
+
+          <div v-else>
+            <label class="desktop-room-draft-identity">
+              <span class="desktop-room-draft-mark"><MessageSquare aria-hidden="true" /></span>
+              <span class="desktop-room-sr-only">Room name</span>
+              <input ref="nameElement" v-model="roomName" class="desktop-room-draft-name" type="text" maxlength="80" placeholder="Room name" autocomplete="off" spellcheck="false"
+                :disabled="busy" data-testid="new-room-name-input" />
+            </label>
+            <div class="desktop-room-project-connection">
+              <button type="button" class="desktop-room-project-pick" :disabled="busy" data-testid="new-room-add-project" @click="emit('chooseProject')">
+                <Folder aria-hidden="true" /><span>Add project</span><Plus aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          <div class="desktop-room-draft-access" data-testid="new-room-storage">
+            <template v-if="projectSelection">
+              <component :is="projectAccessIcon" aria-hidden="true" />{{ projectAccess }}
+            </template>
+            <template v-else-if="organizationId !== 'personal'">
+              <Lock aria-hidden="true" />Invite only
+            </template>
+            <FilterDropdown v-else class="desktop-room-picker desktop-room-access-picker" :model-value="storage" label="Room access"
+              :options="accessOptions" :disabled="busy" @update:model-value="selectPersonalStorage">
+              <template #trigger="{ option }">
+                <component :is="option?.id === 'local' ? Laptop : Lock" aria-hidden="true" /><span>{{ option?.label }}</span>
+              </template>
+              <template #option="{ option }">
+                <component :is="option.id === 'local' ? Laptop : Lock" aria-hidden="true" /><span class="work-option-label">{{ option.label }}</span>
+              </template>
+            </FilterDropdown>
+          </div>
+          <p v-if="!projectSelection && companyUnavailable" class="new-room-error" role="status">
+            {{ company?.login }} is unavailable. Choose another organization.
+          </p>
         </form>
 
-        <!-- Working -->
-        <div
-          v-else-if="step === 'working'"
-          class="desktop-new-room-step desktop-new-room-working"
-          data-testid="new-room-working-step"
-          role="status"
-          aria-live="polite"
-        >
-          <div class="desktop-new-room-spinner" aria-hidden="true" />
-          <p>{{ statusMessage || "Working…" }}</p>
-        </div>
+        <form v-else-if="visibleStep === 'join'" id="new-room-join-form" data-testid="new-room-join-step" @submit.prevent="emit('join')">
+          <label class="new-room-field">
+            <span>Invite code or room link</span>
+            <input v-model="joinCode" type="text" placeholder="ABCD-1234" autocomplete="off" autocapitalize="characters" spellcheck="false"
+              :disabled="busy" :aria-invalid="Boolean(joinError)" :aria-describedby="joinError ? 'new-room-join-error' : undefined" data-testid="new-room-join-input" />
+            <small v-if="joinError" id="new-room-join-error" class="new-room-error" role="alert">{{ joinError }}</small>
+          </label>
+        </form>
 
-        <!-- Success -->
-        <div
-          v-else-if="step === 'success' && success"
-          class="desktop-new-room-step desktop-new-room-success"
-          data-testid="new-room-success-step"
-        >
-          <p class="desktop-new-room-success-kicker" role="status" aria-live="polite">
-            Room ready
-          </p>
-          <h3>{{ success.roomName }}</h3>
-          <p class="desktop-new-room-success-meta">{{ success.storageLabel }}</p>
+        <p v-else-if="step === 'error'" ref="errorElement" class="new-room-error" role="alert" tabindex="-1">{{ feedback || 'Something went wrong.' }}</p>
+        <p v-if="feedback && step !== 'error' && !joinError" :class="feedbackState === 'error' ? 'new-room-error' : 'new-room-hint'"
+          :role="feedbackState === 'error' ? 'alert' : 'status'">{{ feedback }}</p>
+        <span v-if="busy" class="desktop-room-sr-only" role="status">{{ busyLabel }}</span>
 
-          <div
-            v-if="success.inviteCode"
-            class="desktop-new-room-invite"
-            data-testid="new-room-invite-code"
-          >
-            <code>{{ success.inviteCode }}</code>
-            <button
-              class="desktop-new-room-action-button"
-              type="button"
-              data-testid="new-room-copy-code"
-              @click="emit('copyCode')"
-            >
-              Copy code
-            </button>
-          </div>
+        <template #footer>
+          <button v-if="step === 'error'" class="new-room-cancel" type="button" data-testid="new-room-error-back" @click="emit('back')">Back</button>
+          <button v-else-if="visibleStep === 'standalone'" class="new-room-cancel desktop-room-draft-secondary" type="button"
+            :disabled="busy" data-testid="new-room-join-entry" @click="emit('chooseJoin')"><KeyRound aria-hidden="true" />Join a room</button>
+          <button v-else class="new-room-cancel desktop-room-draft-secondary" type="button" :disabled="busy"
+            data-testid="new-room-back" @click="emit('back')"><ArrowLeft aria-hidden="true" />Back</button>
 
-          <div class="desktop-new-room-success-actions">
-            <button
-              class="desktop-new-room-action-button primary"
-              type="button"
-              data-testid="new-room-open-success"
-              @click="emit('openSuccess')"
-            >
-              Open room
-            </button>
-            <button
-              class="desktop-new-room-action-button"
-              type="button"
-              data-testid="new-room-done"
-              @click="emit('dismissSuccess')"
-            >
-              Done
-            </button>
-          </div>
-        </div>
-
-        <!-- Error -->
-        <div
-          v-else-if="step === 'error'"
-          class="desktop-new-room-step desktop-new-room-error-step"
-          data-testid="new-room-error-step"
-        >
-          <p
-            ref="errorElement"
-            class="desktop-new-room-feedback"
-            data-state="error"
-            role="alert"
-            aria-live="assertive"
-            tabindex="-1"
-          >
-            {{ feedback || "Something went wrong." }}
-          </p>
-          <div class="desktop-new-room-success-actions">
-            <button
-              class="desktop-new-room-action-button primary"
-              type="button"
-              data-testid="new-room-retry"
-              :disabled="busy"
-              @click="emit('retry')"
-            >
-              Retry
-            </button>
-            <button
-              class="desktop-new-room-action-button"
-              type="button"
-              data-testid="new-room-error-back"
-              :disabled="busy"
-              @click="emit('back')"
-            >
-              Back
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <p
-        v-if="feedback && step !== 'error'"
-        class="desktop-new-room-feedback"
-        :data-state="feedbackState"
-        :role="feedbackState === 'error' ? 'alert' : 'status'"
-        :aria-live="feedbackState === 'error' ? 'assertive' : 'polite'"
-      >
-        {{ feedback }}
-      </p>
+          <button v-if="step === 'error'" class="new-room-primary" type="button" data-testid="new-room-retry" @click="emit('retry')">Try again</button>
+          <button v-else-if="visibleStep === 'new_project'" class="new-room-primary" type="submit" form="new-room-create-form"
+            :disabled="busy || !projectName.trim() || !projectParent.trim()" data-testid="new-room-create-project">{{ busy ? busyLabel : 'Create project' }}</button>
+          <button v-else-if="visibleStep === 'standalone'" ref="confirmProjectElement" class="new-room-primary" type="submit" form="new-room-blank-form"
+            :disabled="!canSubmitDraft" :data-testid="projectSelection ? 'new-room-confirm-project' : 'new-room-create-standalone'">{{ busy ? busyLabel : projectSelection ? 'Open room' : 'Create room' }}</button>
+          <button v-else-if="visibleStep === 'join'" class="new-room-primary" type="submit" form="new-room-join-form"
+            :disabled="busy || !canSubmitJoin" data-testid="new-room-join-submit">{{ busy ? busyLabel : 'Join room' }}</button>
+        </template>
+      </NewRoomFrame>
     </section>
   </div>
 </template>
 
 <script setup lang="ts">
-import type { Component } from "vue";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { FolderOpen, Hash, KeyRound, X } from "@lucide/vue";
-import type {
-  NewRoomActiveAction,
-  NewRoomStep,
-  NewRoomStorageChoice,
-  NewRoomSuccessState,
-  PendingProjectRoomSelection,
-} from "../../../composables/useDesktopNewRoomModal";
-import {
-  currentFocusableElement,
-  restoreFocus,
-  trapFocusInDialog,
-} from "./modal-focus";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { ArrowLeft, ChevronRight, Cloud, Folder, FolderOpen, GitBranch, KeyRound, Laptop, Lock, MessageSquare, Plus, UserRound, X } from '@lucide/vue';
+import NewRoomFrame from '../../../../../../../shared/ui/NewRoomFrame.vue';
+import FilterDropdown from '../../../../../../../shared/ui/FilterDropdown.vue';
+import type { NewRoomActiveAction, NewRoomCompany, NewRoomRecentProjectFolder, NewRoomStep, NewRoomStorageChoice, PendingProjectRoomSelection } from '../../../composables/useDesktopNewRoomModal';
+import CompanyAvatar from '../company/CompanyAvatar.vue';
+import { currentFocusableElement, restoreFocus, trapFocusInDialog } from './modal-focus';
+import { joinLocalPath, localPathBasename, localPathExamples } from '../../../domain/local-path';
 
 const props = defineProps<{
-  step: NewRoomStep;
-  busy: boolean;
-  activeAction: NewRoomActiveAction;
-  feedback: string | null;
-  feedbackState: "info" | "error" | "success";
-  projectSelection: PendingProjectRoomSelection | null;
-  success: NewRoomSuccessState | null;
-  statusMessage: string | null;
-  joinError: string | null;
-  canSubmitJoin: boolean;
-  canSubmitStandalone: boolean;
+  step: NewRoomStep; busy: boolean; canDismiss: boolean; activeAction: NewRoomActiveAction;
+  feedback: string | null; feedbackState: 'info' | 'error' | 'success';
+  projectSelection: PendingProjectRoomSelection | null; projectPathError: string | null;
+  projectCreationError: string | null; recentProjectFolders: readonly NewRoomRecentProjectFolder[];
+  companies: readonly NewRoomCompany[];
+  statusMessage: string | null; joinError: string | null;
+  canSubmitJoin: boolean; canSubmitStandalone: boolean;
 }>();
-
-const joinCode = defineModel<string>("joinCode", { required: true });
-const roomName = defineModel<string>("roomName", { required: true });
-const storage = defineModel<NewRoomStorageChoice>("storage", { required: true });
-
+const joinCode = defineModel<string>('joinCode', { required: true });
+const roomName = defineModel<string>('roomName', { required: true });
+const storage = defineModel<NewRoomStorageChoice>('storage', { required: true });
+const company = defineModel<NewRoomCompany | null>('company', { required: true });
+const projectPath = defineModel<string>('projectPath', { default: '' });
+const projectName = defineModel<string>('projectName', { default: '' });
+const projectParent = defineModel<string>('projectParent', { default: '' });
 const emit = defineEmits<{
-  back: [];
-  chooseJoin: [];
-  chooseProject: [];
-  chooseStandalone: [];
-  close: [];
-  confirmProject: [];
-  copyCode: [];
-  createStandalone: [];
-  dismissSuccess: [];
-  join: [];
-  openProject: [];
-  openSuccess: [];
-  retry: [];
+  back: []; chooseJoin: []; chooseProject: []; chooseNewProject: []; removeProject: [];
+  close: []; confirmProject: []; createStandalone: []; createProject: [];
+  join: []; openProject: []; openProjectPath: [path?: string]; pickProjectParent: []; retry: [];
 }>();
+
+const inputMode = ref<'pointer' | 'keyboard'>('keyboard');
+const revealProject = ref(false);
+const visibleStep = computed(() => props.step === 'working'
+  ? props.activeAction === 'join' ? 'join' : 'standalone'
+  : props.step);
+const projectPicker = computed(() => visibleStep.value === 'project' || visibleStep.value === 'new_project');
+const title = computed(() => projectPicker.value ? 'Choose project' : visibleStep.value === 'join' ? 'Join room' : 'New room');
+const busyLabel = computed(() => props.statusMessage || 'Creating…');
+const showProjectPath = ref(false);
+const showParentPath = ref(false);
+const parentLabel = computed(() => localPathBasename(projectParent.value.trim()) || 'Choose a location');
+const pathExamples = localPathExamples();
+
+const organizationId = computed(() => storage.value === 'company' ? company.value?.id ?? 'personal' : 'personal');
+const companyFor = (id: string) => props.companies.find(item => item.id === id);
+const companyUnavailable = computed(() =>
+  storage.value === 'company' && (!company.value || !companyFor(company.value.id)));
+const organizationOptions = computed(() => [
+  { id: 'personal', label: 'Personal' },
+  ...props.companies.map(item => ({ id: item.id, label: item.login })),
+  ...(companyUnavailable.value && company.value
+    ? [{ id: company.value.id, label: company.value.login, disabled: true }]
+    : []),
+]);
+const accessOptions = [{ id: 'cloud', label: 'Invite only' }, { id: 'local', label: 'Only on this device' }];
+const personalStorage = ref<'cloud' | 'local'>(storage.value === 'local' ? 'local' : 'cloud');
+const canSubmitDraft = computed(() =>
+  !props.busy && (Boolean(props.projectSelection) || (props.canSubmitStandalone && !companyUnavailable.value)));
+
+function submitDraft() {
+  if (!canSubmitDraft.value) return;
+  if (props.projectSelection) emit('confirmProject');
+  else emit('createStandalone');
+}
+function selectOrganization(id: string) {
+  if (props.busy) return;
+  const selected = companyFor(id);
+  if (selected) {
+    company.value = selected;
+    storage.value = 'company';
+  } else if (id === 'personal') {
+    company.value = null;
+    storage.value = personalStorage.value;
+  }
+}
+function selectPersonalStorage(value: string) {
+  if (props.busy || (value !== 'local' && value !== 'cloud')) return;
+  personalStorage.value = value;
+  storage.value = value;
+}
+
+const gitRoom = computed(() => props.projectSelection?.snapshot.room?.gitRoom);
+const localProject = computed(() => ['local_folder', 'local_git'].includes(props.projectSelection?.source ?? '') || gitRoom.value?.accessMode === 'local');
+const projectRepository = computed(() => {
+  if (localProject.value) return '';
+  return gitRoom.value?.repository.fullName || props.projectSelection?.roomIdentifier.match(/^github\.com\/([^/]+\/[^/]+)/i)?.[1] || '';
+});
+const projectOwner = computed(() => projectRepository.value.split('/')[0]);
+const projectCompany = computed(() => props.companies.find(item => item.login.toLowerCase() === projectOwner.value.toLowerCase()));
+const projectLocation = computed(() => localProject.value ? 'On this device' : 'Project');
+const projectAccess = computed(() => {
+  if (localProject.value) return 'Only on this device';
+  if (gitRoom.value?.accessMode === 'public') return 'Public repository';
+  if (gitRoom.value?.accessMode === 'private') return 'Private repository';
+  return props.projectSelection?.sourceLabel ?? '';
+});
+const projectAccessIcon = computed(() => localProject.value ? Laptop : gitRoom.value?.accessMode === 'private' ? Lock : Cloud);
 
 const dialogElement = ref<HTMLElement | null>(null);
-const joinInputElement = ref<HTMLInputElement | null>(null);
+const nameElement = ref<HTMLInputElement | null>(null);
+const projectPathInputElement = ref<HTMLInputElement | null>(null);
+const confirmProjectElement = ref<HTMLButtonElement | null>(null);
 const errorElement = ref<HTMLElement | null>(null);
 const previousFocusElement = ref<HTMLElement | null>(null);
-const descriptionId = "new-room-description";
-
-type IntentEvent = "chooseProject" | "chooseStandalone" | "chooseJoin";
-
-type Intent = {
-  id: string;
-  title: string;
-  description: string;
-  event: IntentEvent;
-  icon: Component;
-  primary?: boolean;
-  testId: string;
-};
-
-const intents: Intent[] = [
-  {
-    id: "project",
-    title: "Work on a project",
-    description: "Choose a project folder to open its room.",
-    event: "chooseProject",
-    icon: FolderOpen,
-    primary: true,
-    testId: "new-room-intent-project",
-  },
-  {
-    id: "standalone",
-    title: "Start a standalone room",
-    description: "Create a room to share online or keep on this Mac.",
-    event: "chooseStandalone",
-    icon: Hash,
-    testId: "new-room-intent-standalone",
-  },
-  {
-    id: "join",
-    title: "Join with a code",
-    description: "Paste an invite code or LetAgents room URL.",
-    event: "chooseJoin",
-    icon: KeyRound,
-    testId: "new-room-intent-join",
-  },
-];
-
-const title = computed(() => {
-  switch (props.step) {
-    case "project":
-      return "Work on a project";
-    case "standalone":
-      return "Start a standalone room";
-    case "join":
-      return "Join with a code";
-    case "working":
-      return "Working";
-    case "success":
-      return "Room ready";
-    case "error":
-      return "Couldn’t finish";
-    default:
-      return "Create or join a room";
-  }
-});
-
-const description = computed(() => {
-  switch (props.step) {
-    case "project":
-      return "Choose a folder, confirm the detected room, then open it.";
-    case "standalone":
-      return "Name the room and pick how it should be stored.";
-    case "join":
-      return "Enter an invite code or paste a room link.";
-    case "working":
-      return props.statusMessage || "Please wait while LetAgents finishes this step.";
-    case "success":
-      return props.success?.inviteCode
-        ? "Share the invite code, then open the room when you’re ready."
-        : "Open the room when you’re ready.";
-    case "error":
-      return "Your inputs are still here. Retry or go back.";
-    default:
-      return "Open a project room, start a conversation, or join your team.";
-  }
-});
-
-const showBack = computed(() =>
-  props.step === "project" ||
-  props.step === "standalone" ||
-  props.step === "join" ||
-  props.step === "error"
-);
-
-function handleIntent(event: IntentEvent): void {
-  if (event === "chooseProject") {
-    emit("chooseProject");
-    return;
-  }
-  if (event === "chooseStandalone") {
-    emit("chooseStandalone");
-    return;
-  }
-  emit("chooseJoin");
+function requestClose() { if (props.canDismiss) emit('close'); }
+function handleEscape() {
+  if (!props.busy && visibleStep.value !== 'standalone') emit('back');
+  else requestClose();
 }
-
-function requestClose(): void {
-  if (props.busy) return;
-  emit("close");
-}
-
-function handleDialogTab(event: KeyboardEvent): void {
-  trapFocusInDialog(event, dialogElement.value);
-}
-
-onMounted(async () => {
-  previousFocusElement.value = currentFocusableElement();
-  await nextTick();
-  focusInitialControl();
-});
-
-onBeforeUnmount(() => {
-  restoreFocus(previousFocusElement.value);
-});
-
-watch(
-  () => props.step,
-  async (step) => {
-    await nextTick();
-    if (step === "join") {
-      joinInputElement.value?.focus({ preventScroll: true });
-      return;
-    }
-    if (step === "error") {
-      errorElement.value?.focus({ preventScroll: true });
-      return;
-    }
-    focusInitialControl();
-  },
-);
-
-function focusInitialControl(): void {
+function handleDialogTab(event: KeyboardEvent) { trapFocusInDialog(event, dialogElement.value); }
+function focusInitialControl() {
   const dialog = dialogElement.value;
   if (!dialog) return;
-  const preferred = dialog.querySelector<HTMLElement>(
-    "[data-primary='true'], input:not([disabled]), button.primary:not([disabled]), button:not([disabled])",
-  );
+  const preferred = props.step === 'error' ? errorElement.value
+    : visibleStep.value === 'standalone' ? (props.projectSelection ? confirmProjectElement.value : nameElement.value)
+    : dialog.querySelector<HTMLElement>('.new-room-panel input:not(:disabled), .new-room-panel button:not(:disabled)');
   (preferred || dialog).focus({ preventScroll: true });
 }
+onMounted(async () => { previousFocusElement.value = currentFocusableElement(); await nextTick(); focusInitialControl(); });
+onBeforeUnmount(() => restoreFocus(previousFocusElement.value));
+watch(() => [visibleStep.value, props.projectSelection, props.busy] as const, async ([step, selection, busy], [previousStep, previousSelection, wasBusy]) => {
+  if (step !== 'standalone') revealProject.value = false;
+  else if (selection !== previousSelection) revealProject.value = Boolean(selection) && inputMode.value === 'pointer';
+  await nextTick();
+  if (busy) {
+    if (!dialogElement.value?.contains(document.activeElement) || document.activeElement?.matches(':disabled')) {
+      dialogElement.value?.focus({ preventScroll: true });
+    }
+  } else if (step !== previousStep || selection !== previousSelection || (wasBusy && document.activeElement === dialogElement.value)) {
+    focusInitialControl();
+  }
+});
+watch(() => props.projectPathError, async error => {
+  if (!error || visibleStep.value !== 'project') return;
+  await nextTick();
+  projectPathInputElement.value?.focus({ preventScroll: true });
+});
 </script>

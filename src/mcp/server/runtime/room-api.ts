@@ -7,9 +7,10 @@ import {
   apiCall,
   isMissingRouteError,
 } from "./api.js";
+import { markPreDispatchError } from "./daemon-tool-context.js";
 import { maybeHandleRepoRoomAuthRequired } from "./device-auth.js";
 import { getLastMessageId } from "./messages.js";
-import { currentRoom, getCurrentSupervisedRoomAuthority } from "./room-state.js";
+import { getCurrentRoom, getCurrentSupervisedRoomAuthority } from "./room-state.js";
 import { hasSupervisedWorkerAuthority } from "./worker-bearer.js";
 import { currentWorkerCall } from "../../worker-call-context.js";
 
@@ -29,7 +30,7 @@ export async function roomScopedApiCall<T>(input: {
   const supervised = hasSupervisedWorkerAuthority();
   const exactRoomAuthority = supervised ? getCurrentSupervisedRoomAuthority() : null;
   if (supervised && (!exactRoomAuthority || input.room_id !== exactRoomAuthority)) {
-    throw new Error("The daemon-supervised API request is missing its exact per-call room authority.");
+    throw markPreDispatchError(new Error("The daemon-supervised API request is missing its exact per-call room authority."));
   }
   const headers = {
     ...(input.options?.headers as Record<string, string> | undefined),
@@ -40,8 +41,8 @@ export async function roomScopedApiCall<T>(input: {
   if (exactRoomAuthority) {
     if (originHeaderKey) delete headers[originHeaderKey];
     headers[LETAGENTS_ORIGIN_ROOM_ID_HEADER] = exactRoomAuthority;
-  } else if ((currentWorkerCall()?.room_id || currentRoom?.room_id) && !originHeaderKey) {
-    headers[LETAGENTS_ORIGIN_ROOM_ID_HEADER] = currentWorkerCall()?.room_id ?? currentRoom!.room_id;
+  } else if ((currentWorkerCall()?.room_id || getCurrentRoom()?.room_id) && !originHeaderKey) {
+    headers[LETAGENTS_ORIGIN_ROOM_ID_HEADER] = currentWorkerCall()?.room_id ?? getCurrentRoom()!.room_id;
   }
   const options = {
     ...input.options,
@@ -68,7 +69,7 @@ export async function roomScopedApiCall<T>(input: {
   }
 
   if (!input.project_id) {
-    throw new Error("No room is available for this request.");
+    throw markPreDispatchError(new Error("No room is available for this request."));
   }
 
   const result = await apiCall<T>(input.project_path(input.project_id), options);

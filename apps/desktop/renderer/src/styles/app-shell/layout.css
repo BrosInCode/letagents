@@ -156,6 +156,13 @@
   color-scheme: dark;
 }
 
+/* The signed-out screen is the ink, edge to edge, as the first-run welcome. */
+.desktop-onboarding-shell.desktop-signed-out-shell {
+  display: block;
+  padding: 0;
+  overflow: hidden;
+}
+
 .desktop-onboarding-shell {
   display: grid;
   height: 100vh;
@@ -176,3 +183,77 @@
   width: min(1380px, calc(100vw - 72px));
   margin: 0 auto;
 }
+
+/* The macOS traffic lights occupy the sidebar's top row. Keep the rest of the
+   window edge-to-edge, including when the sidebar is hidden or during setup. */
+html[data-window-chrome="mac"] body::before {
+  content: ""; position: fixed; z-index: 1000; inset: 0 0 auto; height: 12px;
+  -webkit-app-region: drag;
+}
+html[data-window-chrome="mac"] .sidebar-topbar {
+  min-height: 40px; padding-left: 80px; -webkit-app-region: drag;
+}
+html[data-window-chrome="mac"] .sidebar-wordmark { display: none; }
+html[data-window-chrome="mac"] .sidebar-topbar-actions { margin-left: auto; }
+html[data-window-chrome="mac"] .sidebar-topbar button { -webkit-app-region: no-drag; }
+/* The room header is the title bar of the content side: drag the window by
+   its empty space, and double-click it to zoom, as in any Mac app. */
+html[data-window-chrome="mac"] .desktop-room-header { -webkit-app-region: drag; }
+html[data-window-chrome="mac"] .desktop-room-header :is(button, a, input, select, textarea, [role="button"], [tabindex]) {
+  -webkit-app-region: no-drag;
+}
+/* A drag area takes every click on it, even under a menu, dialog or backdrop
+   that sits on top, unless that layer says no-drag. Keep such layers
+   clickable: a backdrop click must still close its dialog. The class match
+   covers every "...-backdrop" and "...-scrim" overlay; do not use those words
+   in class names of things inside a drag area. */
+html[data-window-chrome="mac"] :is(
+  [role="menu"], [role="dialog"], [role="listbox"], [aria-modal="true"], dialog,
+  [class*="backdrop"], [class*="scrim"], .room-selection-popover, .work-filter-menu, .app-agent
+) {
+  -webkit-app-region: no-drag;
+}
+html[data-window-chrome="mac"] .desktop-shell[data-sidebar-mode="hidden"] .app-main { padding-top: 36px; }
+html[data-window-chrome="mac"] .desktop-shell[data-sidebar-mode="hidden"]::before {
+  content: ""; position: absolute; inset: 0 0 auto; height: 36px; z-index: 80;
+  background: var(--bg); -webkit-app-region: drag;
+}
+html[data-window-chrome="mac"] .desktop-onboarding-shell:not([data-cinematic="true"], .desktop-signed-out-shell) { padding-top: 52px; }
+
+.desktop-onboarding-shell[data-cinematic="true"] {
+  padding: 0;
+  background: #0c0e0d;
+}
+.desktop-onboarding-shell[data-cinematic="true"] .first-run-wizard { width: 100%; min-height: 100dvh; }
+.desktop-onboarding-shell[data-cinematic="true"] .welcome-screen { min-height: 100dvh; }
+html[data-window-chrome="mac"] .first-run-wizard { --welcome-brand-top: 42px; }
+
+/* Keep the picker on screen while the real sidebar lays out beneath it. */
+.desktop-onboarding-shell[data-room-arrival] {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+}
+.desktop-onboarding-shell[data-room-arrival="moving"] {
+  clip-path: inset(0 0 0 var(--arrival-sidebar-edge));
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+.desktop-shell[data-picker-arrival] .app-main { animation: none; }
+.desktop-onboarding-shell[data-room-arrival] + .desktop-shell .app-main {
+  opacity: 0;
+}
+.desktop-onboarding-shell[data-room-arrival="moving"] + .desktop-shell .app-main {
+  opacity: 1;
+  transition: opacity 180ms ease-out 160ms;
+}
+
+.first-room-flight {
+  position: fixed;
+  z-index: 1100;
+  pointer-events: none;
+  transform-origin: top left;
+}
+.first-room-flight svg { display: block; width: 100%; height: 100%; }
+[data-first-room-landing],
+[data-room-arrival="moving"] [data-first-room-departure] { opacity: 0; }

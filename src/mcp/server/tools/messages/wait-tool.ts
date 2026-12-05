@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { assertWorkerConnection } from "../../../worker-call-context.js";
 import { z } from "zod";
-import { getPollTimeoutCapMs } from "../../../../shared/poll-timeout-cap.js";
+import { getWaitTimeoutCapMs } from "../../../../shared/poll-timeout-cap.js";
 import { encodeRoomIdPath } from "../../../room-id.js";
 import {
   agentSessionCredentials,
@@ -11,7 +11,7 @@ import {
   buildAgentDeliveryHeaders,
   bindSupervisedWorkerSession,
   scheduleSupervisedWorkerCursorCheckpoint,
-  currentRoom,
+  getCurrentRoom,
   ensureAgentIdentity,
   getFallbackProjectId,
   getLatestLocalChatMessages,
@@ -54,6 +54,8 @@ import { normalizeRoutingSender } from "../../../../../shared/routing-aliases.mj
 import { findLocalMessageById, findRemoteMessageById } from "./message-lookup.js";
 import { fetchRecentRemoteMessages } from "./read-tool.js";
 import { jsonToolResponse } from "./response.js";
+import { currentSessionScope, scopedMap } from "../../runtime/session-scope.js";
+import { noteMessagesReturnedToAgent } from "../../runtime/local-wake/index.js";
 
 const DEFAULT_POLL_TIMEOUT_MS = 30000;
 
@@ -472,7 +474,7 @@ const THREAD_CONTEXT_CACHE_MAX = 500;
 export const THREAD_CONTEXT_LOOKUP_MAX = 16;
 export const THREAD_CONTEXT_BYTES_MAX = 256 * 1024;
 const THREAD_CONTEXT_DEADLINE_MS = 1_000;
-const threadContextCache = new Map<string, MessageRecord>();
+const threadContextCache = scopedMap<string, MessageRecord>("thread-context-cache");
 
 function threadContextCacheKey(scopeId: string, targetMessageId: string): string {
   return `${scopeId}:${targetMessageId}`;
@@ -484,18 +486,18 @@ export function rememberThreadContextMessages(scopeId: string, records: readonly
     const id = messageId(record);
     if (!id) continue;
     const key = threadContextCacheKey(scopeId, id);
-    threadContextCache.delete(key);
-    threadContextCache.set(key, record);
+    threadContextCache().delete(key);
+    threadContextCache().set(key, record);
   }
-  while (threadContextCache.size > THREAD_CONTEXT_CACHE_MAX) {
-    const oldest = threadContextCache.keys().next().value;
+  while (threadContextCache().size > THREAD_CONTEXT_CACHE_MAX) {
+    const oldest = threadContextCache().keys().next().value;
     if (oldest === undefined) break;
-    threadContextCache.delete(oldest);
+    threadContextCache().delete(oldest);
   }
 }
 
 export function resetThreadContextCacheForTests(): void {
-  threadContextCache.clear();
+  threadContextCache().clear();
 }
 
 export async function collectThreadContextMessages(input: {
@@ -538,7 +540,7 @@ export async function collectThreadContextMessages(input: {
     const nextId = pendingIds.shift();
     if (!nextId || seenIds.has(nextId)) continue;
     seenIds.add(nextId);
-    const cached = threadContextCache.get(threadContextCacheKey(scopeId, nextId));
+    const cached = threadContextCache().get(threadContextCacheKey(scopeId, nextId));
     if (!cached) lookups += 1;
     const message = cached
       ?? (useLocalStorage && input.localRoomId
@@ -571,7 +573,7 @@ export async function collectThreadContextMessages(input: {
 export function registerWaitForMessagesTool(server: McpServer): void {
   server.tool(
     "wait_for_messages",
-    "Wait for new messages in a Let Agents Chat room (HTTP long-poll). Messages labeled activation.for_current_agent.decision=\"silent\" are skipped for the current worker; when last_observed_message_id is present, use it as cursor progress even if messages is empty. Threaded replies include thread_parent_id/thread.root_message_id; use send_thread_message with that id to keep focused side discussion out of the main room. For multi-hour runs, call in a loop: always pass after_message_id from the last message you processed or last_observed_message_id so an empty result means 'nothing new yet', not 'stop working'. Legacy/manual room workers may send a brief continue instruction when another legacy/manual participant posts a premature 'I will wait' closing line. Never send that nudge to or about a daemon-supervised participant, and daemon-supervised workers must not emit it; their supervisor owns wake and retry. Per-call wait is capped (default max 180s unless LETAGENTS_POLL_MAX_MS is set on API and MCP).",
+    "Wait for new messages in a Let Agents Chat room (HTTP long-poll). Messages labeled activation.for_current_agent.decision=\"silent\" are skipped for the current worker; when last_observed_message_id is present, use it as cursor progress even if messages is empty. Threaded replies include thread_parent_id/thread.root_message_id; use send_thread_message with that id to keep focused side discussion out of the main room. For multi-hour runs, call in a loop: always pass after_message_id from the last message you processed or last_observed_message_id so an empty result means 'nothing new yet', not 'stop working'. Legacy/manual room workers may send a brief continue instruction when another legacy/manual participant posts a premature 'I will wait' closing line. Never send that nudge to or about a daemon-supervised participant, and daemon-supervised workers must not emit it; their supervisor owns wake and retry. Per-call wait is capped (default max 180s unless LETAGENTS_POLL_MAX_MS is set on API and MCP). To wait for CI, a review, a task change or a later time, add a wake rule with add_wake_rule: its wake arrives here as a message addressed to you.",
     {
       room_id: z.string().optional().describe("Canonical room ID. Defaults to the current room."),
       after_message_id: z
@@ -582,7 +584,7 @@ export function registerWaitForMessagesTool(server: McpServer): void {
         .number()
         .optional()
         .describe(
-          "Maximum wait time in milliseconds (min 1000, capped by LETAGENTS_POLL_MAX_MS / server). If set to 0, the default timeout will be used."
+          "Maximum wait time in milliseconds (min 1000, capped by LETAGENTS_POLL_MAX_MS / server; over the remote /mcp endpoint capped at 30000, so call again with after_message_id when the result is empty). If set to 0, the default timeout will be used."
         ),
       agent_session_id: z
         .string()
@@ -599,8 +601,8 @@ export function registerWaitForMessagesTool(server: McpServer): void {
       }
       const targetRoomId = getTargetRoomId(room_id);
       const targetProjectId = getFallbackProjectId();
-      const localRoomId = targetRoomId ?? currentRoom?.room_id ?? targetProjectId;
-      const sessionRoomId = targetRoomId ?? currentRoom?.room_id ?? localRoomId ?? null;
+      const localRoomId = targetRoomId ?? getCurrentRoom()?.room_id ?? targetProjectId;
+      const sessionRoomId = targetRoomId ?? getCurrentRoom()?.room_id ?? localRoomId ?? null;
       const custodial = isCustodialPolling();
       const routingStateSnapshot = custodial ? { complete: true } : getStoredAgentRoutingStateSnapshot(sessionRoomId ?? "");
       const localStorageEnabled = Boolean(
@@ -626,7 +628,9 @@ export function registerWaitForMessagesTool(server: McpServer): void {
         // or the provider turn fails afterward.
         if (after_message_id) scheduleSupervisedWorkerCursorCheckpoint(agentSession, after_message_id);
       }
-      const maxPollMs = getPollTimeoutCapMs();
+      // A hosted MCP client ends a long tool call on its own, unpublished
+      // clock; a remote wait returns well inside it and the agent loops.
+      const maxPollMs = getWaitTimeoutCapMs(currentSessionScope() !== null);
       const serverTimeout = Math.min(
         Math.max(timeout || DEFAULT_POLL_TIMEOUT_MS, 1000),
         maxPollMs
@@ -695,9 +699,9 @@ export function registerWaitForMessagesTool(server: McpServer): void {
       }
 
       await syncRoomPresence(
-        targetRoomId ?? currentRoom?.room_id ?? null,
+        targetRoomId ?? getCurrentRoom()?.room_id ?? null,
         identity,
-        getRememberedRoomPresence(targetRoomId ?? currentRoom?.room_id ?? null, agentSession ? identityFromAgentSession(agentSession) : identity),
+        getRememberedRoomPresence(targetRoomId ?? getCurrentRoom()?.room_id ?? null, agentSession ? identityFromAgentSession(agentSession) : identity),
         agentSession
       );
       const clientTimeout =
@@ -785,6 +789,8 @@ export function registerWaitForMessagesTool(server: McpServer): void {
         maxBytes: AGENT_MESSAGE_BODY_MAX_BYTES,
       });
       const routing = filterSilentActivationMessages(bounded.messages);
+      // A wake notice the agent reads here needs no wake in its chat.
+      noteMessagesReturnedToAgent([targetRoomId, roomIdFromResponse], routing.messages);
       const threadContext = await collectThreadContextMessages({
         messages: routing.messages,
         localRoomId,
@@ -842,9 +848,9 @@ export function registerWaitForMessagesTool(server: McpServer): void {
         // send-tool marks "replied" when the agent actually publishes a reply.
       }
       await syncRoomPresence(
-        targetRoomId ?? currentRoom?.room_id ?? null,
+        targetRoomId ?? getCurrentRoom()?.room_id ?? null,
         identity,
-        getRememberedRoomPresence(targetRoomId ?? currentRoom?.room_id ?? null, agentSession ? identityFromAgentSession(agentSession) : identity),
+        getRememberedRoomPresence(targetRoomId ?? getCurrentRoom()?.room_id ?? null, agentSession ? identityFromAgentSession(agentSession) : identity),
         agentSession
       );
       return jsonToolResponse(output);

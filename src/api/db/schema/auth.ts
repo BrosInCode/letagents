@@ -1,5 +1,6 @@
+import type { AgentAvatar } from "../../../shared/agent-avatar.js";
 import { sql } from "drizzle-orm";
-import { index, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
+import { jsonb, index, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
 
 import { accounts } from "./core.js";
 
@@ -53,6 +54,7 @@ export const owner_tokens = pgTable(
 );
 
 export const agents = pgTable("agents", {
+  avatar: jsonb("avatar").$type<AgentAvatar | null>(),
   id: text("id").primaryKey(),
   canonical_key: text("canonical_key").notNull().unique(),
   name: text("name").notNull(),
@@ -70,4 +72,8 @@ export const agents = pgTable("agents", {
     .on(sql`normalize_message_thread_routing_alias(${table.canonical_key}, true)`),
   owner_name_idx: uniqueIndex("agents_owner_name_idx").on(table.owner_account_id, table.name),
   owner_idx: index("agents_owner_account_id_idx").on(table.owner_account_id),
+  // Few agents have an avatar; the batch avatar lookup reads only these.
+  avatar_canonical_idx: index("agents_avatar_canonical_key_idx")
+    .on(table.canonical_key)
+    .where(sql`${table.avatar} IS NOT NULL`),
 }));

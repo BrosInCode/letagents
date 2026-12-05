@@ -1,5 +1,6 @@
 import { isHumanAppWrite } from "../../../request/app-session.js";
 import { createHash } from "node:crypto";
+import { TRACKER_IMPORT_CREATOR_PREFIX } from "../../../../../shared/ticket-connectors.mjs";
 import type { Express } from "express";
 
 import {
@@ -10,10 +11,13 @@ import {
   findTaskBySourceMessageId,
   getOpenTasks,
   getTasks,
+  TaskExternalRefConflictError,
   updateTask,
 } from "../../../db.js";
+import { normalizeExternalRef } from "../../../connectors/key-detectors.js";
 import { parseLimit, type AuthenticatedRequest } from "../../../http/helpers.js";
 import { normalizeRoomId } from "../../../rooms/routing.js";
+import { resolveRoomRequest } from "../../../rooms/request-room.js";
 import { recordBoardIntentConsumptionFailure } from "../../../tasks/board-intent-audit.js";
 import { normalizeTaskActorKey } from "../../../tasks/ownership.js";
 import {
@@ -28,9 +32,7 @@ export function registerTaskListAndCreateRoutes(
 ): void {
   app.get(/^\/rooms\/(.+)\/tasks$/, async (req: AuthenticatedRequest, res) => {
     const rawId = decodeURIComponent((req.params as Record<string, string>)[0] ?? "");
-    const roomId = await deps.resolveCanonicalRoomRequestId(normalizeRoomId(rawId));
-
-    const project = await deps.resolveRoomOrReply(roomId, res);
+    const { project } = await resolveRoomRequest(deps, normalizeRoomId(rawId), res);
     if (!project) return;
 
     if (!(await deps.requireParticipant(req, res, project))) return;
@@ -53,9 +55,7 @@ export function registerTaskListAndCreateRoutes(
 
   app.post(/^\/rooms\/(.+)\/tasks$/, async (req: AuthenticatedRequest, res) => {
     const rawId = decodeURIComponent((req.params as Record<string, string>)[0] ?? "");
-    const roomId = await deps.resolveCanonicalRoomRequestId(normalizeRoomId(rawId));
-
-    const project = await deps.resolveRoomOrReply(roomId, res, { allowCreate: false });
+    const { project } = await resolveRoomRequest(deps, normalizeRoomId(rawId), res);
     if (!project) return;
 
     if (!(await deps.requireParticipant(req, res, project))) return;
@@ -79,7 +79,7 @@ export function registerTaskListAndCreateRoutes(
     if (workerWriteIdentity.kind === "responded") return;
     const workerIdentity = workerWriteIdentity.kind === "worker" ? workerWriteIdentity.identity : null;
 
-    const { title, description, created_by, source_message_id, actor_label, actor_key, actor_instance_id, client_task_id } = requestBody as {
+    const { title, description, created_by, source_message_id, actor_label, actor_key, actor_instance_id, client_task_id, external_ref } = requestBody as {
       title?: string;
       description?: string;
       created_by?: string;
@@ -88,6 +88,7 @@ export function registerTaskListAndCreateRoutes(
       actor_key?: string;
       actor_instance_id?: string;
       client_task_id?: string;
+      external_ref?: unknown;
     };
 
     const createdBy = workerIdentity?.actor_label ?? created_by ?? null;
@@ -103,9 +104,17 @@ export function registerTaskListAndCreateRoutes(
     const clientTaskId = requestedClientTaskId ? createHash("sha256")
       .update(JSON.stringify([effectiveActorKey ?? createdBy, requestedClientTaskId])).digest("hex") : null;
     const sourceMessageId = deps.normalizeOptionalString(source_message_id);
+    let externalRef: string | null = null;
+    if (external_ref !== undefined && external_ref !== null && external_ref !== "") {
+      externalRef = typeof external_ref === "string" ? normalizeExternalRef(external_ref) : null;
+      if (!externalRef) {
+        res.status(400).json({ error: "external_ref must be a ticket key such as jira:HT-1234 or linear:ENG-12." });
+        return;
+      }
+    }
     const replyToRetry = async (existingTask: Awaited<ReturnType<typeof createTask>>) => {
       if (existingTask.title !== title || existingTask.description !== (description ?? null)
-        || existingTask.source_message_id !== sourceMessageId) {
+        || existingTask.source_message_id !== sourceMessageId || existingTask.external_ref !== externalRef) {
         res.status(409).json({ error: "The creation ID was already used for a different task.", code: "task_creation_id_conflict" });
         return;
       }
@@ -115,6 +124,11 @@ export function registerTaskListAndCreateRoutes(
 
     if (!title || !createdBy) {
       res.status(400).json({ error: "title and created_by are required" });
+      return;
+    }
+    if (createdBy.startsWith(TRACKER_IMPORT_CREATOR_PREFIX)) {
+      // Reserved for cards that tracker sync imports; those may be merged away.
+      res.status(400).json({ error: `created_by may not start with "${TRACKER_IMPORT_CREATOR_PREFIX}".` });
       return;
     }
 
@@ -153,9 +167,20 @@ export function registerTaskListAndCreateRoutes(
         createdBy,
         description,
         sourceMessageId ?? undefined,
-        { boardIntentApproval, clientTaskId }
+        { boardIntentApproval, clientTaskId, externalRef }
       );
     } catch (error) {
+      if (error instanceof TaskExternalRefConflictError) {
+        if (clientTaskId) {
+          const existingTask = await findTaskByClientId(project.id, clientTaskId);
+          if (existingTask) {
+            await replyToRetry(existingTask);
+            return;
+          }
+        }
+        res.status(409).json({ error: error.message, code: error.code, task_id: error.existingTaskId });
+        return;
+      }
       if (error instanceof BoardIntentApprovalConsumptionError) {
         await recordBoardIntentConsumptionFailure({
           roomId: project.id,
@@ -196,7 +221,14 @@ export function registerTaskListAndCreateRoutes(
       return;
     }
 
-    if (!(await deps.isTrustedAgentCreator(project.id, createdBy))) {
+    // A signed-in room admin who creates a task as "human" is the board
+    // authority, so the task needs no second acceptance. The grant comes from
+    // the session and its admin role. created_by only narrows it: a body that
+    // names an agent (the local-room publish) keeps the task proposed.
+    const isAdminHumanCreator = isHumanAppWrite(req, requestBody)
+      && createdBy.trim().toLowerCase() === "human"
+      && (await deps.resolveProjectRole(project, req.sessionAccount)) === "admin";
+    if (!isAdminHumanCreator && !(await deps.isTrustedAgentCreator(project.id, createdBy))) {
       res.status(201).json({ ...task, room_id: project.id });
       return;
     }
@@ -207,11 +239,27 @@ export function registerTaskListAndCreateRoutes(
       return;
     }
 
-    await deps.emitTaskLifecycleStatusMessage(project.id, acceptedTask);
+    try {
+      await deps.emitTaskLifecycleStatusMessage(project.id, acceptedTask);
+    } catch {
+      // The task is committed and accepted. A notification failure must not
+      // turn this into a 500 that makes a client without client_task_id retry
+      // and create a duplicate.
+      console.warn("Task lifecycle notification failed after auto-accept", { roomId: project.id, taskId: acceptedTask.id });
+    }
 
-    const taskWithDetails = await attachTaskDetails(project.id, acceptedTask);
-
-    deps.taskEvents.emit("task:updated", { projectId: project.id, task: taskWithDetails });
+    let taskWithDetails: typeof acceptedTask | Awaited<ReturnType<typeof attachTaskDetails>> = acceptedTask;
+    try {
+      taskWithDetails = await attachTaskDetails(project.id, acceptedTask);
+    } catch {
+      // Preserve the committed result without inventing unknown lease/lock state.
+      console.warn("Task detail enrichment failed after committed auto-accept", { roomId: project.id, taskId: acceptedTask.id });
+    }
+    try {
+      deps.taskEvents.emit("task:updated", { projectId: project.id, task: taskWithDetails });
+    } catch {
+      console.warn("Task event delivery failed after committed auto-accept", { roomId: project.id, taskId: acceptedTask.id });
+    }
     res.status(201).json({ ...taskWithDetails, room_id: project.id });
   });
 }

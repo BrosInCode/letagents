@@ -11,12 +11,13 @@ const {
   isRepoBackedProject,
   isRepoBackedRoomId,
   replyRepoRoomAccessDecision,
-  requireAdmin,
+  requireGitRoomAdmin,
   requireGitRoomParticipant,
   requireParticipant,
   resolveGitHubRoomEntryDecision,
   resolveProjectRepoRoomAccessDecision,
   resolveRepoRoomAccessDecision,
+  unsupportedRepoProviderMessage,
 } = await import("../rooms/access.js");
 
 function project(id: string, parentRoomId: string | null = null): Project {
@@ -94,6 +95,204 @@ test("resolveRepoRoomAccessDecision allows non-repo rooms without auth", async (
   );
 });
 
+const NON_GITHUB_REPO_ROOMS = [
+  "gitlab.com/team/project",
+  "bitbucket.org/poppix/pdf-service",
+  "local/Users/someone",
+  // GitLab subgroups: `parseRepoRoomName` reads these as repositories too.
+  "gitlab.com/group/sub/project",
+  "gitlab.com/group/sub/deeper/project",
+  "GitLab.com/Group/Sub/Project",
+  // No dot in the host: an SSH config alias (`git@github-work:acme/app.git`) and
+  // a plain three-part name stay repo-shaped, so they are refused, not opened.
+  "github-work/acme/app",
+  "team/design/ideas",
+];
+
+test("repo-shaped rooms on a host other than github.com are denied without any provider lookup", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    throw new Error("no provider lookup may run for a non-GitHub host");
+  }) as typeof fetch;
+  try {
+    for (const roomName of NON_GITHUB_REPO_ROOMS) {
+      assert.equal(isRepoBackedRoomId(roomName), true, roomName);
+      assert.deepEqual(
+        await resolveRepoRoomAccessDecision({ roomName, sessionAccount: null }),
+        { kind: "unsupported_repo_provider" },
+        `${roomName} anonymous`
+      );
+      assert.deepEqual(
+        await resolveRepoRoomAccessDecision({
+          roomName,
+          sessionAccount: {
+            account_id: "acct_1",
+            provider: "github",
+            login: "EmmyMay",
+            provider_access_token: "secret-token",
+          },
+        }),
+        { kind: "unsupported_repo_provider" },
+        `${roomName} signed in`
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("project repo access denies non-GitHub repo-backed rooms and focus rooms under them", async () => {
+  for (const roomName of NON_GITHUB_REPO_ROOMS) {
+    for (const candidate of [project(roomName), project("focus_9", roomName)]) {
+      const decision = await resolveProjectRepoRoomAccessDecision(
+        { project: candidate, sessionAccount: null },
+        {
+          getGitRoomBindingForRoom: async () => {
+            throw new Error("binding lookup should not run for locator rooms");
+          },
+          resolveRepoRoomAccessDecision,
+        }
+      );
+
+      assert.equal(decision.isRepoBacked, true, roomName);
+      assert.equal(decision.repoRoomName, roomName);
+      assert.deepEqual(decision.decision, { kind: "unsupported_repo_provider" });
+    }
+  }
+});
+
+test("requireParticipant refuses non-GitHub repo-backed rooms for anonymous and signed-in callers", async () => {
+  for (const sessionAccount of [
+    null,
+    { account_id: "acct_1", provider: "github", login: "EmmyMay", provider_access_token: "secret-token" },
+  ]) {
+    const { res, state } = jsonResponse();
+
+    assert.equal(
+      await requireParticipant({ sessionAccount } as never, res, project("bitbucket.org/poppix/pdf-service")),
+      false
+    );
+    assert.equal(state.statusCode, 403);
+    assert.deepEqual(state.body, {
+      error: "unsupported_repo_provider",
+      code: "UNSUPPORTED_REPO_PROVIDER",
+      message: unsupportedRepoProviderMessage("bitbucket.org/poppix/pdf-service"),
+      room_id: "bitbucket.org/poppix/pdf-service",
+    });
+  }
+});
+
+test("replyRepoRoomAccessDecision answers an unsupported provider with 403, not a sign-in request", () => {
+  const { res, state } = jsonResponse();
+
+  assert.equal(
+    replyRepoRoomAccessDecision(res, "gitlab.com/team/project", { kind: "unsupported_repo_provider" }),
+    false
+  );
+
+  assert.equal(state.statusCode, 403);
+  assert.deepEqual(state.body, {
+    error: "unsupported_repo_provider",
+    code: "UNSUPPORTED_REPO_PROVIDER",
+    message: unsupportedRepoProviderMessage("gitlab.com/team/project"),
+    room_id: "gitlab.com/team/project",
+  });
+});
+
+test("isRepoBackedRoomId classifies every room id shape", () => {
+  const repoBacked = [
+    "github.com/BrosInCode/letagents",
+    "github.com/o/r",
+    "bitbucket.org/poppix/pdf-service",
+    "local/Users/someone",
+    "gitlab.com/team/project",
+    // GitLab with three or more segments, however the host is cased.
+    "gitlab.com/group/sub/project",
+    "gitlab.com/group/sub/deeper/project",
+    "GitLab.com/Group/Sub/Project",
+    // A host without a dot stays repo-shaped on purpose (see room-ids.ts).
+    "github-work/acme/app",
+    "team/design/ideas",
+  ];
+  const notRepoBacked = [
+    "focus_5",
+    "ABCX-7291",
+    "ABCX-7291-L2QP",
+    "team-chat",
+    "team/design",
+    "gitlab.com/group",
+    "gitlab.com",
+    // Branch rooms and other four-part ids on GitHub or Bitbucket are unchanged.
+    "github.com/brosincode/letagents/focus/git:branch:bWFpbg",
+    "bitbucket.org/ws/repo/extra",
+    "gitlab-example.com/group/sub/project",
+    "not-gitlab.com/group/sub/project",
+    "gitlab.com.evil.example/group/sub/project",
+    "git-room:local:0123456789abcdef:main",
+    "git-room:github.com:owner/repo:branch:bWFpbg",
+  ];
+
+  for (const roomId of repoBacked) {
+    assert.equal(isRepoBackedRoomId(roomId), true, roomId);
+  }
+  for (const roomId of notRepoBacked) {
+    assert.equal(isRepoBackedRoomId(roomId), false, roomId);
+  }
+});
+
+test("GitLab ids agree between isRepoBackedRoomId and parseRepoRoomName", async () => {
+  const { parseRepoRoomName } = await import("../repo-workflow/repo-room.js");
+
+  for (const roomId of [
+    "gitlab.com/team/project",
+    "gitlab.com/group/sub/project",
+    "gitlab.com/group/sub/deeper/project",
+    "GitLab.com/Group/Sub/Project",
+  ]) {
+    assert.equal(parseRepoRoomName(roomId)?.provider, "gitlab", roomId);
+    assert.equal(isRepoBackedRoomId(roomId), true, roomId);
+  }
+  for (const roomId of ["gitlab.com/group", "gitlab.com"]) {
+    assert.equal(parseRepoRoomName(roomId), null, roomId);
+    assert.equal(isRepoBackedRoomId(roomId), false, roomId);
+  }
+});
+
+test("a GitLab subgroup room is denied as an unsupported provider, not opened as an ad-hoc room", async () => {
+  for (const roomName of ["gitlab.com/group/sub/project", "gitlab.com/group/project"]) {
+    assert.deepEqual(
+      await resolveRepoRoomAccessDecision({ roomName, sessionAccount: null }),
+      { kind: "unsupported_repo_provider" },
+      roomName
+    );
+  }
+});
+
+test("every unsupported-provider reply names the host, the shape and the .letagents.json workaround", () => {
+  for (const [roomName, host] of [
+    ["team/design/ideas", "team"],
+    ["github-work/acme/app", "github-work"],
+    // A dotted SSH alias, a real unsupported host and `local` get the same hint.
+    ["github.com-work/acme/app", "github.com-work"],
+    ["gitlab.com/group/sub/project", "gitlab.com"],
+    ["bitbucket.org/poppix/pdf-service", "bitbucket.org"],
+    ["local/Users/someone", "local"],
+  ] as const) {
+    const reply = jsonResponse();
+    replyRepoRoomAccessDecision(reply.res, roomName, { kind: "unsupported_repo_provider" });
+    assert.equal(reply.state.statusCode, 403, roomName);
+    const body = reply.state.body as { error: string; code: string; message: string; room_id: string };
+    assert.equal(body.error, "unsupported_repo_provider", roomName);
+    assert.equal(body.code, "UNSUPPORTED_REPO_PROVIDER", roomName);
+    assert.equal(body.room_id, roomName);
+    assert.equal(body.message, unsupportedRepoProviderMessage(roomName), roomName);
+    assert.match(body.message, /^Repo rooms are supported for github\.com repositories only\. /, roomName);
+    assert.ok(body.message.includes(`host '${host}'`), roomName);
+    assert.match(body.message, /name without two slashes, for example team-design-ideas/, roomName);
+    assert.match(body.message, /\.letagents\.json file with a room field/, roomName);
+  }
+});
+
 test("project repo access uses locator rooms without binding lookup", async () => {
   let bindingLookups = 0;
   const decision = await resolveProjectRepoRoomAccessDecision(
@@ -164,7 +363,7 @@ test("replyRepoRoomAccessDecision preserves auth-required response shape", () =>
     assert.deepEqual(state.body, {
       error: "auth_required",
       code: "NOT_AUTHENTICATED",
-      message: "Authentication is required for repo-backed rooms",
+      message: "Sign in to LetAgents to open this room",
       room_id: "github.com/BrosInCode/letagents",
       device_flow_url:
         "https://letagents.test/auth/device/start?room_id=github.com%2FBrosInCode%2Fletagents",
@@ -178,24 +377,25 @@ test("replyRepoRoomAccessDecision preserves auth-required response shape", () =>
   }
 });
 
-test("requireAdmin rejects unauthenticated requests before role lookup", async () => {
+test("requireGitRoomAdmin rejects unauthenticated requests before role lookup", async () => {
   const { res, state } = jsonResponse();
 
   assert.equal(
-    await requireAdmin({ sessionAccount: null } as never, res, project("invite-room")),
+    await requireGitRoomAdmin({ sessionAccount: null } as never, res, project("invite-room")),
     false
   );
   assert.equal(state.statusCode, 401);
   assert.deepEqual(state.body, { error: "Authentication required" });
 });
 
-test("requireParticipant allows non-repo rooms without auth", async () => {
-  const { res } = jsonResponse();
-
-  assert.equal(
-    await requireParticipant({ sessionAccount: null } as never, res, project("invite-room")),
-    true
-  );
+test("requireParticipant refuses every room to a caller with no sign-in, before any lookup", async () => {
+  for (const room of [project("invite-room"), project("github.com/BrosInCode/letagents")]) {
+    const { res, state } = jsonResponse();
+    assert.equal(await requireParticipant({ sessionAccount: null } as never, res, room), false);
+    assert.equal(state.statusCode, 401);
+    assert.equal((state.body as { code?: string }).code, "NOT_AUTHENTICATED");
+    assert.equal((state.body as { room_id?: string }).room_id, room.id);
+  }
 });
 
 test("Git-room participant access accepts only the worker bearer's exact room", async () => {
@@ -222,6 +422,21 @@ test("Git-room participant access accepts only the worker bearer's exact room", 
   assert.deepEqual(denied.state.body, { error: "Worker bearer is scoped to a different room." });
 });
 
+test("resolveGitHubRoomEntryDecision redirects non-GitHub repo room entries with an unsupported-provider reason", async () => {
+  const decision = await resolveGitHubRoomEntryDecision({
+    roomName: "bitbucket.org/poppix/pdf-service",
+    sessionAccount: null,
+    redirectTo: "/in/bitbucket.org/poppix/pdf-service",
+  });
+
+  assert.equal(decision.kind, "redirect");
+  assert.ok(decision.kind === "redirect");
+  const location = new URL(decision.location, "https://letagents.test");
+  assert.equal(location.pathname, "/");
+  assert.equal(location.searchParams.get("reason"), "repo_provider_unsupported");
+  assert.equal(location.searchParams.get("room"), "bitbucket.org/poppix/pdf-service");
+});
+
 test("resolveGitHubRoomEntryDecision allows non-repo room entries", async () => {
   assert.deepEqual(
     await resolveGitHubRoomEntryDecision({
@@ -231,4 +446,29 @@ test("resolveGitHubRoomEntryDecision allows non-repo room entries", async () => 
     }),
     { kind: "allow" }
   );
+});
+
+test("an unanswered GitHub role check answers 503 to retry, never a refusal or a sign-in request", () => {
+  const { res, state } = jsonResponse();
+  assert.equal(replyRepoRoomAccessDecision(res, "github.com/acme/app", { kind: "repo_access_unavailable" }), false);
+  assert.equal(state.statusCode, 503);
+  assert.equal((state.body as { code?: string }).code, "REPO_ACCESS_UNAVAILABLE");
+  assert.equal((state.body as { room_id?: string }).room_id, "github.com/acme/app");
+});
+
+test("a repo room page loads the app while GitHub gives no answer, so the app's calls can retry", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ message: "unavailable" }), {
+    status: 503, headers: { "content-type": "application/json" },
+  })) as typeof fetch;
+  try {
+    const decision = await resolveGitHubRoomEntryDecision({
+      roomName: `github.com/acme/entry-outage-${Date.now()}`,
+      sessionAccount: { account_id: "acct_1", provider: "github", login: "someone", provider_access_token: "token" },
+      redirectTo: "/in/github.com/acme/app",
+    });
+    assert.deepEqual(decision, { kind: "allow" }, "no 'access denied' landing page for an outage");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

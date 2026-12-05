@@ -5,23 +5,19 @@ import type {
   DesktopAgentProviderModelOption,
   DesktopAgentProviderModelsResult,
   DesktopAgentProviderModelSource,
-  DesktopCursorMcpPolicy,
   DesktopGitRoomInfo,
-  DesktopManagedAgentDeliveryMode,
   DesktopManagedAgentEffort,
   DesktopManagedAgentPermissionProfile,
   DesktopManagedAgentPermissionProfileId,
   DesktopOpenModelSettingsStatus,
 } from "../../../../../../electron/ipc-types";
-import {
-  defaultCursorMcpPolicy,
-  managedAgentPermissionProfileSelectionForProvider,
-  shouldShowDeliveryModeSelector,
-} from "../../../../domain/managed-agents";
+import { managedAgentPermissionProfileSelectionForProvider } from "../../../../domain/managed-agents";
 import { desktopIpc } from "../../../../ipc/index.js";
 import { contextualAddAgentError, type AddAgentFeedbackTone } from "./add-agent-errors";
 
 export type AddAgentModelSelectionMode = "default" | "option" | "custom";
+
+export const defaultSupervisedCharter = "You are part of this room's team. Work on the tasks assigned to you, answer when you are addressed, and coordinate with the team in the room.";
 
 interface ConfigurationBindings {
   open: () => boolean;
@@ -34,7 +30,6 @@ interface ConfigurationBindings {
   selectedPermissionProfile: ComputedRef<DesktopManagedAgentPermissionProfile | null>;
   showOpenModelConfig: ComputedRef<boolean>;
   showModelSelector: ComputedRef<boolean>;
-  showEffortSelector: ComputedRef<boolean>;
   providerModelOptions: ComputedRef<DesktopAgentProviderModelOption[]>;
   selectedModel: ComputedRef<string | null>;
   selectedModelSource: ComputedRef<DesktopAgentProviderModelSource | null>;
@@ -44,13 +39,12 @@ interface ConfigurationBindings {
 }
 
 export function useAddAgentConfiguration() {
-  const deliveryMode = ref<DesktopManagedAgentDeliveryMode>("desktop_events");
-  const launchMode = ref<"legacy" | "supervised">("supervised");
-  const supervisedCharter = ref("Join the room, check the board, and help move the available work forward.");
-  const selectedCursorMcpPolicy = ref<DesktopCursorMcpPolicy>(defaultCursorMcpPolicy);
+  const supervisedCharter = ref(defaultSupervisedCharter);
   const openModelStatus = ref<DesktopOpenModelSettingsStatus | null>(null);
   const openModelBaseUrl = ref("");
   const openModelModel = ref("");
+  const openModelContextWindow = ref("");
+  watch([openModelBaseUrl, openModelModel], () => { openModelContextWindow.value = ""; }, { flush: "sync" });
   const openModelApiKey = ref("");
   const openModelError = ref<string | null>(null);
   const savingOpenModelSettings = ref(false);
@@ -61,18 +55,20 @@ export function useAddAgentConfiguration() {
   const customModelId = ref("");
   const selectedEffort = ref<DesktopManagedAgentEffort | "">("");
   const selectedPermissionProfileId = ref<DesktopManagedAgentPermissionProfileId | null>(null);
+  // Undefined means a new-agent draft; null is a saved entry with no recorded profile.
+  const restoredPermissionProfileId = ref<string | null | undefined>(undefined);
   const selectedPermissionProfileIdsByProvider = ref<
-    Partial<Record<DesktopAgentProviderId, DesktopManagedAgentPermissionProfileId>>
-  >({});
-  const selectedSupervisedPermissionProfileIdsByProvider = ref<
     Partial<Record<DesktopAgentProviderId, DesktopManagedAgentPermissionProfileId>>
   >({});
   const repoLessSupervisedSelections = new Map<string, DesktopManagedAgentPermissionProfileId>();
   let modelRequestId = 0;
   let configurationVersion = 0;
   let openModelWrite: Promise<void> | null = null;
+  let restoredModelId: string | null = null;
 
   function resetModelSelection(): void {
+    restoredModelId = null;
+    restoredPermissionProfileId.value = undefined;
     modelRequestId += 1;
     providerModels.value = null;
     loadingProviderModels.value = false;
@@ -80,6 +76,17 @@ export function useAddAgentConfiguration() {
     selectedProviderModelId.value = "";
     customModelId.value = "";
     selectedEffort.value = "";
+  }
+
+  /**
+   * A first task is sent once, to the agent saved with it. The dialog stays
+   * mounted across launches and provider switches, so a consumed task must not
+   * pre-fill the next agent's form. Text edited after the click is kept.
+   */
+  function consumeSupervisedCharter(launchedCharter: string): void {
+    if (supervisedCharter.value.trim() === launchedCharter.trim()) {
+      supervisedCharter.value = defaultSupervisedCharter;
+    }
   }
 
   function bind(bindings: ConfigurationBindings) {
@@ -106,6 +113,7 @@ export function useAddAgentConfiguration() {
         openModelStatus.value = status;
         openModelBaseUrl.value = status.baseUrl;
         openModelModel.value = status.model;
+        openModelContextWindow.value = status.contextWindow == null ? "" : String(status.contextWindow);
         if (status.error) {
           openModelError.value = contextualAddAgentError(
             "Couldn't read Open Model settings",
@@ -150,7 +158,6 @@ export function useAddAgentConfiguration() {
           roomIdentifier: bindings.roomIdentifier(),
           roomGitRoom: bindings.roomGitRoom(),
           repoRootPath: bindings.repoRootPath(),
-          cursorMcpPolicy: requestProviderId === "cursor" ? selectedCursorMcpPolicy.value : null,
           model: bindings.selectedModel.value,
           modelSource: bindings.selectedModelSource.value,
           effort: selectedEffort.value || null,
@@ -186,14 +193,32 @@ export function useAddAgentConfiguration() {
     function syncSelectedProviderModelSelection(
       result: DesktopAgentProviderModelsResult | null = providerModels.value,
     ): void {
+      if (restoredModelId && bindings.selectedModel.value === restoredModelId) {
+        const option = result?.models.find((candidate) => candidate.id === restoredModelId);
+        // Keep a saved ID even if today's catalog omits it. Default would imply
+        // a different configuration from the durable agent being recovered.
+        if (option) selectProviderModel(option);
+        else { selectedModelMode.value = "custom"; customModelId.value = restoredModelId; }
+        return;
+      }
       if (selectedModelMode.value !== "option" || !selectedProviderModelId.value) return;
       if (result?.status !== "ready") return;
       if (!result.models.some((option) => option.id === selectedProviderModelId.value)) selectDefaultModel();
     }
 
+    function restoreModelSelection(model: string | null): void {
+      const id = model?.trim() ?? "";
+      restoredModelId = id || null;
+      selectedProviderModelId.value = "";
+      customModelId.value = id;
+      selectedModelMode.value = id ? "custom" : "default";
+      syncSelectedProviderModelSelection();
+    }
+
     async function applyOpenModelSettings(input: {
       baseUrl?: string | null;
       model?: string | null;
+      contextWindow?: number | null;
       apiKey?: string | null;
     }): Promise<void> {
       if (openModelWrite) return openModelWrite;
@@ -209,6 +234,7 @@ export function useAddAgentConfiguration() {
           openModelStatus.value = status;
           openModelBaseUrl.value = status.baseUrl;
           openModelModel.value = status.model;
+          openModelContextWindow.value = status.contextWindow == null ? "" : String(status.contextWindow);
           openModelApiKey.value = "";
           if (status.error) {
             openModelError.value = `${contextualAddAgentError(
@@ -245,6 +271,7 @@ export function useAddAgentConfiguration() {
       return applyOpenModelSettings({
         baseUrl: openModelBaseUrl.value.trim() || null,
         model: openModelModel.value.trim() || null,
+        contextWindow: openModelContextWindow.value.trim() ? Number(openModelContextWindow.value) : null,
         ...(apiKey ? { apiKey } : {}),
       });
     }
@@ -262,6 +289,7 @@ export function useAddAgentConfiguration() {
       selectedProviderModelId.value = option.id;
     }
     function handleModelChoiceValue(value: string): void {
+      restoredModelId = null;
       if (value === "default") return selectDefaultModel();
       if (value === "custom") {
         selectedModelMode.value = "custom";
@@ -277,14 +305,12 @@ export function useAddAgentConfiguration() {
         : "";
     }
     function syncPermissionProfileSelection(): void {
-      const supervised = launchMode.value === "supervised";
       const permissionProfiles = bindings.selectedPermissionProfiles.value;
-      const selections = supervised
-        ? selectedSupervisedPermissionProfileIdsByProvider.value
-        : selectedPermissionProfileIdsByProvider.value;
-      const repoLess = supervised
-        && bindings.roomGitRoom() == null
-        && !bindings.repoRootPath()?.trim();
+      if (restoredPermissionProfileId.value !== undefined) {
+        selectedPermissionProfileId.value = permissionProfiles.find(profile => profile.id === restoredPermissionProfileId.value)?.id ?? null;
+        return;
+      }
+      const repoLess = bindings.roomGitRoom() == null && !bindings.repoRootPath()?.trim();
       const repoLessSelectionKey = repoLess && bindings.selectedProviderId.value
         ? `${bindings.roomIdentifier()}\u0000${bindings.selectedProviderId.value}`
         : null;
@@ -306,42 +332,27 @@ export function useAddAgentConfiguration() {
           bindings.selectedProvider.value
             ? { ...bindings.selectedProvider.value, permissionProfiles }
             : null,
-          selections,
-          supervised && bindings.selectedProviderId.value === "cursor"
-            ? "sandboxed_write"
-            : null,
+          selectedPermissionProfileIdsByProvider.value,
+          bindings.selectedProviderId.value === "cursor" ? "sandboxed_write" : null,
         );
       selectedPermissionProfileId.value = nextId;
       if (bindings.selectedProviderId.value && nextId && !repoLess) {
-        if (supervised) {
-          selectedSupervisedPermissionProfileIdsByProvider.value = {
-            ...selectedSupervisedPermissionProfileIdsByProvider.value,
-            [bindings.selectedProviderId.value]: nextId,
-          };
-        } else {
-          selectedPermissionProfileIdsByProvider.value = {
-            ...selectedPermissionProfileIdsByProvider.value,
-            [bindings.selectedProviderId.value]: nextId,
-          };
-        }
+        selectedPermissionProfileIdsByProvider.value = {
+          ...selectedPermissionProfileIdsByProvider.value,
+          [bindings.selectedProviderId.value]: nextId,
+        };
       }
     }
     function selectPermissionProfile(profile: DesktopManagedAgentPermissionProfile): void {
       if (profile.status !== "available") return;
+      restoredPermissionProfileId.value = undefined;
       selectedPermissionProfileId.value = profile.id;
       if (bindings.selectedProviderId.value) {
-        if (launchMode.value === "supervised") {
-          if (bindings.roomGitRoom() == null && !bindings.repoRootPath()?.trim()) {
-            repoLessSupervisedSelections.set(
-              `${bindings.roomIdentifier()}\u0000${bindings.selectedProviderId.value}`,
-              profile.id,
-            );
-          } else {
-            selectedSupervisedPermissionProfileIdsByProvider.value = {
-              ...selectedSupervisedPermissionProfileIdsByProvider.value,
-              [bindings.selectedProviderId.value]: profile.id,
-            };
-          }
+        if (bindings.roomGitRoom() == null && !bindings.repoRootPath()?.trim()) {
+          repoLessSupervisedSelections.set(
+            `${bindings.roomIdentifier()}\u0000${bindings.selectedProviderId.value}`,
+            profile.id,
+          );
         } else {
           selectedPermissionProfileIdsByProvider.value = {
             ...selectedPermissionProfileIdsByProvider.value,
@@ -350,9 +361,6 @@ export function useAddAgentConfiguration() {
         }
       }
     }
-    function syncDeliveryModeSelection(): void {
-      if (!shouldShowDeliveryModeSelector(bindings.selectedProvider.value)) deliveryMode.value = "desktop_events";
-    }
     function invalidateRequests(): void {
       configurationVersion += 1;
       modelRequestId += 1;
@@ -360,22 +368,18 @@ export function useAddAgentConfiguration() {
     function resetTransientState(): void {
       invalidateRequests();
       repoLessSupervisedSelections.clear();
+      resetModelSelection();
       syncPermissionProfileSelection();
       openModelApiKey.value = "";
       openModelError.value = null;
-      resetModelSelection();
     }
 
-    watch(
-      () => [selectedCursorMcpPolicy.value, selectedPermissionProfileId.value, launchMode.value] as const,
-      () => {
-        if (bindings.open() && bindings.selectedProviderId.value) {
-          void loadProviderModels();
-          bindings.requestPreflight();
-        }
-      },
-    );
-    watch(launchMode, syncPermissionProfileSelection, { flush: "sync" });
+    watch(selectedPermissionProfileId, () => {
+      if (bindings.open() && bindings.selectedProviderId.value) {
+        void loadProviderModels();
+        bindings.requestPreflight();
+      }
+    });
     watch(
       () => [
         bindings.repoRootPath(),
@@ -396,11 +400,6 @@ export function useAddAgentConfiguration() {
         bindings.requestPreflight({ debounce: true });
       }
     });
-    watch(selectedEffort, () => {
-      if (bindings.open() && bindings.selectedProviderId.value && bindings.showEffortSelector.value) {
-        bindings.requestPreflight();
-      }
-    });
 
     return {
       loadOpenModelSettings,
@@ -410,9 +409,9 @@ export function useAddAgentConfiguration() {
       clearOpenModelApiKey,
       handleModelChoiceValue,
       handleEffortValue,
+      restoreModelSelection,
       syncPermissionProfileSelection,
       selectPermissionProfile,
-      syncDeliveryModeSelection,
       invalidateRequests,
       resetModelSelection,
       resetTransientState,
@@ -420,13 +419,11 @@ export function useAddAgentConfiguration() {
   }
 
   return {
-    deliveryMode,
-    launchMode,
     supervisedCharter,
-    selectedCursorMcpPolicy,
     openModelStatus,
     openModelBaseUrl,
     openModelModel,
+    openModelContextWindow,
     openModelApiKey,
     openModelError,
     savingOpenModelSettings,
@@ -437,8 +434,9 @@ export function useAddAgentConfiguration() {
     customModelId,
     selectedEffort,
     selectedPermissionProfileId,
-    selectedPermissionProfileIdsByProvider,
+    restoredPermissionProfileId,
     resetModelSelection,
+    consumeSupervisedCharter,
     bind,
   };
 }
