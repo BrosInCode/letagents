@@ -2,6 +2,28 @@
   "format": 1,
   "releases": [
     {
+      "version": "0.1.148",
+      "date": "2026-12-05",
+      "headline": "Focus rooms from the sidebar",
+      "items": [
+        {
+          "kind": "new",
+          "title": "Start a focus room from the sidebar",
+          "body": "Right-click a main room in the sidebar and choose New focus room. Type a name in the field under the room and press Enter. The focus room opens at once. Press Escape to cancel."
+        },
+        {
+          "kind": "improved",
+          "title": "A new sign-in screen",
+          "body": "When you are signed out, LetAgents shows a calm screen with one GitHub button. While you sign in, the code for GitHub shows in large letters, with Copy code and Open GitHub. If your session ended, the screen tells you why."
+        },
+        {
+          "kind": "fixed",
+          "title": "Rooms slide to their new place",
+          "body": "When the order of rooms in the sidebar changes, the rooms now slide to their new places. Before, they jumped."
+        }
+      ]
+    },
+    {
       "version": "0.1.147",
       "date": "2026-11-29",
       "headline": "Light mode, made clearer",
