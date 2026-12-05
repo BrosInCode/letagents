@@ -242,7 +242,8 @@ test("external GitHub Actions are pinned to immutable commits", () => {
     const workflow = readFileSync(path, "utf8");
     // "- uses:" opens a step with no name; "uses:" sits under "- name:".
     // Any comment after the reference is allowed; its first word is the version.
-    const externalUses = [...workflow.matchAll(/^\s*(?:-\s+)?uses:\s*([^\s#]+)(?:\s*#\s*(\S*).*|\s*)$/gm)]
+    // [^\S\n] is a space or tab: no part of the pattern may run onto the next line.
+    const externalUses = [...workflow.matchAll(/^[^\S\n]*(?:-[^\S\n]+)?uses:[^\S\n]*([^\s#]+)(?:[^\S\n]*#[^\S\n]*(\S*).*|[^\S\n]*)$/gm)]
       .map((match) => ({ reference: match[1], versionComment: match[2] ?? "" }))
       .filter(({ reference }) => !reference.startsWith("./"));
 
