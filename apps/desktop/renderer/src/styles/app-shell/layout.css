@@ -156,6 +156,13 @@
   color-scheme: dark;
 }
 
+/* The signed-out screen is the ink, edge to edge, as the first-run welcome. */
+.desktop-onboarding-shell.desktop-signed-out-shell {
+  display: block;
+  padding: 0;
+  overflow: hidden;
+}
+
 .desktop-onboarding-shell {
   display: grid;
   height: 100vh;
@@ -211,7 +218,7 @@ html[data-window-chrome="mac"] .desktop-shell[data-sidebar-mode="hidden"]::befor
   content: ""; position: absolute; inset: 0 0 auto; height: 36px; z-index: 80;
   background: var(--bg); -webkit-app-region: drag;
 }
-html[data-window-chrome="mac"] .desktop-onboarding-shell:not([data-cinematic="true"]) { padding-top: 52px; }
+html[data-window-chrome="mac"] .desktop-onboarding-shell:not([data-cinematic="true"], .desktop-signed-out-shell) { padding-top: 52px; }
 
 .desktop-onboarding-shell[data-cinematic="true"] {
   padding: 0;
