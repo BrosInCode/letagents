@@ -52,6 +52,29 @@ html:has(.desktop-shell[data-app-texture]) body {
 }
 
 /*
+ * The task board is a large panel too: it shows the shell background, its
+ * vignette and its one grain, not a flat #0a0a0a with a second grain on top.
+ * Its columns and cards move down the same steps the shell moved from the
+ * old #0a0a0a canvas, so they keep their contrast and match the room's cards.
+ * Light mode keeps the board's own column and card colours.
+ *
+ * --board-bg stays solid. The dialogs inside the board (Board settings, the
+ * sprint dialog) paint with it, so they get the board's own steps back: their
+ * rows and inputs must stay lighter than the dialog, not darker.
+ */
+.desktop-shell[data-app-texture] .board-workspace {
+  --board-well: light-dark(#f1f2f4, #070707);
+  --board-card: light-dark(#fff, #0b0b0b);
+  --board-hover: light-dark(#f7f7fa, #111);
+  background: transparent;
+}
+.desktop-shell[data-app-texture] .board-workspace .board-dialog {
+  --board-well: light-dark(#f1f2f4, #111111);
+  --board-card: light-dark(#fff, #141414);
+  --board-hover: light-dark(#f7f7fa, #1a1a1a);
+}
+
+/*
  * Every other surface: surface-texture.postcss.ts gives each rule that paints
  * a surface colour `background-image: var(--grain-<group>, none)`. Turning a
  * group on here fills that variable with the tile.
