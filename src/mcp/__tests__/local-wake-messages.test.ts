@@ -15,6 +15,7 @@ import {
   LOCAL_WAKE_CANCEL_UNDO_MS,
   LOCAL_WAKE_EXPIRY_MARGIN_MS,
   LOCAL_WAKE_GRACE_MS,
+  LOCAL_WAKE_ROUTING_RECLAIM_MS,
   LocalWakeWatcher,
   localWakeText,
   type LocalWakeClaim,
@@ -126,6 +127,22 @@ test("a local room.message rule claims after a poll and wakes its chat after the
     + "Read it with wait_for_messages (room_id r1, after_message_id msg_8), act on it, reply in the room, then end your turn.");
   assert.deepEqual(room.delivered[0]!.ruleIds, ["wake_m1"]);
   assert.deepEqual(room.watcher.armedRuleIds(), ["wake_m1"], "a messages rule keeps watching");
+  room.watcher.stopAll();
+});
+
+test("a message Jev routes to the agent after it arrived is claimed shortly after, and wakes the chat", async () => {
+  const room = fakeRoom();
+  // Right after the message: Jev has not decided yet. A few seconds later: routed.
+  room.claims.push(claimOf(), claimOf(["msg_9", 1]));
+  room.watcher.arm({ ruleId: "wake_m1", roomId: "r1", repeat: true, kind: "messages", target: CODEX, cursor: "msg_8" });
+  room.push({ messages: [{ id: "msg_9", text: "who can look at the deploy?" }] });
+  await settle();
+  assert.deepEqual(room.claimCalls, ["wake_m1"]);
+  await room.clock.advance(LOCAL_WAKE_ROUTING_RECLAIM_MS);
+  assert.deepEqual(room.claimCalls, ["wake_m1", "wake_m1"], "one late claim for the routing");
+  await room.clock.advance(LOCAL_WAKE_GRACE_MS);
+  assert.equal(room.delivered.length, 1);
+  assert.match(room.delivered[0]!.text, /a message for you is in room r1 \(message msg_9\)/);
   room.watcher.stopAll();
 });
 

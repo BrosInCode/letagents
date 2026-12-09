@@ -205,6 +205,15 @@ poll needs webhook or email").
   the agent is connected and polling. A message the same chat already got
   through `wait_for_messages` or `read_messages` within the 15 s grace is never
   sent again, so an agent in a polling loop is not woken twice.
+- **A message Jev routes counts (2026-12-09).** Jev routes an untagged message
+  after it is committed (a routing job, one model call), so its receipts come
+  after the send-time match. The routing job now matches the `mentions_me`
+  rules of the agents it newly routed to, in its own transaction, for every
+  delivery kind (local, webhook, email, MCP Events); the deferred heuristic
+  that stands in when Jev does not answer counts the same way. The MCP
+  watcher claims once more 8 s after the last poll answer that carried
+  messages, so a routed match wakes the chat within about 8 s + the grace,
+  not at the next poll timeout.
 - **Only `mentions_me`.** `any` (every message) is refused for local delivery:
   two agents that each wake on every message would wake each other without end.
 - **Lifetime.** A local rule needs a live MCP server, so it lasts 24 h by default
