@@ -36,6 +36,19 @@ export const LOCAL_WAKE_WATCHER_HOW = "Run `command` now as a background termina
   + "your turn. When the rule fires, the command finishes with a short \"LetAgents wake\" note and Antigravity wakes you with "
   + "its output; then read the room with wait_for_messages. If it says the rule is no longer watched, add the rule again.";
 
+/**
+ * Whether add_wake_rule asks the server for a local room.message rule: only
+ * for room.message without a target outside (webhook, email), and only when
+ * this stdio MCP server can wake the calling chat (a remote session, a
+ * supervised agent or a worker bearer gets a refusal here and never sends it).
+ */
+export function wantsLocalRoomMessageRule(
+  input: { event: string; webhook?: unknown; email?: unknown },
+  wakeTarget: { target: unknown } | { reason: string; quiet: boolean } | null,
+): boolean {
+  return input.event === "room.message" && !input.webhook && !input.email && Boolean(wakeTarget && "target" in wakeTarget);
+}
+
 const scope = {
   room_id: z.string().optional().describe("Exact room ID. Defaults to this worker’s room."),
   agent_session_id: z.string().optional(),
@@ -109,7 +122,7 @@ export function registerWakeRuleTools(server: McpServer): void {
         // A room.message rule with a target outside (webhook, email) is a hosted bot's; one without is this chat's own.
         const outsideTarget = Boolean(input.webhook || input.email);
         const wakeTarget = input.event === "room.message" && outsideTarget ? null : localWakeTargetForRuleCall(extra?._meta);
-        const localMessages = input.event === "room.message" && !outsideTarget && Boolean(wakeTarget && "target" in wakeTarget);
+        const localMessages = wantsLocalRoomMessageRule(input, wakeTarget);
         const rule = {
           event: input.event, arguments: input.arguments ?? {}, note: input.note, repeat: input.repeat, expires_at: input.expires_at,
           ...(input.webhook ? { webhook: input.webhook } : {}),

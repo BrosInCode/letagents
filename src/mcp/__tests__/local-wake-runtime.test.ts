@@ -71,9 +71,9 @@ test("a room.message rule is armed as a messages watch only when the server made
   assert.deepEqual(await runtime.armLocalWakeForRule({
     rule: { ...messages, delivery: { kind: "local", paused: false } }, target, latest: { ok: true, id: "msg_3" }, preflight: async () => null,
   }), { status: "armed", host: "codex" });
-  const rooms = (runtime.localWakeWatcher as unknown as { rooms: Map<string, { rules: Map<string, { kind: string; repeat: boolean; readFrom: string | null }> }> }).rooms;
+  const rooms = (runtime.localWakeWatcher as unknown as { rooms: Map<string, { cursor: string | null; rules: Map<string, { kind: string; repeat: boolean }> }> }).rooms;
   const armed = rooms.get("r1")!.rules.get("wake_msg1")!;
-  assert.deepEqual({ kind: armed.kind, repeat: armed.repeat, readFrom: armed.readFrom }, { kind: "messages", repeat: true, readFrom: "msg_3" });
+  assert.deepEqual({ kind: armed.kind, repeat: armed.repeat }, { kind: "messages", repeat: true });
   runtime.disarmLocalWake("wake_msg1");
   assert.deepEqual(runtime.localWakeWatcher.armedRuleIds(), []);
 });

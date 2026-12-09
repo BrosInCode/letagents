@@ -8,6 +8,9 @@
  * - `<rule id>.watch`: written when the rule is armed: this server's pid and
  *   the rule's expiry, so the command knows when nobody watches any more.
  * - `<rule id>.wake`: written when a wake is due: the fixed wake text.
+ * - `<rule id>.ended`: written just before `.watch` goes: why the rule is no
+ *   longer watched here (cancelled, expired, gone, stopped), so the command
+ *   tells the agent the right next step.
  *
  * Node built-ins only: `wake-watch` loads this module without the MCP runtime.
  */
@@ -57,6 +60,11 @@ async function writeWhole(dir: string, name: string, content: string): Promise<v
 
 export function watchFilePath(dir: string, ruleId: string): string { return join(dir, `${ruleId}.watch`); }
 export function wakeFilePath(dir: string, ruleId: string): string { return join(dir, `${ruleId}.wake`); }
+export function endedFilePath(dir: string, ruleId: string): string { return join(dir, `${ruleId}.ended`); }
+
+/** Why a rule is no longer watched here. */
+export type WakeWatchEndReason = "cancelled" | "expired" | "gone" | "stopped" | "ended";
+const END_REASONS = new Set<WakeWatchEndReason>(["cancelled", "expired", "gone", "stopped", "ended"]);
 
 export async function writeWakeWatchRecord(dir: string, ruleId: string, record: WakeWatchRecord): Promise<void> {
   if (!isWakeRuleId(ruleId)) throw new Error("not a wake rule id");
@@ -68,10 +76,28 @@ export async function writeWakeFile(dir: string, ruleId: string, text: string): 
   await writeWhole(dir, `${ruleId}.wake`, `${text}\n`);
 }
 
-/** The rule is no longer watched here (cancelled, ended, or this server is stopping). */
-export async function removeWakeWatchRecord(dir: string, ruleId: string): Promise<void> {
+/** The rule is no longer watched here: say why first, then remove its watch file. */
+export async function removeWakeWatchRecord(dir: string, ruleId: string, reason: string = "stopped"): Promise<void> {
   if (!isWakeRuleId(ruleId)) return;
+  const why = END_REASONS.has(reason as WakeWatchEndReason) ? reason : "ended";
+  await writeWhole(dir, `${ruleId}.ended`, `${why}\n`).catch(() => undefined);
   await rm(watchFilePath(dir, ruleId), { force: true });
+}
+
+/** A new watch starts clean: an old wake or end of the same rule id would end it at once. */
+export async function clearWakeWatchFiles(dir: string, ruleId: string): Promise<void> {
+  if (!isWakeRuleId(ruleId)) return;
+  await rm(wakeFilePath(dir, ruleId), { force: true });
+  await rm(endedFilePath(dir, ruleId), { force: true });
+}
+
+export async function readWakeEndReason(dir: string, ruleId: string): Promise<WakeWatchEndReason | null> {
+  try {
+    const value = (await readFile(endedFilePath(dir, ruleId), "utf8")).trim();
+    return END_REASONS.has(value as WakeWatchEndReason) ? value as WakeWatchEndReason : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function readWakeWatchRecord(dir: string, ruleId: string): Promise<WakeWatchRecord | null> {
@@ -116,7 +142,8 @@ export function wakeWatchCommand(input: {
   const dirArg = input.dir ? ["--dir", input.dir] : [];
   if (platform === "win32") {
     if (electron) return null;
-    const quote = (value: string) => `"${value.replace(/"/g, "")}"`;
+    // PowerShell: single quotes expand nothing; a quote inside is doubled.
+    const quote = (value: string) => `'${value.replace(/'/g, "''")}'`;
     return ["&", quote(execPath), quote(scriptPath), input.ruleId, ...dirArg.map((part, index) => index === 1 ? quote(part) : part)].join(" ");
   }
   return [

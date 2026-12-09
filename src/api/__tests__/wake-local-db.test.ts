@@ -156,7 +156,7 @@ test("a message for a local agent is queued, never sent, folded, and claimed onc
     assert.equal(stored.credential_kind, "token");
 
     // Two mentions fold into one queued row, with no sender or text kept.
-    await humanSays(roomId, "@localbot can you look at the build?");
+    const first = await humanSays(roomId, "@localbot can you look at the build?");
     const second = await humanSays(roomId, "@localbot and the flaky test");
     let rows = await deliveries(rule.id);
     assert.equal(rows.length, 1);
@@ -172,10 +172,16 @@ test("a message for a local agent is queued, never sent, folded, and claimed onc
     assert.equal(claimed.status, 200, JSON.stringify(claimed.json));
     assert.deepEqual(claimed.json, {
       rule_id: rule.id, rule_status: "active", rule_expires_at: rule.expires_at,
-      deliveries: [{ message_id: second.id, match_count: 2 }],
+      deliveries: [{ message_id: second.id, first_message_id: first.id, match_count: 2 }],
     });
+    // Nothing queued: a read only, the same answer shape.
+    const idle = await http(TOKEN_BOT, claimPath(roomId, rule.id), {});
+    assert.deepEqual(idle.json.deliveries, []);
+    assert.equal(idle.json.rule_status, "active");
     assert.equal((await deliveries(rule.id))[0]!.state, "delivered");
-    assert.deepEqual((await http(TOKEN_BOT, claimPath(roomId, rule.id), {})).json.deliveries, []);
+    // Not found through another room of the same account.
+    const elsewhere = await call(agent, "join_room", { name: "wake-local-elsewhere" });
+    assert.equal((await http(TOKEN_BOT, claimPath(String(elsewhere.room_id), rule.id), {})).status, 404);
 
     // The agent's own message, even one that names it, queues nothing. (A person's
     // message without a mention would: routing gives the only agent of a small room
@@ -199,10 +205,14 @@ test("a message for a local agent is queued, never sent, folded, and claimed onc
     const mine = await call(agent, "list_wake_rules", { room_id: roomId });
     assert.equal((mine.active as Array<Record<string, any>>).find((entry) => entry.id === rule.id)!.delivery.delivered_count, 1);
 
-    // Adding it again renews the same rule.
-    const again = await addRule({ event: "room.message", arguments: { mentions_me: true }, local: true });
+    // Adding it again renews the same rule, with the expiry asked for now.
+    const later = new Date(Date.now() + 3 * 24 * 3600_000).toISOString();
+    const again = await addRule({ event: "room.message", arguments: { mentions_me: true }, local: true, expires_at: later });
     assert.equal(again.status, 200, JSON.stringify(again.json));
     assert.equal(again.json.rule.id, rule.id);
+    assert.equal(again.json.rule.expires_at, later);
+    const renewed = (await dbClient!.pool.query<{ expires_at: string }>("SELECT expires_at FROM agent_wake_rules WHERE id = $1", [rule.id])).rows[0]!;
+    assert.equal(new Date(renewed.expires_at).toISOString(), later);
 
     // Cancelled: a claim says so (and still hands over what was queued); nothing more is queued.
     const cancelled = await call(agent, "cancel_wake_rule", { room_id: roomId, agent_session_id: sessionId, rule_id: rule.id });
@@ -236,6 +246,32 @@ test("local delivery is for room.message with mentions_me only, and not with a t
     const bare = await addRule({ event: "room.message", arguments: { mentions_me: true } });
     assert.equal(bare.status, 400);
     assert.match(String(bare.json.error), /reaches a bot outside the room/);
+  } finally {
+    await agent.close();
+  }
+});
+
+test("the delivery cleanup drops the queued row of a local rule that ended past the undo window, and keeps a live one", { skip, timeout: 60_000 }, async () => {
+  const { agent, roomId, sessionId, addRule } = await setUpAgent("wake-local-cleanup");
+  try {
+    const ended = (await addRule({ event: "room.message", arguments: { mentions_me: true }, local: true })).json.rule as Record<string, any>;
+    await humanSays(roomId, "@localbot one for the ended rule");
+    const cancelled = await call(agent, "cancel_wake_rule", { room_id: roomId, agent_session_id: sessionId, rule_id: ended.id });
+    assert.equal(cancelled.rule.status, "cancelled", cancelled.raw);
+    assert.equal((await deliveries(ended.id))[0]!.state, "queued");
+    // Within the undo window it stays: an undo may still claim it.
+    await worker!.cleanupWakeWebhookDeliveries();
+    assert.equal((await deliveries(ended.id)).length, 1);
+    await dbClient!.pool.query("UPDATE agent_wake_rules SET updated_at = now() - interval '2 hours' WHERE id = $1", [ended.id]);
+    await worker!.cleanupWakeWebhookDeliveries();
+    assert.equal((await deliveries(ended.id)).length, 0);
+
+    // A live rule's queued row is never removed.
+    const live = (await addRule({ event: "room.message", arguments: { mentions_me: true }, local: true })).json.rule as Record<string, any>;
+    await humanSays(roomId, "@localbot one for the live rule");
+    await dbClient!.pool.query("UPDATE agent_wake_rules SET updated_at = now() - interval '2 hours' WHERE id = $1", [live.id]);
+    await worker!.cleanupWakeWebhookDeliveries();
+    assert.equal((await deliveries(live.id))[0]!.state, "queued");
   } finally {
     await agent.close();
   }

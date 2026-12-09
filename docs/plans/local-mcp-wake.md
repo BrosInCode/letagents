@@ -196,8 +196,11 @@ poll needs webhook or email").
   queued row delivered and returns `{ message_id, match_count }`.
 - **The wake is the same pointer as in decision 5**: "LetAgents wake: a message
   for you is in room X (message msg_N). Read it with wait_for_messages
-  (room_id X, after_message_id msg_N-1), act on it, reply in the room, then end
-  your turn." Ids only; the message text stays in the room.
+  (room_id X, after_message_id msg_F-1), act on it, reply in the room, then end
+  your turn." F is the oldest match folded into the delivery (the queued row
+  keeps it), and a wake that carries several items reads from the lowest
+  pointer, so the read reaches every message it names. Ids only; the message
+  text stays in the room.
 - **No double wake (decision 6) matters most here**: the rule also matches while
   the agent is connected and polling. A message the same chat already got
   through `wait_for_messages` or `read_messages` within the 15 s grace is never
@@ -205,9 +208,15 @@ poll needs webhook or email").
 - **Only `mentions_me`.** `any` (every message) is refused for local delivery:
   two agents that each wake on every message would wake each other without end.
 - **Lifetime.** A local rule needs a live MCP server, so it lasts 24 h by default
-  and at most 7 days; adding it again renews it (the identity key is the same).
+  and at most 7 days; adding it again renews it (the identity key is the same),
+  and the watcher follows the new expiry (also from every claim answer).
   After an MCP restart the rule stays on the server and folds its matches into
   one queued row until the agent adds it again (v1 limit 1 still holds).
+- **Cancel.** A rule cancelled elsewhere is still claimed for the 10-minute undo
+  window, so an undo keeps it working; then the watch ends. A queued row of a
+  rule that ended more than an hour ago is deleted by the delivery cleanup.
+- **The claim is cheap when idle.** The watcher claims after every poll answer;
+  a claim with nothing queued reads one row and takes no lock.
 - **People see it** in the rule list as "By its own chat" (WakeRulesPanel).
 
 ### 11. Antigravity way 2: a terminal watcher that needs no network
@@ -219,10 +228,11 @@ not hand to MCP servers, and `agentapi`. Way 2 needs none of them:
    `LETAGENTS_LOCAL_WAKE_ANTIGRAVITY=terminal` is set, `add_wake_rule` arms the
    rule with delivery `terminal` and answers
    `local_wake: { status: "needs_watcher", host: "antigravity", command, how }`.
-2. `command` is `"<node>" "<…/dist/mcp/server.js>" wake-watch <rule id>`: the
-   same node and package as the running MCP server, so no download and no
-   version mismatch. The agent starts it as a background terminal command and
-   ends its turn.
+2. `command` is `'<node>' '<…/dist/mcp/wake-watch.js>' <rule id> --dir '<folder>'`:
+   the same node and package as the running MCP server, so no download and no
+   version mismatch, and always the folder, since the terminal's HOME may
+   differ. The agent starts it as a background terminal command and ends its
+   turn. Arming clears an old wake or end file of the same rule id.
 3. The MCP watcher works as for way 1, but a wake is written to
    `~/.letagents/local-wake/<rule id>.wake` (folder 0700, file 0600, written
    to a temporary name and renamed) instead of sent with `agentapi`.
@@ -233,7 +243,11 @@ not hand to MCP servers, and `agentapi`. Way 2 needs none of them:
 5. `wake-watch` reads `<rule id>.watch` (written when the rule is armed: the MCP
    server's pid and the rule's expiry). If that process has ended, or the expiry
    plus 5 minutes has passed, it prints that LetAgents stopped watching and
-   where to read, and exits 3: the agent is still woken, and told why.
+   where to read, and exits 3: the agent is still woken, and told why. When the
+   MCP server stops watching a rule it first writes `<rule id>.ended` with the
+   reason (cancelled, expired, gone, stopped), so a cancel says "nothing more to
+   do" instead of "add it again". The watch file goes only once no wake of the
+   rule waits to go out.
 6. `wake-watch` never reads a token and never uses the network. The files hold
    ids only.
 7. A repeating rule (a `room.message` rule) ends the wake text with "Start the

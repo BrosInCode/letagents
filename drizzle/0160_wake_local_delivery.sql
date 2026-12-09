@@ -4,7 +4,8 @@
 -- (one queued row per rule, later matches fold into it), nothing is sent, and
 -- the agent's account claims it over the API. It has no sealed target. Older
 -- servers never create this kind and never claim its rows (the worker claims
--- by kind).
+-- by kind). A folded local row also keeps its oldest match, so the wake can
+-- point just before the first message the agent has not seen.
 SET LOCAL lock_timeout = '3s';
 --> statement-breakpoint
 ALTER TABLE "agent_wake_rules" DROP CONSTRAINT IF EXISTS "agent_wake_rules_delivery_kind_check";
@@ -22,3 +23,5 @@ ALTER TABLE "wake_webhook_deliveries" DROP CONSTRAINT IF EXISTS "wake_webhook_de
 --> statement-breakpoint
 ALTER TABLE "wake_webhook_deliveries" ADD CONSTRAINT "wake_webhook_deliveries_kind_check"
   CHECK ("kind" IN ('webhook', 'email', 'mcp_event', 'local'));
+--> statement-breakpoint
+ALTER TABLE "wake_webhook_deliveries" ADD COLUMN IF NOT EXISTS "first_message_number" integer;

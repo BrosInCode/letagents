@@ -171,14 +171,15 @@ async function enqueueLocalMatchTx(
   const nowIso = now.toISOString();
   const result = await tx.execute<{ inserted: boolean }>(sql`
     INSERT INTO wake_webhook_deliveries (
-      id, rule_id, room_id, kind, purpose, message_number, sender, text_preview, match_count, state, attempt_count,
+      id, rule_id, room_id, kind, purpose, message_number, first_message_number, sender, text_preview, match_count, state, attempt_count,
       scheduled_at, next_attempt_at, created_at, updated_at, owner_account_id, host_fingerprint, held_by_cap
     ) VALUES (
-      ${`whd_${randomUUID().replace(/-/g, "")}`}, ${rule.id}, ${message.room_id}, 'local', 'message', ${message.number},
+      ${`whd_${randomUUID().replace(/-/g, "")}`}, ${rule.id}, ${message.room_id}, 'local', 'message', ${message.number}, ${message.number},
       '', '', 1, 'queued', 0, ${nowIso}, ${nowIso}, ${nowIso}, ${nowIso}, ${rule.owner_account_id}, NULL, false
     )
     ON CONFLICT (rule_id, purpose) WHERE state = 'queued' DO UPDATE
        SET message_number = GREATEST(wake_webhook_deliveries.message_number, EXCLUDED.message_number),
+           first_message_number = LEAST(COALESCE(wake_webhook_deliveries.first_message_number, wake_webhook_deliveries.message_number), EXCLUDED.first_message_number),
            match_count = wake_webhook_deliveries.match_count + 1,
            updated_at = EXCLUDED.updated_at
     RETURNING (xmax = 0) AS inserted

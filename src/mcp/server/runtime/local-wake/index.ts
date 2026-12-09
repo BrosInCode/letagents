@@ -16,7 +16,7 @@ import { isCustodialPolling, requireValidWorkerBearerRuntime } from "../worker-b
 import { preflightLocalWake } from "./deliver.js";
 import {
   ANTIGRAVITY_WAKE_WAY_ENV,
-  LOCAL_WAKE_DIR_ENV,
+  clearWakeWatchFiles,
   localWakeDir,
   removeWakeWatchRecord,
   wakeWatchCommand,
@@ -175,11 +175,11 @@ async function claimLocal(roomId: string, ruleId: string, signal: AbortSignal): 
 /** Rules armed for Antigravity way 2, by the folder of their watch file, which goes when they are done here. */
 const terminalRules = new Map<string, string>();
 
-function terminalRuleDone(ruleId: string): void {
+function terminalRuleDone(ruleId: string, reason: string): void {
   const dir = terminalRules.get(ruleId);
   if (dir === undefined) return;
   terminalRules.delete(ruleId);
-  void removeWakeWatchRecord(dir, ruleId).catch(() => undefined);
+  void removeWakeWatchRecord(dir, ruleId, reason).catch(() => undefined);
 }
 
 export const localWakeWatcher = new LocalWakeWatcher(defaultLocalWakeWatcherDeps(pollRoom, claimLocal, terminalRuleDone));
@@ -227,9 +227,11 @@ export async function armLocalWakeForRule(input: {
   const blocked = await preflight(input.target);
   if (input.target.host === "antigravity" && (blocked || env[ANTIGRAVITY_WAKE_WAY_ENV]?.trim() === "terminal")) {
     const dir = localWakeDir(env);
-    const command = wakeWatchCommand({ ruleId: input.rule.id, dir: env[LOCAL_WAKE_DIR_ENV]?.trim() ? dir : null });
+    // The folder always goes in the command: the terminal's HOME may not be this process's.
+    const command = wakeWatchCommand({ ruleId: input.rule.id, dir });
     if (command) {
       try {
+        await clearWakeWatchFiles(dir, input.rule.id);
         await (input.writeWatchRecord ?? writeWakeWatchRecord)(dir, input.rule.id, {
           pid: process.pid,
           expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
@@ -268,5 +270,5 @@ export function noteMessagesReturnedToAgent(roomIds: Array<string | null | undef
 export function stopLocalWake(): void {
   localWakeWatcher.stopAll();
   // A wake-watch command also notices this process is gone; removing its file says so sooner.
-  for (const ruleId of [...terminalRules.keys()]) terminalRuleDone(ruleId);
+  for (const ruleId of [...terminalRules.keys()]) terminalRuleDone(ruleId, "stopped");
 }

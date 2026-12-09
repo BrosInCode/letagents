@@ -151,6 +151,8 @@ export const wake_webhook_deliveries = pgTable("wake_webhook_deliveries", {
   /** `confirm`: an email rule's confirmation; `test`: a person's test of a webhook rule. Neither carries a message. */
   purpose: text("purpose").$type<"message" | "confirm" | "test">().notNull().default("message"),
   message_number: integer("message_number"),
+  /** Local rows: the oldest match folded into this row (`message_number` is the newest). */
+  first_message_number: integer("first_message_number"),
   sender: text("sender").notNull(),
   text_preview: text("text_preview").notNull(),
   /** Matches folded into this delivery. */

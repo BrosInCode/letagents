@@ -588,6 +588,15 @@ export async function cleanupWakeWebhookDeliveries(maxBatches = 20): Promise<num
     removed += result.rowCount ?? 0;
     if ((result.rowCount ?? 0) < CLEANUP_BATCH) break;
   }
+  // A local rule that ended (cancelled, expired, retired) past the undo window
+  // leaves its unclaimed queued row behind: nobody claims it any more.
+  const orphaned = await pool.query(`
+    DELETE FROM wake_webhook_deliveries AS delivery
+     USING agent_wake_rules AS rule
+     WHERE delivery.rule_id = rule.id AND delivery.kind = 'local' AND delivery.state = 'queued'
+       AND rule.status NOT IN ('active', 'paused', 'pending_confirmation') AND rule.updated_at < NOW() - INTERVAL '1 hour'
+  `);
+  removed += orphaned.rowCount ?? 0;
   await pool.query("DELETE FROM wake_email_confirmations WHERE created_at < NOW() - INTERVAL '2 days'");
   return removed;
 }
