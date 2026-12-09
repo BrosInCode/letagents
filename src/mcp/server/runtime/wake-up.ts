@@ -36,7 +36,9 @@ export interface WakeUp {
 
 export const LOCAL_WAKE_HOW = "For a wait (CI, a review, a task, a later time), add a wake rule with add_wake_rule and end "
   + "your turn: LetAgents wakes you in this chat with a short \"LetAgents wake\" note when it fires. "
-  + "This does not cover room messages; for those, use the way above.";
+  + "To be woken the same way when a room message is for you after you end your turn, add room.message "
+  + "{mentions_me: true} with no webhook or email (it lasts 24 hours; add it again to renew it). "
+  + "Without it, room messages need the way above.";
 
 /** The one step after a join that left the chat without a worker in the room. */
 export const JOIN_NEXT_STEP =

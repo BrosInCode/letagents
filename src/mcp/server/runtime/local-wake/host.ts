@@ -18,7 +18,8 @@ export type LocalWakeHost = "claude_code" | "codex" | "antigravity";
 export type LocalWakeTarget =
   | { host: "claude_code"; socketPath: string }
   | { host: "codex"; threadId: string }
-  | { host: "antigravity"; conversationId: string };
+  /** `via: "terminal"` is way 2: a wake-watch command in the agent's own terminal, not agentapi. */
+  | { host: "antigravity"; conversationId: string; via?: "terminal" };
 
 export const CLAUDE_MESSAGING_SOCKET_ENV = "CLAUDE_CODE_MESSAGING_SOCKET";
 export const CLAUDE_MESSAGING_TOKEN_ENV = "CLAUDE_CODE_MESSAGING_TOKEN";
