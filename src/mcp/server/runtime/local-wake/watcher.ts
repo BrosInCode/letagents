@@ -16,6 +16,9 @@
  * - At most one wake per chat per 30 s (later notices fold into it) and 20 an
  *   hour (more wait for the hour to free up). A failed delivery is tried twice
  *   more, 30 s apart.
+ * - A local room.message rule (`kind: "messages"`) posts no notice: the server
+ *   queues each message for the agent, and the watcher claims them after every
+ *   poll answer. A claimed message is a wake item like a notice.
  */
 import { WAKE_NOTICE_SOURCE } from "../../../../../shared/wake-rules.mjs";
 import { deliverLocalWake, type LocalWakeDelivery } from "./deliver.js";
@@ -51,17 +54,30 @@ export interface LocalWakePollPage {
 export interface LocalWakeWatcherDeps {
   /** One long-poll of the room after `after`; null only for a room that was empty when the rule was made. */
   pollRoom(roomId: string, after: string | null, timeoutMs: number, signal: AbortSignal): Promise<LocalWakePollPage>;
-  deliver(target: LocalWakeTarget, text: string): Promise<LocalWakeDelivery>;
+  /** `ruleIds`: the rules this wake is for (Antigravity way 2 writes one file per rule). */
+  deliver(target: LocalWakeTarget, text: string, ruleIds: readonly string[]): Promise<LocalWakeDelivery>;
+  /** A local room.message rule's queued matches, claimed for this account. */
+  claimLocal(roomId: string, ruleId: string, signal: AbortSignal): Promise<LocalWakeClaim>;
   now(): number;
   sleep(ms: number, signal: AbortSignal): Promise<void>;
   setTimer(callback: () => void, ms: number): { cancel(): void };
   log(line: string): void;
+  /** A rule is no longer watched here and its last wake has gone out (or will never go). */
+  ruleDone?(ruleId: string): void;
+}
+
+/** What the server answers a claim with (src/api/wake-rules/local-delivery.ts). */
+export interface LocalWakeClaim {
+  rule_status: string;
+  deliveries: Array<{ message_id: string; match_count: number }>;
 }
 
 export interface ArmLocalWakeInput {
   ruleId: string;
   roomId: string;
   repeat: boolean;
+  /** `notice` (default): wait for the rule's wake notice. `messages`: claim a local room.message rule's matches. */
+  kind?: "notice" | "messages";
   target: LocalWakeTarget;
   /** The newest room message before the rule was made, or null when the room had none. */
   cursor: string | null;
@@ -69,7 +85,11 @@ export interface ArmLocalWakeInput {
   expiresAt?: number | null;
 }
 
-interface ArmedRule extends ArmLocalWakeInput { armedAt: number }
+interface ArmedRule extends ArmLocalWakeInput {
+  armedAt: number;
+  /** Messages rules: the message before the first one not yet woken for (the read pointer). */
+  readFrom: string | null;
+}
 
 interface RoomWatch {
   roomId: string;
@@ -79,7 +99,16 @@ interface RoomWatch {
   running: boolean;
 }
 
-interface PendingItem { ruleId: string; roomId: string; messageId: string; after: string | null }
+interface PendingItem {
+  ruleId: string;
+  roomId: string;
+  messageId: string;
+  after: string | null;
+  /** `message`: a room message for the agent (a local room.message rule), not a wake notice. */
+  kind?: "notice" | "message";
+  /** Matches folded into a message item. */
+  count?: number;
+}
 
 interface PendingWake {
   target: LocalWakeTarget;
@@ -124,19 +153,28 @@ export function wakeNoticeFinishesRule(message: unknown): boolean {
 }
 
 /** The fixed text a chat receives: ids only, never room text. */
-export function localWakeText(items: readonly PendingItem[]): string {
+export function localWakeText(items: readonly PendingItem[], options: { restartWatcher?: boolean } = {}): string {
   const roomId = items[0]!.roomId;
-  const ruleIds = [...new Set(items.map((item) => item.ruleId))];
+  const notices = items.filter((item) => item.kind !== "message");
+  const messages = items.filter((item) => item.kind === "message");
+  const ruleIds = [...new Set(notices.map((item) => item.ruleId))];
   const after = items[0]!.after;
   const safeRoom = SAFE_ROOM_ID.test(roomId) ? roomId : null;
   const where = safeRoom ? `room ${safeRoom}` : "the room where you added it";
   const read = safeRoom
     ? `Read it with wait_for_messages (room_id ${safeRoom}${after ? `, after_message_id ${after}` : ""})`
     : `Read it with wait_for_messages in that room${after ? ` (after_message_id ${after})` : ""}`;
-  const head = ruleIds.length === 1
-    ? `LetAgents wake: a wake notice for your rule ${ruleIds[0]} is in ${where} (message ${items[items.length - 1]!.messageId}).`
-    : `LetAgents wake: wake notices for your rules ${ruleIds.slice(0, 5).join(", ")} are in ${where}.`;
-  return `${head} ${read}, act on it, reply in the room, then end your turn.`;
+  const parts: string[] = [];
+  if (ruleIds.length === 1) parts.push(`a wake notice for your rule ${ruleIds[0]} is in ${where} (message ${notices[notices.length - 1]!.messageId})`);
+  else if (ruleIds.length > 1) parts.push(`wake notices for your rules ${ruleIds.slice(0, 5).join(", ")} are in ${where}`);
+  if (messages.length) {
+    const newest = messages[messages.length - 1]!.messageId;
+    const count = messages.reduce((sum, item) => sum + (item.count ?? 1), 0);
+    parts.push(count === 1 ? `a message for you is in ${where} (message ${newest})` : `messages for you are in ${where} (newest ${newest})`);
+  }
+  const head = `LetAgents wake: ${parts.join("; ")}.`;
+  const tail = options.restartWatcher ? " Start the wake-watch command again before you end your turn." : "";
+  return `${head} ${read}, act on it, reply in the room, then end your turn.${tail}`;
 }
 
 function trimSet(set: Set<string>, limit: number): void {
@@ -158,7 +196,8 @@ export class LocalWakeWatcher {
 
   /** Start (or keep) watching for this rule's wake notice. Idempotent per rule id. */
   arm(input: ArmLocalWakeInput): void {
-    const early = this.recentNotices.get(input.ruleId);
+    const kind = input.kind ?? "notice";
+    const early = kind === "notice" ? this.recentNotices.get(input.ruleId) : undefined;
     if (early) {
       // The rule fired before it was armed (a watch for another rule saw it).
       this.recentNotices.delete(input.ruleId);
@@ -176,7 +215,7 @@ export class LocalWakeWatcher {
     } else if (!room.running && input.cursor) {
       room.cursor = input.cursor;
     }
-    if (!room.rules.has(input.ruleId)) room.rules.set(input.ruleId, { ...input, armedAt: this.deps.now() });
+    if (!room.rules.has(input.ruleId)) room.rules.set(input.ruleId, { ...input, kind, armedAt: this.deps.now(), readFrom: input.cursor });
     this.deps.log(`armed ${input.ruleId} in ${input.roomId} for ${input.target.host}`);
     if (!room.running) this.start(room);
   }
@@ -187,6 +226,12 @@ export class LocalWakeWatcher {
       if (room.rules.delete(ruleId)) this.deps.log(`disarmed ${ruleId}`);
       if (room.rules.size === 0) room.abort.abort();
     }
+    this.deps.ruleDone?.(ruleId);
+  }
+
+  private isArmed(ruleId: string): boolean {
+    for (const room of this.rooms.values()) if (room.rules.has(ruleId)) return true;
+    return false;
   }
 
   armedRuleIds(): string[] {
@@ -226,6 +271,7 @@ export class LocalWakeWatcher {
       if (rule.expiresAt && now > rule.expiresAt + LOCAL_WAKE_EXPIRY_MARGIN_MS) {
         room.rules.delete(ruleId);
         this.deps.log(`stopped watching ${ruleId}: it expired`);
+        this.deps.ruleDone?.(ruleId);
       }
     }
   }
@@ -240,6 +286,8 @@ export class LocalWakeWatcher {
         try {
           const page = await this.deps.pollRoom(room.roomId, room.cursor, LOCAL_WAKE_POLL_TIMEOUT_MS, room.abort.signal);
           this.handlePage(room, page);
+          // Every answer, a timeout too: a match the account cannot see in the room is still claimed.
+          await this.claimMessages(room);
           retryMs = RETRY_MIN_MS;
         } catch (error) {
           if (room.abort.signal.aborted) break;
@@ -288,6 +336,46 @@ export class LocalWakeWatcher {
     trimSet(handled, HANDLED_LIMIT);
     const observed = typeof page.last_observed_message_id === "string" ? page.last_observed_message_id : null;
     room.cursor = observed ?? previous ?? room.cursor;
+  }
+
+  /** Claim the queued matches of this room's local room.message rules, and schedule a wake for each. */
+  private async claimMessages(room: RoomWatch): Promise<void> {
+    for (const rule of [...room.rules.values()]) {
+      if (rule.kind !== "messages" || room.abort.signal.aborted) continue;
+      let claim: LocalWakeClaim;
+      try {
+        claim = await this.deps.claimLocal(room.roomId, rule.ruleId, room.abort.signal);
+      } catch (error) {
+        if (room.abort.signal.aborted) return;
+        const status = (error as { status?: unknown }).status;
+        if (status === 404) {
+          room.rules.delete(rule.ruleId);
+          this.deps.log(`stopped watching ${rule.ruleId}: the server no longer has it`);
+          this.deps.ruleDone?.(rule.ruleId);
+        } else {
+          this.deps.log(`claim for ${rule.ruleId} failed (${error instanceof Error ? error.message.slice(0, 120) : "error"})`);
+        }
+        continue;
+      }
+      for (const delivery of claim.deliveries) {
+        if (typeof delivery?.message_id !== "string" || !/^msg_\d+$/.test(delivery.message_id)) continue;
+        this.schedule(rule.target, {
+          ruleId: rule.ruleId,
+          roomId: room.roomId,
+          messageId: delivery.message_id,
+          after: rule.readFrom,
+          kind: "message",
+          count: Math.max(1, Number(delivery.match_count) || 1),
+        });
+        rule.readFrom = delivery.message_id;
+      }
+      if (claim.rule_status !== "active") {
+        // Cancelled or ended elsewhere (the web app): what it claimed still goes out.
+        room.rules.delete(rule.ruleId);
+        this.deps.log(`stopped watching ${rule.ruleId}: it is ${claim.rule_status}`);
+        if (claim.deliveries.length === 0) this.deps.ruleDone?.(rule.ruleId);
+      }
+    }
   }
 
   private handledIn(roomId: string): Set<string> {
@@ -353,22 +441,29 @@ export class LocalWakeWatcher {
     // One room per wake text: items from another room get their own wake.
     // The batch is a snapshot: items that arrive during the delivery stay pending.
     const batch = wake.items.filter((item) => item.roomId === wake.items[0]!.roomId);
+    const ruleIds = [...new Set(batch.map((item) => item.ruleId))];
+    // Way 2: the agent's wake-watch command ends with this wake; one that still waits needs a new one.
+    const restartWatcher = wake.target.host === "antigravity" && wake.target.via === "terminal"
+      && ruleIds.some((ruleId) => this.isArmed(ruleId));
     wake.attempts += 1;
     wake.inFlight = true;
     let result: LocalWakeDelivery;
     try {
-      result = await this.deps.deliver(wake.target, localWakeText(batch)).catch((error: unknown) => ({
+      result = await this.deps.deliver(wake.target, localWakeText(batch, { restartWatcher }), ruleIds).catch((error: unknown) => ({
         ok: false, detail: error instanceof Error ? error.message.slice(0, 120) : "error",
       }));
     } finally {
       wake.inFlight = false;
     }
-    const rules = batch.map((item) => item.ruleId).join(", ");
-    this.deps.log(`wake for ${rules} via ${wake.target.host}: ${result.ok ? "sent" : "failed"} (${result.detail}), attempt ${wake.attempts}`);
+    this.deps.log(`wake for ${ruleIds.join(", ")} via ${wake.target.host}: ${result.ok ? "sent" : "failed"} (${result.detail}), attempt ${wake.attempts}`);
     if (result.ok || wake.attempts >= LOCAL_WAKE_DELIVERY_ATTEMPTS) {
       if (result.ok) history.push(this.deps.now());
       wake.items = wake.items.filter((item) => !batch.some((sent) => sameItem(sent, item)));
       wake.attempts = 0;
+      // A rule that ended with this wake is done here once nothing of it waits.
+      for (const ruleId of ruleIds) {
+        if (!this.isArmed(ruleId) && !wake.items.some((item) => item.ruleId === ruleId)) this.deps.ruleDone?.(ruleId);
+      }
     }
     if (this.pending.get(key) !== wake) return; // stopAll() ran meanwhile
     if (wake.items.length === 0) {
@@ -384,10 +479,16 @@ function sameItem(left: PendingItem, right: PendingItem): boolean {
   return left.roomId === right.roomId && left.messageId === right.messageId;
 }
 
-export function defaultLocalWakeWatcherDeps(pollRoom: LocalWakeWatcherDeps["pollRoom"]): LocalWakeWatcherDeps {
+export function defaultLocalWakeWatcherDeps(
+  pollRoom: LocalWakeWatcherDeps["pollRoom"],
+  claimLocal: LocalWakeWatcherDeps["claimLocal"],
+  ruleDone?: LocalWakeWatcherDeps["ruleDone"],
+): LocalWakeWatcherDeps {
   return {
     pollRoom,
-    deliver: (target, text) => deliverLocalWake(target, text),
+    claimLocal,
+    ruleDone,
+    deliver: (target, text, ruleIds) => deliverLocalWake(target, text, undefined, ruleIds),
     now: () => Date.now(),
     sleep: (ms, signal) => new Promise<void>((resolve, reject) => {
       const onAbort = () => { clearTimeout(timer); reject(new Error("aborted")); };

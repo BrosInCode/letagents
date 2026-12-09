@@ -110,10 +110,10 @@ export const agent_wake_rules = pgTable("agent_wake_rules", {
   confirm_token_uq: uniqueIndex("agent_wake_rules_confirm_token_uq").on(table.confirm_token_hash).where(sql`${table.confirm_token_hash} IS NOT NULL`),
   disable_token_uq: uniqueIndex("agent_wake_rules_disable_token_uq").on(table.disable_token_hash).where(sql`${table.disable_token_hash} IS NOT NULL`),
   pending_email_idx: index("agent_wake_rules_pending_email_idx").on(table.owner_account_id).where(sql`${table.status} = 'pending_confirmation'`),
-  // A delivery rule keeps its sealed target while it can still deliver; once retired or expired it drops it.
-  delivery_check: check("agent_wake_rules_delivery_check", sql`((${table.event} = 'room.message') = (${table.delivery_kind} IS NOT NULL)) AND (${table.delivery_kind} IS NULL OR ${table.delivery_target} IS NOT NULL OR ${table.status} IN ('retired', 'expired'))`),
+  // A delivery rule keeps its sealed target while it can still deliver; once retired or expired it drops it. A local rule has none.
+  delivery_check: check("agent_wake_rules_delivery_check", sql`((${table.event} = 'room.message') = (${table.delivery_kind} IS NOT NULL)) AND (${table.delivery_kind} IS NULL OR ${table.delivery_kind} = 'local' OR ${table.delivery_target} IS NOT NULL OR ${table.status} IN ('retired', 'expired'))`),
   delivery_bearer_check: check("agent_wake_rules_delivery_bearer_check", sql`${table.delivery_bearer} IS NULL OR ${table.delivery_kind} = 'webhook'`),
-  delivery_kind_check: check("agent_wake_rules_delivery_kind_check", sql`${table.delivery_kind} IS NULL OR ${table.delivery_kind} IN ('webhook', 'email', 'mcp_event')`),
+  delivery_kind_check: check("agent_wake_rules_delivery_kind_check", sql`${table.delivery_kind} IS NULL OR ${table.delivery_kind} IN ('webhook', 'email', 'mcp_event', 'local')`),
   expiry_check: check("agent_wake_rules_expiry_check", sql`${table.event} = 'room.message' OR (${table.expires_at} IS NOT NULL AND ${table.next_check_at} IS NOT NULL)`),
   held_identity_uq: uniqueIndex("agent_wake_rules_held_identity_uq")
     .on(table.room_id, table.agent_key, table.identity_key)
@@ -174,7 +174,7 @@ export const wake_webhook_deliveries = pgTable("wake_webhook_deliveries", {
   held_by_cap: boolean("held_by_cap").notNull().default(false),
 }, (table) => ({
   state_check: check("wake_webhook_deliveries_state_check", sql`${table.state} IN ('queued', 'retry', 'processing', 'delivered', 'dead')`),
-  kind_check: check("wake_webhook_deliveries_kind_check", sql`${table.kind} IN ('webhook', 'email', 'mcp_event')`),
+  kind_check: check("wake_webhook_deliveries_kind_check", sql`${table.kind} IN ('webhook', 'email', 'mcp_event', 'local')`),
   purpose_check: check("wake_webhook_deliveries_purpose_check", sql`(${table.purpose} = 'message' AND ${table.message_number} IS NOT NULL) OR (${table.purpose} = 'confirm' AND ${table.kind} = 'email') OR (${table.purpose} = 'test' AND ${table.kind} = 'webhook')`),
   pending_uq: uniqueIndex("wake_webhook_deliveries_pending_uq").on(table.rule_id, table.purpose).where(sql`${table.state} = 'queued'`),
   ready_idx: index("wake_webhook_deliveries_ready_idx").on(table.next_attempt_at).where(sql`${table.state} IN ('queued', 'retry')`),

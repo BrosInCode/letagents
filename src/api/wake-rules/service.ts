@@ -122,6 +122,18 @@ function sealWakeEmail(agent: RuleAgent, value: unknown): WakeRuleDeliverySeal {
   };
 }
 
+/**
+ * A local rule: matches are queued for the agent's own local MCP server to
+ * claim (POST …/local-deliveries/claim); nothing is sealed or sent. One local
+ * rule per agent and arguments, so its identity needs no target.
+ */
+const LOCAL_WAKE_DELIVERY: WakeRuleDeliverySeal = Object.freeze({
+  kind: "local",
+  targetFingerprint: "local",
+  hostFingerprint: "local",
+  seal: () => null,
+});
+
 /** How an email rule's address confirms: a person by the link, a bot that owns the mailbox by the code. */
 const CONFIRM_NEXT_STEP = "Open the link from that mailbox and press Confirm, or, if the mailbox is yours as a bot, call confirm_wake_email with the code in the mail.";
 
@@ -135,10 +147,11 @@ export async function addWakeRuleForAgent(input: {
   webhookLookup?: WakeWebhookLookup;
 }): Promise<{ rule: WakeRule; created: boolean; confirmation?: WakeEmailConfirmation & { next_step: string } }> {
   const rule = parseWakeRuleInput(input.body);
-  const body = input.body as { webhook?: unknown; email?: unknown };
+  const body = input.body as { webhook?: unknown; email?: unknown; local?: unknown };
   const delivery = rule.event !== "room.message" ? null
-    : body.email !== undefined ? sealWakeEmail(input.agent, body.email)
-      : await sealWakeWebhook(input.agent, body.webhook, input.webhookLookup);
+    : body.local === true ? LOCAL_WAKE_DELIVERY
+      : body.email !== undefined ? sealWakeEmail(input.agent, body.email)
+        : await sealWakeWebhook(input.agent, body.webhook, input.webhookLookup);
   let baseline: WakeRuleRow["baseline"] = null;
   if (rule.event === "task.status_changed") {
     const task = await findTask(input.roomId, rule.arguments.task_id!);

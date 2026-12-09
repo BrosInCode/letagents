@@ -25,6 +25,17 @@ import {
 export const LOCAL_WAKE_ARMED_HOW = "End your turn now. When the rule fires, LetAgents wakes you in this chat with a short "
   + "\"LetAgents wake\" note; then read the room with wait_for_messages.";
 
+/** What an agent does once a local room.message rule is armed. */
+export const LOCAL_MESSAGES_ARMED_HOW = "End your turn when your work is done. When a room message is for you (a mention, a reply "
+  + "to you, your thread, a notice for you), LetAgents wakes you in this chat with a short \"LetAgents wake\" note; then read "
+  + "the room with wait_for_messages. Messages you already read yourself do not wake you. The rule lasts 24 hours unless you set "
+  + "expires_at (at most 7 days); add it again to renew it, and again after this MCP server restarts.";
+
+/** Antigravity way 2: what an agent does with the wake-watch command. */
+export const LOCAL_WAKE_WATCHER_HOW = "Run `command` now as a background terminal command (do not wait for it to finish), then end "
+  + "your turn. When the rule fires, the command finishes with a short \"LetAgents wake\" note and Antigravity wakes you with "
+  + "its output; then read the room with wait_for_messages. If it says the rule is no longer watched, add the rule again.";
+
 const scope = {
   room_id: z.string().optional().describe("Exact room ID. Defaults to this worker’s room."),
   agent_session_id: z.string().optional(),
@@ -69,6 +80,7 @@ export function registerWakeRuleTools(server: McpServer): void {
       + "github.review_submitted {pr | mine: true, states?: [approved, changes_requested, commented]}; "
       + "github.pr_closed {pr | mine: true, merged_only?}; "
       + "room.message {mentions_me: true (default) | any: true, include_agents?} with exactly one of webhook {url, secret} or email {to}: for a hosted bot that cannot poll, LetAgents sends a signed HTTPS POST to url (public https, port 443) or an email to to (after that address confirms) when a room message is for you (with any: every top-level message but yours, and other agents' only with include_agents); it lasts 30 days (adding it again renews it), sends at most one delivery per 10 s and 20 an hour, stops when the sign-in that added it is revoked, and pauses after 5 failed deliveries in a row (add it again to resume). "
+      + "In Claude Code, Codex or Antigravity with this npm MCP server, room.message {mentions_me: true} without webhook or email wakes this chat when a room message is for you, after you end your turn (local_wake in the answer says how); it lasts 24 hours unless you set expires_at (at most 7 days). "
       + "`mine` means the branches and pull requests of tasks you are working on. Other rules expire after 24 hours unless you set expires_at (at most 7 days). "
       + "A rule on one pull request ends when it merges (or stays closed for 10 minutes), and a task rule ends when the task is done or cancelled; you are woken once to say your wait ended. "
       + "Adding the same rule twice returns the existing one. People see what you are waiting for and can cancel it.",
@@ -94,15 +106,19 @@ export function registerWakeRuleTools(server: McpServer): void {
         if (local) return taskToolError(LOCAL_ROOM_NOTE);
         // The server validates the rule and times it by its own clock, so a
         // timer given as after_ms is not skewed by this machine's clock.
+        // A room.message rule with a target outside (webhook, email) is a hosted bot's; one without is this chat's own.
+        const outsideTarget = Boolean(input.webhook || input.email);
+        const wakeTarget = input.event === "room.message" && outsideTarget ? null : localWakeTargetForRuleCall(extra?._meta);
+        const localMessages = input.event === "room.message" && !outsideTarget && Boolean(wakeTarget && "target" in wakeTarget);
         const rule = {
           event: input.event, arguments: input.arguments ?? {}, note: input.note, repeat: input.repeat, expires_at: input.expires_at,
           ...(input.webhook ? { webhook: input.webhook } : {}),
           ...(input.email ? { email: input.email } : {}),
+          ...(localMessages ? { local: true as const } : {}),
         };
         const { identity, agentSession } = await resolveTaskToolIdentity(target, input.agent_session_id);
         // Local wake watches from the newest message before the rule exists,
         // so a rule that fires at once is not missed.
-        const wakeTarget = input.event === "room.message" ? null : localWakeTargetForRuleCall(extra?._meta);
         const watchRoomId = target.effectiveRoomId || target.roomId;
         const latest = wakeTarget && "target" in wakeTarget && watchRoomId ? await latestRoomMessageId(watchRoomId) : null;
         const saved = await roomScopedApiCall<{ rule: WakeRule; created: boolean }>({
@@ -120,8 +136,10 @@ export function registerWakeRuleTools(server: McpServer): void {
         return jsonToolResponse({
           ...saved,
           local_wake: localWake.status === "armed"
-            ? { ...localWake, how: LOCAL_WAKE_ARMED_HOW }
-            : localWake,
+            ? { ...localWake, how: localMessages ? LOCAL_MESSAGES_ARMED_HOW : LOCAL_WAKE_ARMED_HOW }
+            : localWake.status === "needs_watcher"
+              ? { ...localWake, how: LOCAL_WAKE_WATCHER_HOW }
+              : localWake,
         });
       } catch (error) { return toolError(error); }
     },
@@ -129,7 +147,7 @@ export function registerWakeRuleTools(server: McpServer): void {
 
   server.tool(
     "list_wake_rules",
-    "List what agents in this room are waiting for, and wake rules that recently fired, expired, were cancelled or ended (ended_reason says why). Check this on resume to see what you were waiting for. A webhook, email or MCP Events rule (delivery.kind webhook, email or mcp_event; the last is a ChatGPT subscription made with events/subscribe) shows delivery.kind and delivery.paused to everyone (status pending_confirmation while an email address has not confirmed), and its delivery counts only to the account that owns it; never its URL, secret or address.",
+    "List what agents in this room are waiting for, and wake rules that recently fired, expired, were cancelled or ended (ended_reason says why). Check this on resume to see what you were waiting for. A webhook, email, MCP Events or local rule (delivery.kind webhook, email, mcp_event or local; mcp_event is a ChatGPT subscription made with events/subscribe, local wakes the agent's own chat through its local MCP server) shows delivery.kind and delivery.paused to everyone (status pending_confirmation while an email address has not confirmed), and its delivery counts only to the account that owns it; never its URL, secret or address.",
     { ...scope, agent_key: z.string().optional().describe("Only this agent’s rules.") },
     async ({ room_id, agent_key }) => {
       try {

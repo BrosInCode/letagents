@@ -15,13 +15,21 @@ import { currentSessionScope } from "../session-scope.js";
 import { isCustodialPolling, requireValidWorkerBearerRuntime } from "../worker-bearer.js";
 import { preflightLocalWake } from "./deliver.js";
 import {
+  ANTIGRAVITY_WAKE_WAY_ENV,
+  LOCAL_WAKE_DIR_ENV,
+  localWakeDir,
+  removeWakeWatchRecord,
+  wakeWatchCommand,
+  writeWakeWatchRecord,
+} from "./terminal.js";
+import {
   claudeTargetFromEnv,
   localWakeTargetForCall,
   localWakeTargetKey,
   type LocalWakeHost,
   type LocalWakeTarget,
 } from "./host.js";
-import { defaultLocalWakeWatcherDeps, LocalWakeWatcher, type LocalWakePollPage } from "./watcher.js";
+import { defaultLocalWakeWatcherDeps, LocalWakeWatcher, type LocalWakeClaim, type LocalWakePollPage } from "./watcher.js";
 
 export type { LocalWakeHost, LocalWakeTarget } from "./host.js";
 
@@ -29,6 +37,8 @@ export const LOCAL_WAKE_DISABLE_ENV = "LETAGENTS_LOCAL_WAKE";
 
 export type LocalWakeAnswer =
   | { status: "armed"; host: LocalWakeHost }
+  /** Antigravity way 2: the agent starts `command` as a background terminal command, then ends its turn. */
+  | { status: "needs_watcher"; host: "antigravity"; command: string; reason?: string }
   | { status: "unavailable"; reason: string };
 
 /**
@@ -143,7 +153,36 @@ export async function latestRoomMessageId(roomId: string): Promise<LatestMessage
   }
 }
 
-export const localWakeWatcher = new LocalWakeWatcher(defaultLocalWakeWatcherDeps(pollRoom));
+/** A local room.message rule's queued matches, claimed as the account that owns the agent. */
+async function claimLocal(roomId: string, ruleId: string, signal: AbortSignal): Promise<LocalWakeClaim> {
+  const combined = new AbortController();
+  const timer = setTimeout(() => combined.abort(new Error("claim timeout")), 15_000);
+  timer.unref?.();
+  const stop = () => combined.abort(signal.reason);
+  if (signal.aborted) stop();
+  else signal.addEventListener("abort", stop, { once: true });
+  try {
+    return await apiCall<LocalWakeClaim>(
+      `/rooms/${encodeRoomIdPath(await apiRoomId(roomId))}/wake-rules/${encodeURIComponent(ruleId)}/local-deliveries/claim`,
+      { method: "POST", body: "{}", signal: combined.signal },
+    );
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+/** Rules armed for Antigravity way 2, by the folder of their watch file, which goes when they are done here. */
+const terminalRules = new Map<string, string>();
+
+function terminalRuleDone(ruleId: string): void {
+  const dir = terminalRules.get(ruleId);
+  if (dir === undefined) return;
+  terminalRules.delete(ruleId);
+  void removeWakeWatchRecord(dir, ruleId).catch(() => undefined);
+}
+
+export const localWakeWatcher = new LocalWakeWatcher(defaultLocalWakeWatcherDeps(pollRoom, claimLocal, terminalRuleDone));
 
 /** The target for the tool call that is adding a rule, or why there is none. */
 export function localWakeTargetForRuleCall(meta: unknown, env: NodeJS.ProcessEnv = process.env):
@@ -154,27 +193,58 @@ export function localWakeTargetForRuleCall(meta: unknown, env: NodeJS.ProcessEnv
   return target ? { target } : { reason: "this chat app is not one LetAgents can wake (Claude Code, Codex, Antigravity)", quiet: false };
 }
 
-/** Arm a rule the server just saved; answers what the agent is told. */
+/**
+ * Arm a rule the server just saved; answers what the agent is told. A
+ * room.message rule is armed only when the server made it local. Antigravity
+ * falls back to way 2 (a wake-watch terminal command) when way 1 cannot be
+ * armed, or always with LETAGENTS_LOCAL_WAKE_ANTIGRAVITY=terminal.
+ */
 export async function armLocalWakeForRule(input: {
-  rule: Pick<WakeRule, "id" | "room_id" | "event" | "status" | "repeat" | "expires_at">;
+  rule: Pick<WakeRule, "id" | "room_id" | "event" | "status" | "repeat" | "expires_at" | "delivery">;
   target: LocalWakeTarget;
   latest: LatestMessage;
   preflight?: (target: LocalWakeTarget) => Promise<string | null>;
+  env?: NodeJS.ProcessEnv;
+  /** Tests: the watch file. */
+  writeWatchRecord?: typeof writeWakeWatchRecord;
 }): Promise<LocalWakeAnswer> {
-  if (input.rule.event === "room.message") return { status: "unavailable", reason: "room.message rules are delivered by webhook or email" };
+  const env = input.env ?? process.env;
+  const messages = input.rule.event === "room.message";
+  if (messages && input.rule.delivery?.kind !== "local") return { status: "unavailable", reason: "room.message rules are delivered by webhook or email" };
   if (input.rule.status !== "active") return { status: "unavailable", reason: `the rule is ${input.rule.status}` };
   if (!input.latest.ok) return { status: "unavailable", reason: "the room could not be read, so the wake could not be watched" };
-  const blocked = await (input.preflight ?? preflightLocalWake)(input.target);
-  if (blocked) return { status: "unavailable", reason: blocked };
+  const preflight = input.preflight ?? preflightLocalWake;
   const expiresAt = input.rule.expires_at ? Date.parse(input.rule.expires_at) : NaN;
-  localWakeWatcher.arm({
+  const arm = (target: LocalWakeTarget) => localWakeWatcher.arm({
     ruleId: input.rule.id,
     roomId: input.rule.room_id,
-    repeat: input.rule.repeat === true,
-    target: input.target,
-    cursor: input.latest.id,
+    repeat: messages || input.rule.repeat === true,
+    kind: messages ? "messages" : "notice",
+    target,
+    cursor: input.latest.ok ? input.latest.id : null,
     expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
   });
+  const blocked = await preflight(input.target);
+  if (input.target.host === "antigravity" && (blocked || env[ANTIGRAVITY_WAKE_WAY_ENV]?.trim() === "terminal")) {
+    const dir = localWakeDir(env);
+    const command = wakeWatchCommand({ ruleId: input.rule.id, dir: env[LOCAL_WAKE_DIR_ENV]?.trim() ? dir : null });
+    if (command) {
+      try {
+        await (input.writeWatchRecord ?? writeWakeWatchRecord)(dir, input.rule.id, {
+          pid: process.pid,
+          expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
+          roomId: input.rule.room_id,
+        });
+      } catch (error) {
+        return { status: "unavailable", reason: `${blocked ?? "way 2"}; the wake-watch file could not be written (${(error as NodeJS.ErrnoException).code ?? "error"})` };
+      }
+      terminalRules.set(input.rule.id, dir);
+      arm({ ...input.target, via: "terminal" });
+      return { status: "needs_watcher", host: "antigravity", command, ...(blocked ? { reason: blocked } : {}) };
+    }
+  }
+  if (blocked) return { status: "unavailable", reason: blocked };
+  arm(input.target);
   return { status: "armed", host: input.target.host };
 }
 
@@ -197,4 +267,6 @@ export function noteMessagesReturnedToAgent(roomIds: Array<string | null | undef
 
 export function stopLocalWake(): void {
   localWakeWatcher.stopAll();
+  // A wake-watch command also notices this process is gone; removing its file says so sooner.
+  for (const ruleId of [...terminalRules.keys()]) terminalRuleDone(ruleId);
 }
