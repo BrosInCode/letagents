@@ -79,6 +79,14 @@ export interface LocalWakeClaim {
 
 /** How long a rule cancelled elsewhere is still claimed: a person can undo a cancel for 10 minutes. */
 export const LOCAL_WAKE_CANCEL_UNDO_MS = 10 * 60_000;
+/**
+ * Jev routes an untagged message a few seconds after it arrives (one model
+ * call, 5 s at most), so a match it adds lands after the poll answer: claim
+ * once more this long after the last answer that carried messages.
+ */
+export const LOCAL_WAKE_ROUTING_RECLAIM_MS = 8_000;
+/** And once more, for a routing queue that ran late; the poll timeout is the last backstop. */
+export const LOCAL_WAKE_ROUTING_RECLAIM_LATE_MS = 25_000;
 
 export interface ArmLocalWakeInput {
   ruleId: string;
@@ -105,6 +113,8 @@ interface RoomWatch {
   rules: Map<string, ArmedRule>;
   abort: AbortController;
   running: boolean;
+  /** The late claims for a message routing may still route (see LOCAL_WAKE_ROUTING_RECLAIM_MS). */
+  lateClaims?: Array<{ cancel(): void }>;
 }
 
 interface PendingItem {
@@ -353,9 +363,10 @@ export class LocalWakeWatcher {
         if (room.rules.size === 0) break;
         try {
           const page = await this.deps.pollRoom(room.roomId, room.cursor, LOCAL_WAKE_POLL_TIMEOUT_MS, room.abort.signal);
-          this.handlePage(room, page);
+          const carriedMessages = this.handlePage(room, page);
           // Every answer, a timeout too: a match the account cannot see in the room is still claimed.
           await this.claimMessages(room);
+          if (carriedMessages) this.scheduleLateClaim(room);
           retryMs = RETRY_MIN_MS;
         } catch (error) {
           if (room.abort.signal.aborted) break;
@@ -379,7 +390,8 @@ export class LocalWakeWatcher {
     }
   }
 
-  private handlePage(room: RoomWatch, page: unknown): void {
+  /** Whether the answer carried messages. */
+  private handlePage(room: RoomWatch, page: unknown): boolean {
     if (!isRecord(page)) throw new Error("the poll answered no page");
     const messages = Array.isArray(page.messages) ? page.messages : [];
     let previous = room.cursor;
@@ -404,6 +416,19 @@ export class LocalWakeWatcher {
     trimSet(handled, HANDLED_LIMIT);
     const observed = typeof page.last_observed_message_id === "string" ? page.last_observed_message_id : null;
     room.cursor = observed ?? previous ?? room.cursor;
+    return messages.length > 0;
+  }
+
+  /** Two more claims a little after the last messages, for a match routing adds after the send (Jev). */
+  private scheduleLateClaim(room: RoomWatch): void {
+    if (![...room.rules.values()].some((rule) => rule.kind === "messages")) return;
+    for (const timer of room.lateClaims ?? []) timer.cancel();
+    room.lateClaims = [LOCAL_WAKE_ROUTING_RECLAIM_MS, LOCAL_WAKE_ROUTING_RECLAIM_LATE_MS].map((ms) => this.deps.setTimer(() => {
+      if (room.abort.signal.aborted || this.rooms.get(room.roomId) !== room) return;
+      void this.claimMessages(room).catch((error: unknown) => {
+        this.deps.log(`late claim in ${room.roomId} failed: ${error instanceof Error ? error.message.slice(0, 120) : "error"}`);
+      });
+    }, ms));
   }
 
   /** Claim the queued matches of this room's local room.message rules, and schedule a wake for each. */

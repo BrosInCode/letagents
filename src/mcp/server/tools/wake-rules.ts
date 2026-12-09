@@ -27,7 +27,7 @@ export const LOCAL_WAKE_ARMED_HOW = "End your turn now. When the rule fires, Let
 
 /** What an agent does once a local room.message rule is armed. */
 export const LOCAL_MESSAGES_ARMED_HOW = "End your turn when your work is done. When a room message is for you (a mention, a reply "
-  + "to you, your thread, a notice for you), LetAgents wakes you in this chat with a short \"LetAgents wake\" note; then read "
+  + "to you, your thread, a notice for you, or a message Jev routes to you), LetAgents wakes you in this chat with a short \"LetAgents wake\" note; then read "
   + "the room with wait_for_messages. Messages you already read yourself do not wake you. The rule lasts 24 hours unless you set "
   + "expires_at (at most 7 days); add it again to renew it, and again after this MCP server restarts.";
 
