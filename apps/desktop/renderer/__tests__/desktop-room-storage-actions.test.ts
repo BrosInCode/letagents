@@ -126,20 +126,20 @@ async function renderPanel(overrides: Record<string, unknown> = {}): Promise<str
   }));
 }
 
-test("local Git Rooms offer explicit publishing and explain its effect before enabling Cloud", async () => {
+test("local Git Rooms offer Share and explain its effect before enabling Cloud", async () => {
   const html = await renderPanel();
 
-  assert.match(html, /Add a GitHub origin remote, then use Publish to cloud/);
-  assert.match(html, /Publishing uploads this room&#39;s messages and tasks/);
-  assert.match(html, /Adding a remote or connecting a folder does not upload anything/);
+  assert.match(html, /Use Share first\. It sets up GitHub for this project/);
+  assert.match(html, /Share sets up a GitHub repository for this project, uploads the room&#39;s messages and tasks/);
+  assert.match(html, /Your files are not uploaded/);
   // Unavailable, yet reachable: the reason is read out to someone who lands on it.
   assert.match(storageChoice(html, "cloud"), /aria-disabled="true"/);
   assert.match(storageChoice(html, "cloud"), /aria-describedby="room-settings-storage-cloud-reason"/);
   assert.doesNotMatch(storageChoice(html, "cloud"), / disabled/);
-  assert.match(html, /<span id="room-settings-storage-cloud-reason" class="sr-only">Add a GitHub origin remote/);
+  assert.match(html, /<span id="room-settings-storage-cloud-reason" class="sr-only">Use Share first/);
   assert.match(storageChoice(html, "cloud"), /aria-checked="false"/);
   assert.match(storageChoice(html, "local"), /aria-checked="true"/);
-  assert.match(html, /class="room-settings-button room-settings-publish"[^>]*>Publish to cloud/);
+  assert.match(html, /class="room-settings-button room-settings-publish"[^>]*>Share…/);
 });
 
 test("room publishing surfaces failures and skipped-history feedback", async () => {
@@ -183,7 +183,7 @@ test("a storage change in flight keeps the row's text and size still", async () 
   }
   // A local room's publish button is not relabelled by a change that is not a publish.
   const localBusy = await renderPanel({ room: githubRoom, storage: { ...cloudStorage, overrideMode: "local", effectiveMode: "local" }, storageBusy: true });
-  assert.match(localBusy, /Publish to cloud/);
+  assert.match(localBusy, /Share…/);
   assert.doesNotMatch(localBusy, /Publishing…/);
 });
 

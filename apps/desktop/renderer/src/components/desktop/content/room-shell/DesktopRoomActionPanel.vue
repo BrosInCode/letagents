@@ -245,7 +245,7 @@
                     data-variant="primary"
                     :aria-disabled="storageBusy"
                     @click="publishLocalRoom"
-                  >{{ publishing ? "Publishing…" : "Publish to cloud" }}</button>
+                  >{{ publishing ? "Publishing…" : storage.localRoom?.cloudRoomIdentifier ? "Publish to cloud" : "Share…" }}</button>
                 </div>
               </Transition>
               <Transition name="room-settings-progress">
@@ -398,11 +398,15 @@
         </div>
       </section>
     </div>
+    <Teleport to="body">
+      <DesktopShareRoomDialog v-if="shareDialogOpen" :room="room" :storage="storage" @close="shareDialogOpen = false" @shared="finishShare" />
+    </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
 import RoomNotificationSettings from "./RoomNotificationSettings.vue";
+import DesktopShareRoomDialog from "./DesktopShareRoomDialog.vue";
 import { Bell, Bot, Check, Copy, Database, Download, FileText, GitBranch, MessageSquare, SlidersHorizontal, Ticket, Users, X } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Component } from "vue";
 import RoomAgentGuidelines from "./RoomAgentGuidelines.vue";
@@ -467,6 +471,7 @@ const emit = defineEmits<{
   "set-room-storage-mode": [mode: DesktopRoomStorageOverrideMode];
   "fork-room-to-local": [mode: "local"];
   "publish-local-room": [];
+  shared: [snapshot: import("../../../../../../electron/ipc-types").DesktopRoomSnapshot | null];
   "rename-room": [displayName: string];
   "refresh-github": [];
   "install-github": [];
@@ -546,14 +551,14 @@ const notificationShortLabel = computed(() => {
 const localGitRoom = computed(() => isLocalGitRoom(props.room));
 const cloudStorageUnavailableReason = computed(() =>
   localGitRoom.value
-    ? "Add a GitHub origin remote, then use Publish to cloud to connect this room's history before switching to Cloud."
+    ? "Use Share first. It sets up GitHub for this project and moves the room's history."
     : null,
 );
 
 const storageDescription = computed(() => {
   if (props.storage.effectiveMode === "local") {
     if (localGitRoom.value) {
-      return "Publishing uploads this room's messages and tasks to its GitHub repository room. Adding a remote or connecting a folder does not upload anything.";
+      return "Share sets up a GitHub repository for this project, uploads the room's messages and tasks, and lets your team join. Your files are not uploaded.";
     }
     const target = props.storage.localRoom?.cloudRoomIdentifier;
     return target
@@ -592,8 +597,20 @@ watch(() => props.storageBusy, (busy) => {
   publishing.value = false;
 });
 
+// A room not yet linked to the cloud goes through Share, which sets up GitHub
+// for a project first. A linked room only uploads what is still local.
+const shareDialogOpen = ref(false);
+function finishShare(snapshot: import("../../../../../../electron/ipc-types").DesktopRoomSnapshot | null): void {
+  shareDialogOpen.value = false;
+  emit("shared", snapshot);
+}
+
 function publishLocalRoom(): void {
   if (props.storageBusy) return;
+  if (!props.storage.localRoom?.cloudRoomIdentifier) {
+    shareDialogOpen.value = true;
+    return;
+  }
   publishing.value = true;
   emit("publish-local-room");
   void nextTick(() => { if (!props.storageBusy) publishing.value = false; });

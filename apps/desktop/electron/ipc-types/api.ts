@@ -654,6 +654,14 @@ export interface DesktopApi {
       context: DesktopProjectBindingContext,
     ) => Promise<DesktopProjectConnectionResult>;
     createWorktree: (repoRoot: string, branch: string) => Promise<DesktopRepoWorktreeResult>;
+    /** Share a local project room: read, then Git, GitHub repository, origin. Publish is chatStorage's. */
+    getShareContext?: (roomIdentifier: string) => Promise<import("./room.js").DesktopShareProjectContext>;
+    prepareShareGit?: (roomIdentifier: string) => Promise<{ initialized: boolean }>;
+    createShareRepository?: (
+      input: import("./room.js").DesktopShareRepositoryInput,
+    ) => Promise<import("./room.js").DesktopShareRepositoryResult>;
+    connectShareOrigin?: (roomIdentifier: string, repository: string) => Promise<{ added: boolean; fullName: string }>;
+    undoShareOrigin?: (roomIdentifier: string, repository: string) => Promise<void>;
   };
   workers: {
     list: () => Promise<WorkerSnapshot[]>;
