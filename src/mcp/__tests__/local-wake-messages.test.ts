@@ -427,7 +427,7 @@ test("wake-watch prints the wake and exits 0, or says why nobody watches any mor
   const woke = fakeWatch({ wakeAt: 5_000 });
   assert.equal(await runWakeWatch(["wake_ab12"], woke.deps), 0);
   assert.deepEqual(woke.out, ["LetAgents wake: a message for you is in room r1 (message msg_9)."], "control characters never reach the chat");
-  assert.deepEqual(woke.removed, ["/d/wake_ab12.wake"]);
+  assert.deepEqual(woke.removed, [join("/d", "wake_ab12.wake")]);
 
   const gone = fakeWatch({ alive: false });
   assert.equal(await runWakeWatch(["wake_ab12"], gone.deps), 3);
@@ -445,7 +445,7 @@ test("wake-watch prints the wake and exits 0, or says why nobody watches any mor
   const cancelled = fakeWatch({ record: null, ended: "cancelled" });
   assert.equal(await runWakeWatch(["wake_ab12", "--dir", "/d"], cancelled.deps), 3);
   assert.equal(cancelled.out[0], "LetAgents wake-watch: rule wake_ab12 was cancelled. Nothing more to do for it.");
-  assert.deepEqual(cancelled.removed, ["/d/wake_ab12.ended"]);
+  assert.deepEqual(cancelled.removed, [join("/d", "wake_ab12.ended")]);
   const restarted = fakeWatch({ record: null, ended: "stopped" });
   assert.equal(await runWakeWatch(["wake_ab12"], restarted.deps), 3);
   assert.match(restarted.out[0]!, /stopped or restarted\)\. Read its room with wait_for_messages, and add the rule again/);
