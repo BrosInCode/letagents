@@ -331,34 +331,35 @@ export async function enqueueWakeDeliveriesForDeferredReceiptsTx(
 ): Promise<number> {
   const agentKeys = [...new Set(input.agentKeys)];
   if (agentKeys.length === 0) return 0;
-  const rules = (await tx.execute<RuleRow>(sql`
-    SELECT id, agent_key, agent_name, arguments, delivery_kind, owner_account_id, delivery_host_fingerprint
-      FROM agent_wake_rules
-     WHERE room_id = ${input.roomId} AND event = 'room.message' AND status = 'active'
-       AND (expires_at IS NULL OR expires_at > now())
-       AND agent_key IN (${sql.join(agentKeys.map((key) => sql`${key}`), sql`, `)})
-       AND COALESCE((arguments->>'mentions_me')::boolean, false)
-  `)).rows;
-  if (rules.length === 0) return 0;
-  const [message] = (await tx.execute<Pick<MessageRow, "room_id" | "number" | "sender" | "text"> & {
-    publisher_agent_key: string | null; publisher_account_id: string | null; restricted: boolean;
-  }>(sql`
-    SELECT room_id, number, sender, text, publisher_agent_key, publisher_account_id,
-           (visibility IS NOT NULL OR rental_session_id IS NOT NULL) AS restricted
-      FROM messages WHERE room_id = ${input.roomId} AND number = ${input.messageNumber}
-  `)).rows;
-  if (!message || message.restricted) return 0;
-  // As at send time: an agent's own message never wakes it, and an MCP Events
-  // subscription never gets its own person's workers' posts back.
-  const wanted = rules.filter((rule) => rule.agent_key !== message.publisher_agent_key
-    && !(rule.delivery_kind === "mcp_event" && message.publisher_agent_key
-      && message.publisher_account_id && rule.owner_account_id === message.publisher_account_id));
-  if (wanted.length === 0) return 0;
+  // Every read and write in a savepoint: a failure here never rolls back the
+  // routing job (its receipts and its completion), which would hold the room.
   return tx.transaction(async (savepoint) => {
+    const rules = (await savepoint.execute<RuleRow>(sql`
+      SELECT id, agent_key, agent_name, arguments, delivery_kind, owner_account_id, delivery_host_fingerprint
+        FROM agent_wake_rules
+       WHERE room_id = ${input.roomId} AND event = 'room.message' AND status = 'active'
+         AND (expires_at IS NULL OR expires_at > now())
+         AND agent_key IN (${sql.join(agentKeys.map((key) => sql`${key}`), sql`, `)})
+         AND arguments->'mentions_me' = 'true'::jsonb
+    `)).rows;
+    if (rules.length === 0) return 0;
+    const [message] = (await savepoint.execute<Pick<MessageRow, "room_id" | "number" | "sender" | "text"> & {
+      publisher_agent_key: string | null; publisher_account_id: string | null; restricted: boolean;
+    }>(sql`
+      SELECT room_id, number, sender, text, publisher_agent_key, publisher_account_id,
+             (visibility IS NOT NULL OR rental_session_id IS NOT NULL) AS restricted
+        FROM messages WHERE room_id = ${input.roomId} AND number = ${input.messageNumber}
+    `)).rows;
+    if (!message || message.restricted) return 0;
+    // As at send time: an agent's own message never wakes it, and an MCP Events
+    // subscription never gets its own person's workers' posts back.
+    const wanted = rules.filter((rule) => rule.agent_key !== message.publisher_agent_key
+      && !(rule.delivery_kind === "mcp_event" && message.publisher_agent_key
+        && message.publisher_account_id && rule.owner_account_id === message.publisher_account_id));
     for (const rule of wanted) await enqueueWakeWebhookMatchTx(savepoint, rule, message);
     return wanted.length;
   }).catch((error: unknown) => {
-    console.warn(`[wake webhooks] could not queue deliveries for routed message ${message.number} in ${message.room_id}`,
+    console.warn(`[wake webhooks] could not queue deliveries for routed message ${input.messageNumber} in ${input.roomId}`,
       error instanceof Error ? error.message : error);
     return 0;
   });

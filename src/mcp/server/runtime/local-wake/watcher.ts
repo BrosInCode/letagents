@@ -85,6 +85,8 @@ export const LOCAL_WAKE_CANCEL_UNDO_MS = 10 * 60_000;
  * once more this long after the last answer that carried messages.
  */
 export const LOCAL_WAKE_ROUTING_RECLAIM_MS = 8_000;
+/** And once more, for a routing queue that ran late; the poll timeout is the last backstop. */
+export const LOCAL_WAKE_ROUTING_RECLAIM_LATE_MS = 25_000;
 
 export interface ArmLocalWakeInput {
   ruleId: string;
@@ -111,8 +113,8 @@ interface RoomWatch {
   rules: Map<string, ArmedRule>;
   abort: AbortController;
   running: boolean;
-  /** The late claim for a message routing may still route (see LOCAL_WAKE_ROUTING_RECLAIM_MS). */
-  lateClaim?: { cancel(): void };
+  /** The late claims for a message routing may still route (see LOCAL_WAKE_ROUTING_RECLAIM_MS). */
+  lateClaims?: Array<{ cancel(): void }>;
 }
 
 interface PendingItem {
@@ -417,17 +419,16 @@ export class LocalWakeWatcher {
     return messages.length > 0;
   }
 
-  /** One more claim a little after the last messages, for a match routing adds after the send (Jev). */
+  /** Two more claims a little after the last messages, for a match routing adds after the send (Jev). */
   private scheduleLateClaim(room: RoomWatch): void {
     if (![...room.rules.values()].some((rule) => rule.kind === "messages")) return;
-    room.lateClaim?.cancel();
-    room.lateClaim = this.deps.setTimer(() => {
-      room.lateClaim = undefined;
+    for (const timer of room.lateClaims ?? []) timer.cancel();
+    room.lateClaims = [LOCAL_WAKE_ROUTING_RECLAIM_MS, LOCAL_WAKE_ROUTING_RECLAIM_LATE_MS].map((ms) => this.deps.setTimer(() => {
       if (room.abort.signal.aborted || this.rooms.get(room.roomId) !== room) return;
       void this.claimMessages(room).catch((error: unknown) => {
         this.deps.log(`late claim in ${room.roomId} failed: ${error instanceof Error ? error.message.slice(0, 120) : "error"}`);
       });
-    }, LOCAL_WAKE_ROUTING_RECLAIM_MS);
+    }, ms));
   }
 
   /** Claim the queued matches of this room's local room.message rules, and schedule a wake for each. */

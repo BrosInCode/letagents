@@ -87,15 +87,71 @@ test("an agent Jev routes an untagged message to is woken by its local rule; one
   assert.deepEqual(await deliveries(passedOver.id), []);
 });
 
-test("a cancelled rule, or a rule of another room, is not woken by a Jev route", skip, async () => {
+test("a cancelled rule, or the same agent's rule in another room, is not woken by a Jev route", skip, async () => {
   const a = await seed("jev-wake-cancelled");
   const rule = await a.localRule(1);
   await service!.cancelWakeRuleAs(a.room.id, rule.id, { kind: "human", id: a.ownerId, label: a.ownerId });
+  // The same durable agent key, with a rule in another room.
   const b = await seed("jev-wake-other");
-  const elsewhere = await b.localRule(1);
+  const elsewhere = (await service!.addWakeRuleForAgent({
+    roomId: b.room.id,
+    agent: { agent_key: a.sessions[1]!.agent_key, agent_name: "Agent1", session_id: null, owner_account_id: b.ownerId },
+    body: { event: "room.message", arguments: { mentions_me: true }, local: true },
+    credential: { kind: "token", ref: "fixture-token-elsewhere" },
+  })).rule;
   await a.send("Anyone free to review the board change?");
   const [job] = await worker!.claimJevRoutingJobs();
   await worker!.completeJevRoutingJob(job!, hint([a.sessions[1]!.agent_key]));
   assert.deepEqual(await deliveries(rule.id), []);
   assert.deepEqual(await deliveries(elsewhere.id), []);
+});
+
+test("an agent that already had a receipt for the message is not woken again; another elected with it is, once", skip, async () => {
+  const a = await seed("jev-wake-receipt");
+  const already = await a.localRule(1);
+  const fresh = await a.localRule(2);
+  const sent = await a.send("Who knows the billing flow?");
+  const number = Number(sent.message.id.slice(4));
+  const now = new Date().toISOString();
+  await client!.pool.query(`INSERT INTO message_agent_receipts
+    (id, message_room_id, message_number, room_id, agent_session_id, agent_key, actor_label, activation_reason, receipt_state, created_at, updated_at)
+    VALUES ('rcpt_fixture', $1, $2, $1, $3, $4, 'Agent1', 'fixture', 'queued', $5, $5)`,
+  [a.room.id, number, a.sessions[1]!.session_id, a.sessions[1]!.agent_key, now]);
+  const [job] = await worker!.claimJevRoutingJobs();
+  await worker!.completeJevRoutingJob(job!, hint([a.sessions[1]!.agent_key, a.sessions[2]!.agent_key]));
+  assert.deepEqual(await deliveries(already.id), []);
+  assert.equal((await deliveries(fresh.id)).length, 1);
+});
+
+test("shadow routing writes no receipts and wakes nobody", skip, async () => {
+  const a = await seed("jev-wake-shadow");
+  const rule = await a.localRule(2);
+  process.env.LETAGENTS_JEV_ROUTING = "shadow";
+  await a.send("Who can check the release notes?");
+  const [job] = await worker!.claimJevRoutingJobs();
+  assert.ok(job);
+  await worker!.completeJevRoutingJob(job, hint([a.sessions[2]!.agent_key]));
+  assert.deepEqual(await deliveries(rule.id), []);
+});
+
+test("a failure while queuing the wake keeps the routing: receipts written and the job completed", skip, async () => {
+  const a = await seed("jev-wake-failure");
+  const rule = await a.localRule(2);
+  await client!.pool.query(`CREATE FUNCTION fixture_refuse_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'fixture: deliveries refused'; END $$`);
+  await client!.pool.query("CREATE TRIGGER fixture_refuse_delivery BEFORE INSERT ON wake_webhook_deliveries FOR EACH ROW EXECUTE FUNCTION fixture_refuse_delivery()");
+  try {
+    const sent = await a.send("Who can pair on the migration?");
+    const [job] = await worker!.claimJevRoutingJobs();
+    await worker!.completeJevRoutingJob(job!, hint([a.sessions[2]!.agent_key]));
+    const receipts = await client!.pool.query("SELECT agent_key FROM message_agent_receipts WHERE message_room_id = $1 AND message_number = $2",
+      [a.room.id, Number(sent.message.id.slice(4))]);
+    assert.deepEqual(receipts.rows.map((row) => row.agent_key), [a.sessions[2]!.agent_key]);
+    const jobs = await client!.pool.query("SELECT state FROM jev_routing_jobs WHERE room_id = $1", [a.room.id]);
+    assert.deepEqual(jobs.rows.map((row) => row.state), ["completed"]);
+    assert.deepEqual(await deliveries(rule.id), []);
+  } finally {
+    await client!.pool.query("DROP TRIGGER IF EXISTS fixture_refuse_delivery ON wake_webhook_deliveries");
+    await client!.pool.query("DROP FUNCTION IF EXISTS fixture_refuse_delivery()");
+  }
 });

@@ -15,6 +15,7 @@ import {
   LOCAL_WAKE_CANCEL_UNDO_MS,
   LOCAL_WAKE_EXPIRY_MARGIN_MS,
   LOCAL_WAKE_GRACE_MS,
+  LOCAL_WAKE_ROUTING_RECLAIM_LATE_MS,
   LOCAL_WAKE_ROUTING_RECLAIM_MS,
   LocalWakeWatcher,
   localWakeText,
@@ -144,6 +145,31 @@ test("a message Jev routes to the agent after it arrived is claimed shortly afte
   assert.equal(room.delivered.length, 1);
   assert.match(room.delivered[0]!.text, /a message for you is in room r1 \(message msg_9\)/);
   room.watcher.stopAll();
+});
+
+test("late claims: a second one for a slow routing queue, one pair per burst of messages, none after a stop", async () => {
+  const room = fakeRoom();
+  room.watcher.arm({ ruleId: "wake_m1", roomId: "r1", repeat: true, kind: "messages", target: CODEX, cursor: "msg_8" });
+  room.push({ messages: [{ id: "msg_9", text: "a" }] });
+  await settle();
+  await room.clock.advance(3_000);
+  room.push({ messages: [{ id: "msg_10", text: "b" }] });
+  await settle();
+  assert.equal(room.claimCalls.length, 2, "one claim per answer");
+  await room.clock.advance(LOCAL_WAKE_ROUTING_RECLAIM_MS);
+  assert.equal(room.claimCalls.length, 3, "one late claim, timed from the last answer");
+  await room.clock.advance(LOCAL_WAKE_ROUTING_RECLAIM_LATE_MS - LOCAL_WAKE_ROUTING_RECLAIM_MS);
+  assert.equal(room.claimCalls.length, 4, "and the second, for a slow routing queue");
+  await room.clock.advance(60_000);
+  assert.equal(room.claimCalls.length, 4);
+
+  const stopped = fakeRoom();
+  stopped.watcher.arm({ ruleId: "wake_m1", roomId: "r1", repeat: true, kind: "messages", target: CODEX, cursor: "msg_8" });
+  stopped.push({ messages: [{ id: "msg_9", text: "a" }] });
+  await settle();
+  stopped.watcher.stopAll();
+  await stopped.clock.advance(LOCAL_WAKE_ROUTING_RECLAIM_LATE_MS + 1_000);
+  assert.equal(stopped.claimCalls.length, 1, "no late claim after a stop");
 });
 
 test("a message the chat already read itself does not wake it", async () => {
