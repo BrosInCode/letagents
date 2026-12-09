@@ -61,6 +61,58 @@ test("a rule is not armed when the room could not be read or the wake could not 
   assert.deepEqual(runtime.localWakeWatcher.armedRuleIds(), []);
 });
 
+test("a room.message rule is armed as a messages watch only when the server made it local", async () => {
+  runtime.enableLocalWakeForStdioProcess();
+  const target = { host: "codex", threadId: "t1" } as const;
+  const messages = { ...RULE, id: "wake_msg1", event: "room.message", repeat: true } as const;
+  assert.deepEqual(await runtime.armLocalWakeForRule({
+    rule: { ...messages, delivery: { kind: "webhook", paused: false } }, target, latest: { ok: true, id: "msg_3" }, preflight: async () => null,
+  }), { status: "unavailable", reason: "room.message rules are delivered by webhook or email" });
+  assert.deepEqual(await runtime.armLocalWakeForRule({
+    rule: { ...messages, delivery: { kind: "local", paused: false } }, target, latest: { ok: true, id: "msg_3" }, preflight: async () => null,
+  }), { status: "armed", host: "codex" });
+  const rooms = (runtime.localWakeWatcher as unknown as { rooms: Map<string, { cursor: string | null; rules: Map<string, { kind: string; repeat: boolean }> }> }).rooms;
+  const armed = rooms.get("r1")!.rules.get("wake_msg1")!;
+  assert.deepEqual({ kind: armed.kind, repeat: armed.repeat }, { kind: "messages", repeat: true });
+  runtime.disarmLocalWake("wake_msg1");
+  assert.deepEqual(runtime.localWakeWatcher.armedRuleIds(), []);
+});
+
+test("Antigravity: way 2 when way 1 cannot be armed, or when asked for; the watch file names this process", async () => {
+  runtime.enableLocalWakeForStdioProcess();
+  const target = { host: "antigravity", conversationId: "58a11a43-6dd5-491f-8eda-f660713bc3e1" } as const;
+  const written: Array<{ dir: string; ruleId: string; pid: number }> = [];
+  const writeWatchRecord = async (dir: string, ruleId: string, record: { pid: number }) => { written.push({ dir, ruleId, pid: record.pid }); };
+  const env = { LETAGENTS_LOCAL_WAKE_DIR: join(tempDir, "wake") };
+  const fallback = await runtime.armLocalWakeForRule({
+    rule: { ...RULE, id: "wake_agy1" }, target, latest: { ok: true, id: "msg_3" },
+    preflight: async () => "the Antigravity hub discovery file was not found", env, writeWatchRecord,
+  });
+  assert.equal(fallback.status, "needs_watcher");
+  assert.equal((fallback as { reason?: string }).reason, "the Antigravity hub discovery file was not found");
+  assert.match((fallback as { command: string }).command, /'[^']*wake-watch\.js' wake_agy1 --dir '[^']*wake'$/);
+  assert.deepEqual(written, [{ dir: join(tempDir, "wake"), ruleId: "wake_agy1", pid: process.pid }]);
+  const rooms = (runtime.localWakeWatcher as unknown as { rooms: Map<string, { rules: Map<string, { target: { via?: string } }> }> }).rooms;
+  assert.equal(rooms.get("r1")!.rules.get("wake_agy1")!.target.via, "terminal");
+  runtime.disarmLocalWake("wake_agy1");
+
+  const asked = await runtime.armLocalWakeForRule({
+    rule: { ...RULE, id: "wake_agy2" }, target, latest: { ok: true, id: "msg_3" },
+    preflight: async () => null, env: { ...env, LETAGENTS_LOCAL_WAKE_ANTIGRAVITY: "terminal" }, writeWatchRecord,
+  });
+  assert.equal(asked.status, "needs_watcher");
+  assert.equal((asked as { reason?: string }).reason, undefined);
+  runtime.disarmLocalWake("wake_agy2");
+
+  // Way 1 when it works and way 2 was not asked for.
+  const way1 = await runtime.armLocalWakeForRule({
+    rule: { ...RULE, id: "wake_agy3" }, target, latest: { ok: true, id: "msg_3" }, preflight: async () => null, env, writeWatchRecord,
+  });
+  assert.deepEqual(way1, { status: "armed", host: "antigravity" });
+  runtime.disarmLocalWake("wake_agy3");
+  assert.equal(written.length, 2);
+});
+
 test("a read is recorded for the chat that made the call, not for every chat", () => {
   runtime.enableLocalWakeForStdioProcess();
   runtime.runWithLocalWakeCallMeta(CODEX_META, () => {
@@ -75,10 +127,11 @@ test("a read is recorded for the chat that made the call, not for every chat", (
   assert.equal([...(seen.get(mine) ?? [])].includes("msg_10"), false);
 });
 
-test("wake_up names local wake for waits, and says it does not cover room messages", () => {
+test("wake_up names local wake for waits, and how room messages wake this chat too", () => {
   const wakeUp = describeWakeUp({ clientName: "codex", roomId: "r1", agentName: "Ada", agentKeys: ["k"], rules: [], localWakeHost: "codex" });
   assert.equal(wakeUp.status, "polling_only");
   assert.deepEqual(wakeUp.local_wake, { host: "codex", how: LOCAL_WAKE_HOW });
-  assert.match(LOCAL_WAKE_HOW, /does not cover room messages/);
+  assert.match(LOCAL_WAKE_HOW, /room\.message \{mentions_me: true\} with no webhook or email/);
+  assert.match(LOCAL_WAKE_HOW, /Without it, room messages need the way above/);
   assert.equal(describeWakeUp({ clientName: "codex", roomId: "r1", agentName: "Ada", agentKeys: ["k"], rules: [] }).local_wake, undefined);
 });

@@ -94,6 +94,7 @@ const api: DesktopApi = {
     getStatus: () => ipcRenderer.invoke("desktop:updates:get-status"),
     check: () => ipcRenderer.invoke("desktop:updates:check"),
     install: () => ipcRenderer.invoke("desktop:updates:install"),
+    cancelInstall: () => ipcRenderer.invoke("desktop:updates:cancel-install"),
     onStatusChanged: (callback) => {
       const listener = (_event: Electron.IpcRendererEvent, status: Parameters<typeof callback>[0]) => callback(status);
       ipcRenderer.on("desktop:updates:status-changed", listener);

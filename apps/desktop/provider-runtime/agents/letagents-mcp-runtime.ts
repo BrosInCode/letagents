@@ -38,7 +38,7 @@ export const LETAGENTS_MCP_RUNTIME_VERSION = configuredVersion;
 // Generated from the complete symlink-free node_modules tree installed by the
 // committed desktop runtime lock. Packaging and every production resolution
 // recompute it; changing runtime code requires an intentional constant update.
-export const LETAGENTS_MCP_RUNTIME_TREE_SHA256 = "9e78cba40c2cf83eaaba0ea80ec1b6bfa334d5994d4ffee80f950153936ed60a";
+export const LETAGENTS_MCP_RUNTIME_TREE_SHA256 = "1c28a1939bc3b32f4ecfd24b93fc0c4d17e56f035475b75f2793b8159f193b56";
 
 const MAX_RUNTIME_TREE_ENTRIES = 20_000;
 const MAX_RUNTIME_TREE_BYTES = 128 * 1024 * 1024;

@@ -10,6 +10,7 @@ import type { AuthenticatedRequest } from "../../http/helpers.js";
 import { CROSS_SITE_WRITE_REFUSED, isHumanAppWrite, isSameOriginCookieWrite } from "../../request/app-session.js";
 import { requireWorkerRequestAgentIdentity, type ResolvedRequestAgentIdentity } from "../../request/agent-identity.js";
 import { addWakeWebhookRuleForPerson, listOwnedWakeAgents } from "../../wake-rules/person-webhook.js";
+import { claimLocalWakeDeliveries } from "../../wake-rules/local-delivery.js";
 import { addWakeRuleForAgent, cancelWakeRuleAs, confirmWakeEmailByCode, restoreWakeRuleAs } from "../../wake-rules/service.js";
 import { testWakeWebhookRule } from "../../wake-rules/webhook-test.js";
 import { resolveParticipantRoom, routeParam } from "./messages/helpers.js";
@@ -156,6 +157,18 @@ export function registerWakeRuleRoutes(app: Express, deps: WakeRuleRouteDeps): v
       const project = await room(req, res); if (!project) return;
       const person = requirePerson(req);
       res.json(await testWakeWebhookRule({ roomId: project.id, ruleId: routeParam(req, 1), account: person }));
+    } catch (error) { fail(res, error); }
+  });
+
+  // A local rule's matches, claimed by the agent's own local MCP server (as the
+  // account that owns the agent), which wakes the chat it runs in.
+  app.post(/^\/rooms\/(.+)\/wake-rules\/([^/]+)\/local-deliveries\/claim$/, async (req: AuthenticatedRequest, res) => {
+    try {
+      const project = await room(req, res); if (!project) return;
+      const accountId = viewer(req).accountId;
+      if (!accountId) throw new WakeRuleError("Sign in with the account that owns the agent to claim its wakes.", 401);
+      if (req.authKind === "session" && !isSameOriginCookieWrite(req)) throw new WakeRuleError(CROSS_SITE_WRITE_REFUSED, 403);
+      res.json(await claimLocalWakeDeliveries({ roomId: project.id, ruleId: routeParam(req, 1), accountId }));
     } catch (error) { fail(res, error); }
   });
 

@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 
 const workflowPaths = [
   ".github/workflows/ci.yml",
   ".github/workflows/desktop-release.yml",
 ];
+
+// The pin rule also covers workflows that install nothing, such as the daily
+// TLS certificate check, so it reads every workflow file.
+const allWorkflowPaths = readdirSync(".github/workflows")
+  .filter((name) => /\.ya?ml$/.test(name))
+  .sort()
+  .map((name) => `.github/workflows/${name}`);
 
 function readRunScript(lines, startIndex, runIndent, inlineValue) {
   const inlineScript = inlineValue.trim();
@@ -231,9 +238,12 @@ function assertNoWorkflowRunDefaults(workflow, workflowPath) {
 }
 
 test("external GitHub Actions are pinned to immutable commits", () => {
-  for (const path of workflowPaths) {
+  for (const path of allWorkflowPaths) {
     const workflow = readFileSync(path, "utf8");
-    const externalUses = [...workflow.matchAll(/^\s*uses:\s*([^\s#]+)(?:\s+#\s*(\S+))?\s*$/gm)]
+    // "- uses:" opens a step with no name; "uses:" sits under "- name:".
+    // Any comment after the reference is allowed; its first word is the version.
+    // [^\S\n] is a space or tab: after the action, nothing may run onto the next line.
+    const externalUses = [...workflow.matchAll(/^[^\S\n]*(?:-[^\S\n]+)?uses:\s*([^\s#]+)(?:[^\S\n]*#[^\S\n]*(\S*).*|[^\S\n]*)$/gm)]
       .map((match) => ({ reference: match[1], versionComment: match[2] ?? "" }))
       .filter(({ reference }) => !reference.startsWith("./"));
 

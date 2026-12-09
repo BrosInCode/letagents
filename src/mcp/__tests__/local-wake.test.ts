@@ -249,6 +249,7 @@ function fakeWatcher() {
       return { messages: [] };
     },
     async deliver(target, text) { delivered.push({ target, text }); return { ok: true, detail: "fake" }; },
+    async claimLocal() { return { rule_status: "active", deliveries: [] }; },
     now: () => clock.now,
     sleep: async () => undefined,
     setTimer: (callback, ms) => clock.setTimer(callback, ms),
