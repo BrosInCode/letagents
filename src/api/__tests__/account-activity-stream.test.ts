@@ -12,7 +12,7 @@ import type { WorkingPresence } from '../account-activity/hub.js';
 type Auth = 'session' | 'owner_token' | 'agent_session' | null;
 
 /** A real HTTP server with the stream route, a fake account, and rooms it is a member of. */
-async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boolean } = {}) {
+async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boolean; desktopReleases?: import('../releases/desktop-release-watch.js').DesktopReleaseAnnouncer } = {}) {
   const working = new Map<string, string[]>();
   const presence = new EventEmitter();
   const messages = new EventEmitter();
@@ -52,6 +52,7 @@ async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boole
     mentionEvents,
     isRoomAdmin: async (accountId, roomId) => { adminChecks.push(`${accountId}:${roomId}`); return options.admin ?? false; },
     credentialStillValid: async () => credentialValid,
+    ...(options.desktopReleases ? { desktopReleases: options.desktopReleases } : {}),
     openRoomAuthorization: async (_req, roomId) => {
       const handlers = invalidationHandlers.get(roomId) ?? new Set<() => void>();
       invalidationHandlers.set(roomId, handlers);
@@ -159,6 +160,52 @@ test('an agent starting work in one of the rooms is pushed to the open stream', 
     assert.equal(update.event, 'room');
     assert.equal(update.data.room_id, 'invite-room');
     assert.deepEqual(update.data.working.map((agent: any) => agent.display_name), ['CedarRidge']);
+  } finally { await s.close(); }
+});
+
+test('the stream names the current desktop release after the snapshot, then each newer one', async () => {
+  const { createDesktopReleaseWatch } = await import('../releases/desktop-release-watch.js');
+  let version = '0.1.150';
+  const watch = createDesktopReleaseWatch({ loadVersion: async () => version });
+  await watch.pollOnce();
+  const s = await server({ desktopReleases: watch.announcer });
+  try {
+    const response = await fetch(`${s.base}/account/activity/stream`);
+    const reading = readEvents(response, 3);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    version = '0.1.151';
+    await watch.pollOnce();
+    const events = await reading;
+    assert.deepEqual(events.map(event => event.event), ['snapshot', 'desktop_release', 'desktop_release']);
+    assert.deepEqual(events.slice(1).map(event => event.data), [{ version: '0.1.150' }, { version: '0.1.151' }]);
+  } finally { await s.close(); }
+});
+
+test('a server that knows no desktop release sends none, and a closed stream stops listening', async () => {
+  const { createDesktopReleaseWatch } = await import('../releases/desktop-release-watch.js');
+  let listeners = 0;
+  const watch = createDesktopReleaseWatch({ loadVersion: async () => { throw new Error('offline'); }, warn() {} });
+  const announcer = {
+    latest: watch.announcer.latest,
+    subscribe(listener: (version: string) => void) {
+      listeners += 1;
+      const stop = watch.announcer.subscribe(listener);
+      return () => { listeners -= 1; stop(); };
+    },
+  };
+  const s = await server({ desktopReleases: announcer });
+  try {
+    const response = await fetch(`${s.base}/account/activity/stream`);
+    const reading = readEvents(response, 2);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await watch.pollOnce();
+    s.working.set('invite-room', ['CedarRidge']);
+    s.presence.emit(PRESENCE_CHANGED, 'invite-room');
+    const events = await reading;
+    assert.deepEqual(events.map(event => event.event), ['snapshot', 'room'], 'no desktop_release frame');
+    assert.equal(listeners, 1);
+    for (let i = 0; i < 50 && listeners > 0; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(listeners, 0);
   } finally { await s.close(); }
 });
 

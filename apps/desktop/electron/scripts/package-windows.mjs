@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { createDifferentialBlockmap } from "./differential-blockmap.mjs";
+import { releaseNotesFeedText } from "./release-notes.mjs";
 import { assertPackagedElectronFuses } from "./electron-fuses.mjs";
 import { assertPackageArtifactManifest } from "./package-artifact-manifest.mjs";
 import { describeArtifact } from "./release-artifacts.mjs";
@@ -51,7 +52,8 @@ const metadata = desktopMetadataNames({ arch, platform: "win32" });
 const installer = join(artifactsDirectory, assets.installer);
 const blockmap = `${installer}.blockmap`;
 const publishedAt = process.env.LETAGENTS_DESKTOP_RELEASE_PUBLISHED_AT?.trim() || new Date().toISOString();
-const releaseNotes = process.env.LETAGENTS_DESKTOP_RELEASE_NOTES?.trim() || `LetAgents desktop ${version}`;
+const releaseNotes = process.env.LETAGENTS_DESKTOP_RELEASE_NOTES?.trim()
+  || releaseNotesFeedText(version, { required: process.env.LETAGENTS_DESKTOP_REQUIRE_RELEASE_NOTES === "1" });
 const releaseBaseUrl = normalizeReleaseBaseUrl(
   process.env.LETAGENTS_DESKTOP_RELEASE_BASE_URL?.trim()
     || `https://downloads.letagents.chat/desktop/v${version}/`,

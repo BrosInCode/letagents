@@ -125,7 +125,7 @@ const describe = (rule: Pick<WakeRule, "event" | "arguments">) =>
   describeWakeRule(rule, { formatTime: (iso) => formatWakeClock(iso, now.value) });
 const clock = (iso: string) => formatWakeClock(iso, now.value);
 /** How a delivery rule reaches its agent, in words ("mcp_event" is an MCP Events subscription, ChatGPT's). */
-const deliveryLabel = (kind: string) => kind === "mcp_event" ? "MCP Events" : kind;
+const deliveryLabel = (kind: string) => kind === "mcp_event" ? "MCP Events" : kind === "local" ? "its own chat" : kind;
 const span = (iso: string) => formatWakeSpan(now.value.getTime() - Date.parse(iso));
 const until = (iso: string) => formatWakeSpan(Date.parse(iso) - now.value.getTime());
 const fullTime = (iso: string | undefined) => iso

@@ -214,8 +214,18 @@ test("opening a fetched repo room preserves its identity without calculating bra
       assert.equal(canceled.canceled, true);
       assert.equal(canceled.snapshot, null);
       assert.strictEqual(pickerCalls[0][0], parentWindow);
-      assert.deepEqual((pickerCalls[0][1] as Electron.OpenDialogOptions).properties, ["openDirectory"]);
+      assert.deepEqual(
+        (pickerCalls[0][1] as Electron.OpenDialogOptions).properties,
+        ["openDirectory", "createDirectory"],
+      );
       assert.equal(await pickNewProjectParent(), null);
+      // The parent picker for a new project also offers New Folder, so the
+      // project can go in a folder that does not exist yet.
+      assert.deepEqual(
+        (pickerCalls[1][1] as Electron.OpenDialogOptions).properties,
+        ["openDirectory", "createDirectory"],
+      );
+      assert.equal((pickerCalls[1][1] as Electron.OpenDialogOptions).buttonLabel, "Choose parent folder");
 
       let resolvePicker!: (result: Electron.OpenDialogReturnValue) => void;
       dialogResult = new Promise((resolve) => { resolvePicker = resolve; });

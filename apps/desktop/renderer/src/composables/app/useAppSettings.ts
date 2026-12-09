@@ -122,6 +122,11 @@ export function useAppSettingsActions(context: unknown) {
     updateStatus.value = await desktopIpc.updates.install();
   }
 
+  async function cancelDesktopUpdateInstall(): Promise<void> {
+    if (!desktopIpc.updates?.cancelInstall) return;
+    updateStatus.value = await desktopIpc.updates.cancelInstall();
+  }
+
   function openAppAgentSettings(): void {
     app.activeEntry.value = appAgentEntry;
   }
@@ -271,7 +276,7 @@ export function useAppSettingsActions(context: unknown) {
   return {
     getChatStorageBridge, loadChatStorageSettings, loadAppAgentSettingsStatus, loadAppAgentActions,
     saveAppAgentSettings, refreshSettingsSurface, refreshDesktopUpdateStatus, checkDesktopUpdate,
-    installDesktopUpdate, openAppAgentSettings, runAppAgent,
+    installDesktopUpdate, cancelDesktopUpdateInstall, openAppAgentSettings, runAppAgent,
     refreshActiveRoomAfterChatStorageChange, setChatStorageMode, syncLocalChat,
   };
 }

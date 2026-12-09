@@ -45,7 +45,7 @@
   </main>
 
   <main
-    v-if="!showFirstRunSplash && !showFirstRunGate && showSignedOutGate"
+    v-if="!showFirstRunSplash && !showFirstRunGate && (showSignedOutGate || signedOutHold)"
     class="desktop-onboarding-shell desktop-signed-out-shell"
     data-testid="desktop-signed-out-gate"
   >
@@ -53,9 +53,11 @@
       :auth-status="authStatus"
       :busy="authBusy || loading"
       :feedback="authFeedback"
+      :closing="signedOutHold"
       @start-auth="startSignedOutAuthFlow"
+      @cancel-auth="cancelAuthFlow"
       @open-verification="openVerification"
-      @poll-auth="pollAuthFlow"
+      @continue="releaseSignedOutGate"
     />
   </main>
 
@@ -108,6 +110,10 @@
           @open-messages="openMessages"
           @open-my-work="openMyWork"
           @open-updates="openUpdatesSurface"
+          :whats-new="whatsNew.offer.value"
+          @open-whats-new="whatsNew.openOffer"
+          @dismiss-whats-new="whatsNew.dismiss"
+          @install-update="installDesktopUpdate"
           @open-settings="openSettingsSurface"
           @connect-account="openAccountAuthFlow"
           @sign-out="signOut"
@@ -115,6 +121,7 @@
           @delete-room="entry => entry.roomIdentifier && deleteAccountRoom({ roomIdentifier: entry.roomIdentifier, displayName: entry.title })"
           @archive-focus-room="archiveSidebarFocusRoom"
           @conclude-focus-room="openSidebarFocusRoomConclusion"
+          @focus-room-created="handleSidebarFocusRoomCreated"
           @mark-room-read="entry => markRoomEntryRead(entry, true)"
           @mark-room-unread="entry => roomUnread.mark(entry.roomIdentifier, latestMessageIdForEntry(entry) || '')"
           @pin-room="togglePinSidebarRoom"
@@ -332,6 +339,10 @@
         @install-mcp-targets="installSelectedMcpTargets"
         @check-update="checkDesktopUpdate"
         @install-update="installDesktopUpdate"
+        @cancel-install-update="cancelDesktopUpdateInstall"
+        @whats-new-action="followWhatsNewAction"
+        :upcoming-release="upcomingRelease"
+        :releases="bundledReleases"
         @leave-room="leaveAccountRoom"
         @open-room="openAccountRoomFromSettings"
         @open-agent="openServiceAgent"
@@ -500,6 +511,15 @@
       @retry="retryLastAction"
     />
   </Transition>
+
+  <WhatsNewSheet
+    :open="whatsNew.sheetOpen.value"
+    :releases="whatsNew.sheetReleases.value"
+    :previous-version="whatsNew.sheetFrom.value"
+    @close="whatsNew.close"
+    @action="followWhatsNewAction"
+    @open-release-notes="openReleaseNotes"
+  />
 </template>
 
 <script setup lang="ts">
@@ -564,6 +584,9 @@ import { useAppJoinRequestAlerts } from "./composables/app/useAppJoinRequestAler
 import { useAppConversationAlerts } from "./composables/app/useAppConversationAlerts";
 import { useAppMessageNotifications } from "./composables/app/useAppMessageNotifications";
 import { useAppCompany, useAppCompanyNavigation } from "./composables/app/useAppCompany";
+import { bundledReleases, useWhatsNew } from "./composables/app/useWhatsNew";
+import WhatsNewSheet from "./components/desktop/whats-new/WhatsNewSheet.vue";
+import { parseFeedReleaseNotes, type WhatsNewTarget } from "./domain/whats-new";
 import { normalizeRoomIdentifier } from "./domain/sidebar-rooms";
 import { markFirstRoomTour } from "./domain/first-room-tour";
 
@@ -603,9 +626,9 @@ const {
 } = Object.assign(app, useAppRentalActions(app));
 const {
   isSettingsSurface, showSidebarResizeHandle, desktopShellStyle, cycleSidebar,
-  settingsPaneForActiveEntry, openSettingsSurface, openUpdatesSurface, startSidebarResize,
+  settingsPaneForActiveEntry, openSettingsSurface, openUpdatesSurface, openStylingSurface, startSidebarResize,
   handleSidebarResizeKeydown, setAllProjectsCollapsed, handleSidebarParentRoomReorder,
-  handleSidebarChildRoomReorder,
+  handleSidebarChildRoomReorder, handleSidebarFocusRoomCreated,
 } = Object.assign(app, useAppSidebarLayout(app));
 const {
   openWorkspaceGitRoom, connectActiveRoomProject, disconnectProject, openWorktreeForAgent,
@@ -629,9 +652,25 @@ const {
   startSignedOutAuthFlow, openAccountAuthFlow, startFirstRunRoomAuth,
 } = Object.assign(app, useAppSessionActions(app));
 const {
-  saveAppAgentSettings, refreshSettingsSurface, checkDesktopUpdate, installDesktopUpdate,
+  saveAppAgentSettings, refreshSettingsSurface, checkDesktopUpdate, installDesktopUpdate, cancelDesktopUpdateInstall,
   openAppAgentSettings, runAppAgent, setChatStorageMode, syncLocalChat,
 } = Object.assign(app, useAppSettingsActions(app));
+
+// What's new after an update, the notes of a downloaded update, and where
+// the notes' links lead.
+const whatsNew = useWhatsNew(updateStatus);
+const upcomingRelease = computed(() =>
+  parseFeedReleaseNotes(updateStatus.value?.releaseNotes, updateStatus.value?.availableVersion));
+function followWhatsNewAction(target: WhatsNewTarget): void {
+  whatsNew.close();
+  if (target === "my-work") openMyWork();
+  else if (target === "settings:updates") openUpdatesSurface();
+  else if (target === "settings:styling") openStylingSurface();
+}
+function openReleaseNotes(version: string): void {
+  if (!version) return;
+  void desktopIpc.app.openExternalUrl(`https://github.com/BrosInCode/letagents/releases/tag/desktop-v${version}`);
+}
 const {
   openServiceAgent, openRoomFromAppAgent,
 } = Object.assign(app, useAppArchivedRooms(app));
@@ -741,6 +780,22 @@ Object.assign(app, useAppRoomStreamWatchers(app));
 Object.assign(app, useAppAuthWatchers(app));
 
 Object.assign(app, useAppLifecycle(app));
+
+// Signed in from the signed-out screen: it keeps the window until its ink lets go
+// (it says when with `continue`), and never longer than 3 s.
+const signedOutHold = ref(false);
+let signedOutHoldLimit = 0;
+function releaseSignedOutGate() {
+  window.clearTimeout(signedOutHoldLimit);
+  signedOutHold.value = false;
+}
+watch(showSignedOutGate, (gate, was) => {
+  if (gate) { releaseSignedOutGate(); return; }
+  if (!was || showFirstRunSplash.value || showFirstRunGate.value) return;
+  signedOutHold.value = true;
+  window.clearTimeout(signedOutHoldLimit);
+  signedOutHoldLimit = window.setTimeout(releaseSignedOutGate, 3_000);
+}, { flush: "sync" });
 
 const { askAgentOpen, giveAgentToken } = useAppAgentAsks();
 const { legacyStateResetMessage, dismissLegacyStateResetNotice } = useAppLegacyResetNotice(

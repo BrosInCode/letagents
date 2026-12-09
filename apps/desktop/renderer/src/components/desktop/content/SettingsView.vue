@@ -14,7 +14,7 @@
           <p>{{ activePaneDescription }}</p>
         </div>
         <button
-          v-if="activePane !== 'system:styling' && activePane !== 'system:demos'"
+          v-if="activePane !== 'system:styling' && activePane !== 'system:demos' && activePane !== 'system:updates'"
           class="ghost-button settings-header-button"
           type="button"
           :disabled="busy || diagnosticsPane?.busy || agentsPane?.busy"
@@ -174,8 +174,12 @@
         v-else-if="activePane === 'system:updates'"
         :app-info="appInfo"
         :update-status="updateStatus"
+        :upcoming-release="upcomingRelease"
+        :releases="releases"
         @check="$emit('check-update')"
         @install="$emit('install-update')"
+        @cancel-install="$emit('cancel-install-update')"
+        @action="(target) => $emit('whats-new-action', target)"
       />
 
       <SettingsAgentsPane
@@ -228,6 +232,7 @@ import SettingsStoragePane from "../settings/panes/SettingsStoragePane.vue";
 import SettingsSupervisorGrantPane from "../settings/panes/SettingsSupervisorGrantPane.vue";
 import SupervisedAgentsUnavailableNotice from "./SupervisedAgentsUnavailableNotice.vue";
 import { supervisedAgentsSupported } from "../../../domain/supervised-agents-support";
+import type { WhatsNewRelease, WhatsNewTarget } from "../../../domain/whats-new";
 import SettingsSidebar from "../settings/SettingsSidebar.vue";
 import RoomThemeSettings from "../../../../../../../shared/ui/RoomThemeSettings.vue";
 import type { RoomThemeId } from "../../../../../../../shared/room-themes.mjs";
@@ -281,6 +286,10 @@ const props = defineProps<{
   setupApiAvailable: boolean;
   workers: WorkerSnapshot[];
   updateStatus: DesktopUpdateStatus | null;
+  /** The notes of the update that downloads or waits for a restart, from its feed. */
+  upcomingRelease?: WhatsNewRelease | null;
+  /** Every release this build ships notes for. */
+  releases?: WhatsNewRelease[];
 }>();
 
 const emit = defineEmits<{
@@ -294,6 +303,8 @@ const emit = defineEmits<{
   "install-mcp-targets": [];
   "check-update": [];
   "install-update": [];
+  "cancel-install-update": [];
+  "whats-new-action": [target: WhatsNewTarget];
   "leave-room": [room: DesktopAccountRoomEntry];
   "open-room": [room: DesktopAccountRoomEntry];
   "open-agent": [intent: AttentionNavigationIntent];

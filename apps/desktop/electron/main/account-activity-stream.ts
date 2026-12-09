@@ -6,7 +6,9 @@ import {
   parseRoomJoinRequestEvent,
 } from "../../../../shared/room-join-requests.mjs";
 import { ROOM_MENTION_EVENT, parseRoomMentionEvent } from "../../../../shared/room-mention-events.mjs";
+import { DESKTOP_RELEASE_EVENT, parseDesktopReleaseAnnouncement } from "../../../../shared/desktop-release-announcement.mjs";
 import { readStoredAuth } from "./auth.js";
+import { announceDesktopRelease } from "./release-announcements.js";
 import { DESKTOP_USER_AGENT } from "./client-identity.js";
 import { apiUrl } from "#provider-runtime/paths.js";
 import { emitRoomStreamEvent } from "./room-stream.js";
@@ -203,6 +205,11 @@ function handleFrame(current: Stream, frame: string): void {
     const lastRead = typeof read?.room_id === "string" && read.room_id
       ? { roomId: read.room_id, lastMessageId: typeof read.last_message_id === "string" ? read.last_message_id : null } : null;
     publish({ ...state, readRevision: (state.readRevision ?? 0) + 1, lastRead });
+  } else if (event === DESKTOP_RELEASE_EVENT) {
+    // The server's current desktop release, sent when the stream opens and
+    // when a newer one publishes. The updater checks its feed when it is behind.
+    const parsed = parseDesktopReleaseAnnouncement(payload);
+    if (parsed) announceDesktopRelease(parsed.version);
   }
 }
 

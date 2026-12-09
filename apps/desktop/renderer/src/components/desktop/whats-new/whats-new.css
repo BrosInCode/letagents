@@ -1,0 +1,649 @@
+/* What's new: the sheet that opens after an update, its ink header, and the
+   sidebar row that offers it. Surfaces paint app tokens directly, so the film
+   grain setting reaches them; only the ink header keeps the brand's water. */
+
+/* Anchored near the top, so opening an older release grows the sheet
+   downward and the header never moves. */
+.whats-new-backdrop {
+  align-items: start;
+  padding-top: max(40px, 9vh);
+}
+
+.whats-new-sheet {
+  --whats-new-ink: #efeee6;
+  --whats-new-ink-2: rgba(239, 238, 230, .6);
+  --whats-new-water: #0a0b0a;
+  --whats-new-reveal: cubic-bezier(.19, 1, .22, 1);
+
+  position: relative;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  width: min(560px, calc(100vw - 48px));
+  max-height: min(720px, calc(100vh - max(40px, 9vh) - 24px));
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xl);
+  outline: none;
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: var(--shadow-xl);
+}
+
+/* ---- The ink header ---- */
+
+.whats-new-hero {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  align-items: flex-end;
+  min-height: 176px;
+  padding: 24px 28px 22px;
+  background: var(--whats-new-water);
+  color: var(--whats-new-ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Keeps the words readable over the forming ink. */
+.whats-new-hero::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    linear-gradient(90deg, rgba(10, 11, 10, .92) 0%, rgba(10, 11, 10, .55) 46%, rgba(10, 11, 10, 0) 70%),
+    linear-gradient(0deg, rgba(10, 11, 10, .5), rgba(10, 11, 10, 0) 45%);
+}
+
+.whats-new-ink {
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  width: 100%;
+  height: 100%;
+  transition: opacity 450ms ease;
+}
+
+.whats-new-ink[data-veiled="true"] {
+  opacity: 0;
+  transition: none;
+}
+
+.whats-new-hero .whats-new-static-mark.static-mark {
+  z-index: -2;
+  top: 50%;
+  left: auto;
+  right: 34px;
+  width: 104px;
+  height: 104px;
+  transform: translateY(-50%);
+}
+
+.whats-new-hero-copy {
+  max-width: 64%;
+}
+
+.whats-new-eyebrow {
+  margin: 0 0 8px;
+  color: rgba(159, 230, 207, .82);
+  font: 600 11px/1 ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  animation: whats-new-rise 700ms var(--whats-new-reveal) 60ms both;
+}
+
+.whats-new-hero h2 {
+  margin: 0;
+  font-family: "Iowan Old Style", "New York", ui-serif, Georgia, serif;
+  font-size: 27px;
+  font-weight: 400;
+  line-height: 1.08;
+  letter-spacing: -.022em;
+  text-wrap: balance;
+  font-feature-settings: "kern", "liga";
+  animation: whats-new-rise 800ms var(--whats-new-reveal) 110ms both;
+}
+
+.whats-new-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0 0;
+  color: var(--whats-new-ink-2);
+  font: 400 12.5px/1.3 ui-sans-serif, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  animation: whats-new-rise 800ms var(--whats-new-reveal) 170ms both;
+}
+
+.whats-new-since {
+  margin-left: 4px;
+  padding: 2px 8px;
+  border: 1px solid rgba(239, 238, 230, .16);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.whats-new-close {
+  position: absolute;
+  z-index: 3;
+  top: 12px;
+  right: 12px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgba(239, 238, 230, .14);
+  border-radius: 999px;
+  background: rgba(239, 238, 230, .06);
+  color: var(--whats-new-ink-2);
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease, transform 120ms var(--ease-out);
+}
+
+.whats-new-close svg {
+  width: 14px;
+  height: 14px;
+}
+
+.whats-new-close:active {
+  transform: scale(.94);
+}
+
+.whats-new-close:focus-visible {
+  outline: 2px solid rgba(159, 230, 207, .8);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .whats-new-close:hover {
+    background: rgba(239, 238, 230, .12);
+    color: var(--whats-new-ink);
+  }
+}
+
+/* ---- The list ---- */
+
+.whats-new-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 6px 20px 8px 28px;
+}
+
+.whats-new-release + .whats-new-release {
+  border-top: 1px solid var(--border);
+}
+
+/* The heading of the release being read stays at the top of the list. */
+.whats-new-release-head {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto 16px;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 0;
+  border: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.whats-new-release-version {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.whats-new-release-summary {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 13px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.whats-new-release-date {
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.whats-new-chevron {
+  width: 16px;
+  height: 16px;
+  color: var(--text-muted);
+  transition: transform 220ms var(--ease-out);
+}
+
+.whats-new-release[data-open="true"] .whats-new-chevron {
+  transform: rotate(180deg);
+}
+
+.whats-new-release-head:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+  border-radius: var(--radius-md);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .whats-new-release-head:hover .whats-new-release-summary,
+  .whats-new-release-head:hover .whats-new-chevron {
+    color: var(--text);
+  }
+}
+
+/* An older release opens to its full height: the frame animates its row
+   from 0fr to 1fr, so nothing below jumps. */
+.whats-new-items-frame {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 260ms var(--ease-out);
+}
+
+.whats-new-release[data-open="true"] .whats-new-items-frame {
+  grid-template-rows: 1fr;
+}
+
+.whats-new-items {
+  min-height: 0;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.whats-new-release[data-single="true"] .whats-new-items {
+  padding-top: 12px;
+}
+
+/* Changes sit in short groups under a quiet label, not behind badges: the
+   ink dot carries the kind, the words carry the change. */
+.whats-new-group {
+  --whats-new-kind-ink: var(--text-muted);
+  padding-bottom: 6px;
+}
+
+.whats-new-group[data-kind="new"] { --whats-new-kind-ink: light-dark(#1f9a6c, #3cc08d); }
+.whats-new-group[data-kind="improved"] { --whats-new-kind-ink: light-dark(#b4561d, #c96a2e); }
+
+.whats-new-group-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 12px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+}
+
+.whats-new-group-label::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: var(--whats-new-kind-ink);
+}
+
+.whats-new-group-label::after {
+  content: "";
+  height: 1px;
+  flex: 1 1 auto;
+  background: var(--border);
+}
+
+.whats-new-group ol {
+  display: grid;
+  gap: 16px;
+  margin: 0 0 14px;
+  padding: 0 0 0 13px;
+  list-style: none;
+}
+
+.whats-new-item {
+  min-width: 0;
+  transition: opacity 200ms ease, transform 260ms var(--ease-out);
+  transition-delay: calc(var(--item-index, 0) * 28ms);
+}
+
+/* A folded release hides its changes; they rise in as it opens. */
+.whats-new-release[data-open="false"] .whats-new-item {
+  opacity: 0;
+  transform: translateY(6px);
+  transition-delay: 0ms;
+}
+
+/* The sheet's first release arrives with the sheet, one change after another. */
+.whats-new-sheet .whats-new-release:first-child[data-open="true"] .whats-new-item {
+  animation: whats-new-rise 420ms var(--ease-out) both;
+  animation-delay: calc(140ms + var(--item-index, 0) * 32ms);
+}
+
+.whats-new-item h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.35;
+  letter-spacing: -.006em;
+}
+
+.whats-new-item p {
+  max-width: 62ch;
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.whats-new-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 8px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--blue);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out);
+}
+
+.whats-new-action svg {
+  width: 14px;
+  height: 14px;
+  transition: transform 200ms var(--ease-out);
+}
+
+.whats-new-action:active {
+  transform: scale(.97);
+}
+
+.whats-new-action:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .whats-new-action:hover svg {
+    transform: translateX(2px);
+  }
+}
+
+/* ---- Footer ---- */
+
+.whats-new-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px 14px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.whats-new-notes {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.whats-new-notes svg {
+  width: 14px;
+  height: 14px;
+}
+
+.whats-new-done {
+  min-width: 88px;
+}
+
+@keyframes whats-new-rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ---- The sidebar row, after an update ---- */
+
+.sidebar-whats-new {
+  position: relative;
+  animation: sidebar-whats-new-in 320ms var(--ease-out) both;
+}
+
+/* The same card as the update row it replaces, so the slot reads as one. */
+.sidebar-row.sidebar-whats-new-row {
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 11px;
+  min-height: 50px;
+  padding: 8px 34px 8px 11px;
+  border-color: var(--border);
+  background: var(--bg-card);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-row.sidebar-whats-new-row:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-card);
+  }
+}
+
+.sidebar-whats-new-row .system-copy > span {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.sidebar-whats-new-row .system-icon,
+.sidebar-whats-new-row .system-icon svg.whats-new-mark {
+  width: 18px;
+  height: 18px;
+  background: transparent;
+}
+
+/* ---- The mark: the app's own sign in its two inks ---- */
+
+.whats-new-mark {
+  --whats-new-mark-dot: light-dark(#1f9a6c, #7fe0bd);
+  display: block;
+  overflow: visible;
+}
+
+.whats-new-mark-warm { stop-color: light-dark(#b4561d, #c96a2e); }
+.whats-new-mark-middle { stop-color: light-dark(#94653a, #ad8052); }
+.whats-new-mark-mint { stop-color: light-dark(#1f9a6c, #3cc08d); }
+
+/* More specific than `.system-icon path`, which paints icons in currentColor. */
+.whats-new-mark .whats-new-mark-strokes path {
+  fill: none;
+  stroke: inherit;
+  stroke-width: 13;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: whats-new-mark-draw 560ms var(--ease-out) forwards;
+  animation-delay: calc(180ms + var(--stroke, 0) * 90ms);
+}
+
+.whats-new-mark-dot {
+  fill: var(--whats-new-mark-dot);
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0;
+  transform: scale(.6);
+  animation: whats-new-mark-dot 360ms cubic-bezier(.34, 1.56, .64, 1) 700ms forwards;
+}
+
+:root[data-theme="dark"] .whats-new-mark-dot {
+  filter: drop-shadow(0 0 6px rgba(127, 224, 189, .55));
+}
+
+@keyframes whats-new-mark-draw {
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes whats-new-mark-dot {
+  to { opacity: 1; transform: scale(1); }
+}
+
+.sidebar-whats-new-row .system-copy small {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 15px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sidebar-whats-new-dismiss {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-top: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(-50%);
+  transition: opacity 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+
+.sidebar-whats-new-dismiss svg {
+  width: 13px;
+  height: 13px;
+}
+
+.sidebar-whats-new:focus-within .sidebar-whats-new-dismiss,
+.sidebar-whats-new-dismiss:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-whats-new:hover .sidebar-whats-new-dismiss {
+    opacity: 1;
+  }
+
+  .sidebar-whats-new-dismiss:hover {
+    background: var(--sidebar-hover);
+    color: var(--text);
+  }
+}
+
+@media (hover: none) {
+  .sidebar-whats-new-dismiss {
+    opacity: 1;
+  }
+}
+
+@keyframes sidebar-whats-new-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+
+/* ---- The change labels in Settings → Updates ---- */
+
+.settings-whats-new-kind {
+  --whats-new-kind-ink: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+}
+
+.settings-whats-new-kind[data-kind="new"] { --whats-new-kind-ink: light-dark(#1f9a6c, #3cc08d); }
+.settings-whats-new-kind[data-kind="improved"] { --whats-new-kind-ink: light-dark(#b4561d, #c96a2e); }
+
+.settings-whats-new-kind::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--whats-new-kind-ink);
+}
+
+@media (max-width: 640px) {
+  .whats-new-backdrop {
+    padding: 0;
+    align-items: end;
+  }
+
+  .whats-new-sheet {
+    width: 100%;
+    max-height: min(90vh, 760px);
+    border-width: 1px 0 0;
+    border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  }
+
+  .whats-new-hero {
+    min-height: 150px;
+    padding: 20px 20px 18px;
+  }
+
+  .whats-new-hero-copy {
+    max-width: 72%;
+  }
+
+  .whats-new-body {
+    padding: 4px 14px 8px 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .whats-new-eyebrow,
+  .whats-new-hero h2,
+  .whats-new-meta,
+  .whats-new-sheet .whats-new-release:first-child[data-open="true"] .whats-new-item,
+  .sidebar-whats-new,
+  .whats-new-mark .whats-new-mark-strokes path,
+  .whats-new-mark-dot {
+    animation: none;
+  }
+
+  .whats-new-mark .whats-new-mark-strokes path {
+    stroke-dashoffset: 0;
+  }
+
+  .whats-new-mark-dot {
+    opacity: 1;
+    transform: none;
+  }
+
+  .whats-new-items-frame,
+  .whats-new-item,
+  .whats-new-chevron,
+  .whats-new-action svg {
+    transition: none;
+  }
+
+  .whats-new-item {
+    transform: none;
+  }
+}

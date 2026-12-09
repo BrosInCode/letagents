@@ -27,6 +27,7 @@ mock.module("../main/window.js", {
   namedExports: { emitToMainWindow: (channel: string, payload: unknown) => published.push({ channel, payload }) },
 });
 const stream = await import("../main/account-activity-stream.js");
+const { onDesktopReleaseAnnounced } = await import("../main/release-announcements.js");
 
 before(() => { published.length = 0; });
 after(async () => {
@@ -259,4 +260,23 @@ test("a restart keeps the published rooms until the new snapshot; a stop clears 
 
   stream.stopAccountActivityStream();
   assert.deepEqual(stream.getAccountActivityState(), { connected: false, rooms: {} });
+});
+
+test("the server's desktop release reaches the updater; a malformed one does not", async () => {
+  const heard: string[] = [];
+  const stop = onDesktopReleaseAnnounced((version) => heard.push(version));
+  try {
+    let send!: (event: string, data: unknown) => void;
+    responders.push((res) => { send = sse(res); });
+    stream.restartAccountActivityStream();
+    await until(() => Boolean(send), "the stream to open");
+    send("snapshot", { rooms: [] });
+    send("desktop_release", { version: "v0.1.150" });
+    send("desktop_release", { version: "0.1.150" });
+    await until(() => heard.length === 1, "the release");
+    assert.deepEqual(heard, ["0.1.150"]);
+  } finally {
+    stop();
+    stream.stopAccountActivityStream();
+  }
 });

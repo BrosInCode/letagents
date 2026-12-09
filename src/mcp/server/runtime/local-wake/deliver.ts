@@ -9,7 +9,8 @@
  * - Codex: `codex queue --thread <id> --message <text>`, then the wake link,
  *   which runs a queued turn for a thread that is not open in the app.
  * - Antigravity: `agentapi send-message <conversation> <text>` with the hub's
- *   address and token from its discovery file (way 1).
+ *   address and token from its discovery file (way 1), or, for way 2, a wake
+ *   file that the agent's own `wake-watch` terminal command is waiting for.
  */
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -20,6 +21,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { CLAUDE_MESSAGING_TOKEN_ENV, type LocalWakeTarget } from "./host.js";
+import { localWakeDir, writeWakeFile } from "./terminal.js";
 
 export interface LocalWakeDelivery {
   ok: boolean;
@@ -37,6 +39,9 @@ export interface LocalWakeDeliverDeps {
   exists(path: string): Promise<boolean>;
   readJson(path: string): Promise<unknown>;
   newestFile(dir: string, pattern: RegExp): Promise<string | null>;
+  /** Antigravity way 2: the private folder of the wake files, and how one is written. */
+  wakeDir: string;
+  writeWakeFile(dir: string, ruleId: string, text: string): Promise<void>;
 }
 
 const RUN_TIMEOUT_MS = 30_000;
@@ -101,6 +106,8 @@ export function defaultLocalWakeDeliverDeps(env: NodeJS.ProcessEnv = process.env
     },
     async readJson(path) { return JSON.parse(await readFile(path, "utf8")); },
     newestFile: newestMatchingFile,
+    wakeDir: localWakeDir(env),
+    writeWakeFile,
   };
 }
 
@@ -182,6 +189,17 @@ function antigravityAgentapi(deps: LocalWakeDeliverDeps): { file: string; prefix
     : { file: join(deps.home, ".gemini", "antigravity", "bin", "agentapi"), prefix: [] };
 }
 
+/** Way 2: one wake file per rule; each rule's `wake-watch` command exits with it. */
+async function deliverAntigravityTerminal(text: string, ruleIds: readonly string[], deps: LocalWakeDeliverDeps): Promise<LocalWakeDelivery> {
+  if (ruleIds.length === 0) return { ok: false, detail: "no rule to write a wake file for" };
+  try {
+    for (const ruleId of new Set(ruleIds)) await deps.writeWakeFile(deps.wakeDir, ruleId, text);
+    return { ok: true, detail: "wake file written for wake-watch" };
+  } catch (error) {
+    return { ok: false, detail: `wake file not written: ${(error as NodeJS.ErrnoException).code ?? "error"}` };
+  }
+}
+
 async function deliverAntigravity(conversationId: string, text: string, deps: LocalWakeDeliverDeps): Promise<LocalWakeDelivery> {
   const hub = await readAntigravityHub(deps);
   if (!hub) return { ok: false, detail: "Antigravity hub discovery file not found" };
@@ -216,6 +234,8 @@ export async function preflightLocalWake(
     case "codex":
       return await resolveCodexCli(deps) ? null : "the codex CLI was not found (set LETAGENTS_CODEX_PATH)";
     case "antigravity": {
+      // Way 2 needs only this user's own folder, written when the rule is armed.
+      if (target.via === "terminal") return null;
       if (!await readAntigravityHub(deps)) return "the Antigravity hub discovery file was not found";
       return await deps.isExecutable(antigravityAgentapi(deps).file) ? null : "Antigravity's agentapi was not found";
     }
@@ -226,10 +246,14 @@ export async function deliverLocalWake(
   target: LocalWakeTarget,
   text: string,
   deps: LocalWakeDeliverDeps = defaultLocalWakeDeliverDeps(),
+  /** The rules this wake is for: way 2 writes one wake file per rule. */
+  ruleIds: readonly string[] = [],
 ): Promise<LocalWakeDelivery> {
   switch (target.host) {
     case "claude_code": return deliverClaude(target.socketPath, text, deps);
     case "codex": return deliverCodex(target.threadId, text, deps);
-    case "antigravity": return deliverAntigravity(target.conversationId, text, deps);
+    case "antigravity": return target.via === "terminal"
+      ? deliverAntigravityTerminal(text, ruleIds, deps)
+      : deliverAntigravity(target.conversationId, text, deps);
   }
 }
