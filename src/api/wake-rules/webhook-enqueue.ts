@@ -316,3 +316,50 @@ export async function enqueueWakeWebhooksForMessageTx(
     return 0;
   });
 }
+
+/**
+ * Receipts that routing adds after the send (a Jev election, or the deferred
+ * heuristic when Jev did not answer) are routing decisions too: a
+ * `mentions_me` rule of an agent they newly route to matches, exactly as a
+ * send-time receipt would have. Runs in the routing job's transaction, with
+ * the agent keys it just inserted receipts for, so an agent already routed
+ * at send time is never matched twice. `any` rules matched at send time.
+ */
+export async function enqueueWakeDeliveriesForDeferredReceiptsTx(
+  tx: MessageCreateTransaction,
+  input: { roomId: string; messageNumber: number; agentKeys: readonly string[] },
+): Promise<number> {
+  const agentKeys = [...new Set(input.agentKeys)];
+  if (agentKeys.length === 0) return 0;
+  const rules = (await tx.execute<RuleRow>(sql`
+    SELECT id, agent_key, agent_name, arguments, delivery_kind, owner_account_id, delivery_host_fingerprint
+      FROM agent_wake_rules
+     WHERE room_id = ${input.roomId} AND event = 'room.message' AND status = 'active'
+       AND (expires_at IS NULL OR expires_at > now())
+       AND agent_key IN (${sql.join(agentKeys.map((key) => sql`${key}`), sql`, `)})
+       AND COALESCE((arguments->>'mentions_me')::boolean, false)
+  `)).rows;
+  if (rules.length === 0) return 0;
+  const [message] = (await tx.execute<Pick<MessageRow, "room_id" | "number" | "sender" | "text"> & {
+    publisher_agent_key: string | null; publisher_account_id: string | null; restricted: boolean;
+  }>(sql`
+    SELECT room_id, number, sender, text, publisher_agent_key, publisher_account_id,
+           (visibility IS NOT NULL OR rental_session_id IS NOT NULL) AS restricted
+      FROM messages WHERE room_id = ${input.roomId} AND number = ${input.messageNumber}
+  `)).rows;
+  if (!message || message.restricted) return 0;
+  // As at send time: an agent's own message never wakes it, and an MCP Events
+  // subscription never gets its own person's workers' posts back.
+  const wanted = rules.filter((rule) => rule.agent_key !== message.publisher_agent_key
+    && !(rule.delivery_kind === "mcp_event" && message.publisher_agent_key
+      && message.publisher_account_id && rule.owner_account_id === message.publisher_account_id));
+  if (wanted.length === 0) return 0;
+  return tx.transaction(async (savepoint) => {
+    for (const rule of wanted) await enqueueWakeWebhookMatchTx(savepoint, rule, message);
+    return wanted.length;
+  }).catch((error: unknown) => {
+    console.warn(`[wake webhooks] could not queue deliveries for routed message ${message.number} in ${message.room_id}`,
+      error instanceof Error ? error.message : error);
+    return 0;
+  });
+}
