@@ -273,6 +273,26 @@ test("a rule that leaves the watch is done only after its waiting wake goes out 
   assert.deepEqual(room.reasons, ["cancelled"]);
 });
 
+test("a notice that is also a message already claimed shares that wake: both rules get it and both finish (review note 2)", async () => {
+  const room = fakeRoom();
+  room.claims.push(claimOf(["msg_7", 1]));
+  room.watcher.arm({ ruleId: "wake_t1", roomId: "r1", repeat: false, target: AGY_TERMINAL, cursor: "msg_5" });
+  room.watcher.arm({ ruleId: "wake_m1", roomId: "r1", repeat: true, kind: "messages", target: AGY_TERMINAL, cursor: "msg_5" });
+  // The claim sees msg_7 before the poll returns it as wake_t1's notice.
+  room.push({ messages: [] });
+  await settle();
+  room.push({ messages: [{
+    id: "msg_7", source: "wake_rule", sender: "letagents",
+    text: "Your wake rule wake_t1 fired: the time came.\n\nThis rule is finished. Add another wake rule if you need to keep waiting.",
+  }] });
+  await settle();
+  await room.clock.advance(LOCAL_WAKE_GRACE_MS);
+  assert.equal(room.delivered.length, 1);
+  assert.deepEqual([...room.delivered[0]!.ruleIds].sort(), ["wake_m1", "wake_t1"], "each rule's wake-watch gets the wake");
+  assert.deepEqual(room.done, ["wake_t1"], "the one-shot rule finishes; the messages rule keeps watching");
+  room.watcher.stopAll();
+});
+
 test("add_wake_rule asks for a local rule only for room.message without a target, from a chat it can wake", () => {
   const target = { target: { host: "codex", threadId: "t1" } };
   assert.equal(wantsLocalRoomMessageRule({ event: "room.message" }, target), true);
@@ -404,15 +424,20 @@ test("the watch and wake files are private and written whole", async () => {
 
 // ---------- wake-watch ----------
 
-function fakeWatch(input: { wakeAt?: number; record?: { pid: number; expiresAt: number | null; roomId: string } | null; alive?: boolean; ended?: "cancelled" | "expired" | "gone" | "stopped" | "ended" }) {
+function fakeWatch(input: { wakeAt?: number; wakeOnRead?: number; record?: { pid: number; expiresAt: number | null; roomId: string } | null; alive?: boolean; ended?: "cancelled" | "expired" | "gone" | "stopped" | "ended" }) {
   let now = 0;
+  let reads = 0;
   const out: string[] = [];
   const removed: string[] = [];
   const deps: WakeWatchDeps = {
     now: () => now,
     async sleep(ms) { now += ms; },
     isAlive: () => input.alive ?? true,
-    async readWake(path) { return input.wakeAt !== undefined && now >= input.wakeAt ? "LetAgents wake: a message for you is in room r1 (message msg_9).\u0007" : null; },
+    async readWake() {
+      reads += 1;
+      const due = (input.wakeAt !== undefined && now >= input.wakeAt) || (input.wakeOnRead !== undefined && reads >= input.wakeOnRead);
+      return due ? "LetAgents wake: a message for you is in room r1 (message msg_9).\u0007" : null;
+    },
     async removeWake(path) { removed.push(path); },
     async readRecord() { return input.record === undefined ? { pid: 42, expiresAt: null, roomId: "r1" } : input.record; },
     async readEndReason() { return input.ended ?? null; },
@@ -446,6 +471,11 @@ test("wake-watch prints the wake and exits 0, or says why nobody watches any mor
   assert.equal(await runWakeWatch(["wake_ab12", "--dir", "/d"], cancelled.deps), 3);
   assert.equal(cancelled.out[0], "LetAgents wake-watch: rule wake_ab12 was cancelled. Nothing more to do for it.");
   assert.deepEqual(cancelled.removed, [join("/d", "wake_ab12.ended")]);
+  // The wake landed between the first look and the end of the watch: it still goes out (review note 1).
+  const late = fakeWatch({ record: null, ended: "ended", wakeOnRead: 2 });
+  assert.equal(await runWakeWatch(["wake_ab12"], late.deps), 0);
+  assert.match(late.out[0]!, /^LetAgents wake: a message for you/);
+  assert.deepEqual(late.removed, [join("/d", "wake_ab12.wake"), join("/d", "wake_ab12.ended")]);
   const restarted = fakeWatch({ record: null, ended: "stopped" });
   assert.equal(await runWakeWatch(["wake_ab12"], restarted.deps), 3);
   assert.match(restarted.out[0]!, /stopped or restarted\)\. Read its room with wait_for_messages, and add the rule again/);

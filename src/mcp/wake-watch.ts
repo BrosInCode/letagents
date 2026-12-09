@@ -138,6 +138,14 @@ export async function runWakeWatch(argv: readonly string[], deps: WakeWatchDeps 
       const reason = await deps.readEndReason(dir, args.ruleId);
       missingSince ??= deps.now();
       if (reason || deps.now() - missingSince > MISSING_RECORD_GRACE_MS) {
+        // A wake written just before the rule ended still goes first.
+        const late = await deps.readWake(wakeFilePath(dir, args.ruleId));
+        if (late !== null) {
+          await deps.removeWake(wakeFilePath(dir, args.ruleId));
+          if (reason) await deps.removeFile(endedFilePath(dir, args.ruleId));
+          deps.write(plainText(late));
+          return 0;
+        }
         if (reason) await deps.removeFile(endedFilePath(dir, args.ruleId));
         deps.write(ended(args.ruleId, reason, roomId));
         return WAKE_WATCH_STOPPED_EXIT;

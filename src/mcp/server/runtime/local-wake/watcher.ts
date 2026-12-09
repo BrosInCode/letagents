@@ -116,6 +116,12 @@ interface PendingItem {
   kind?: "notice" | "message";
   /** Matches folded into a message item. */
   count?: number;
+  /** Other rules the same message woke for (a notice that is also a message for the agent): they share this wake. */
+  alsoRules?: string[];
+}
+
+function itemRules(item: PendingItem): string[] {
+  return [item.ruleId, ...(item.alsoRules ?? [])];
 }
 
 interface PendingWake {
@@ -279,7 +285,7 @@ export class LocalWakeWatcher {
   }
 
   private hasPending(ruleId: string): boolean {
-    for (const wake of this.pending.values()) if (wake.items.some((item) => item.ruleId === ruleId)) return true;
+    for (const wake of this.pending.values()) if (wake.items.some((item) => itemRules(item).includes(ruleId))) return true;
     return false;
   }
 
@@ -478,7 +484,10 @@ export class LocalWakeWatcher {
   private schedule(target: LocalWakeTarget, item: PendingItem): void {
     const key = localWakeTargetKey(target);
     const wake = this.pending.get(key) ?? { target, items: [], attempts: 0, timer: null, inFlight: false };
-    if (!wake.items.some((existing) => sameItem(existing, item))) wake.items.push(item);
+    const existing = wake.items.find((pending) => sameItem(pending, item));
+    if (!existing) wake.items.push(item);
+    // The same message for two rules: one wake, and both rules share it (each gets its wake file, each finishes).
+    else if (!itemRules(existing).includes(item.ruleId)) (existing.alsoRules ??= []).push(item.ruleId);
     this.pending.set(key, wake);
     // A running delivery arms the next timer itself when it ends.
     if (wake.timer || wake.inFlight) return;
@@ -508,7 +517,7 @@ export class LocalWakeWatcher {
       this.pending.delete(key);
       this.deps.log("skipped a wake: the chat already read the notice");
     }
-    for (const ruleId of new Set(read.map((item) => item.ruleId))) this.finishRule(ruleId);
+    for (const ruleId of new Set(read.flatMap(itemRules))) this.finishRule(ruleId);
     if (wake.items.length === 0) return;
     const now = this.deps.now();
     const history = (this.sent.get(key) ?? []).filter((at) => now - at < HOUR_MS);
@@ -522,7 +531,7 @@ export class LocalWakeWatcher {
     // One room per wake text: items from another room get their own wake.
     // The batch is a snapshot: items that arrive during the delivery stay pending.
     const batch = wake.items.filter((item) => item.roomId === wake.items[0]!.roomId);
-    const ruleIds = [...new Set(batch.map((item) => item.ruleId))];
+    const ruleIds = [...new Set(batch.flatMap(itemRules))];
     // Way 2: the agent's wake-watch command ends with this wake; one that still waits needs a new one.
     const restartWatcher = wake.target.host === "antigravity" && wake.target.via === "terminal"
       && ruleIds.some((ruleId) => this.isArmed(ruleId));
