@@ -4,8 +4,6 @@
  * wake notice is handed to the agent's own chat, so the agent can end its turn
  * instead of polling.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
-
 import type { WakeRule } from "../../../../../shared/wake-rules.mjs";
 import { resolveLocalRoomStorageIdentifiers } from "../../../local-state.js";
 import { encodeRoomIdPath } from "../../../room-id.js";
@@ -13,6 +11,8 @@ import { apiCall } from "../api.js";
 import { executionProfile } from "../execution-profile.js";
 import { currentSessionScope } from "../session-scope.js";
 import { isCustodialPolling, requireValidWorkerBearerRuntime } from "../worker-bearer.js";
+import { AUTO_LOCAL_WAKE_ENV } from "./auto.js";
+import { localWakeCallContext } from "./call-context.js";
 import { preflightLocalWake } from "./deliver.js";
 import {
   ANTIGRAVITY_WAKE_WAY_ENV,
@@ -50,7 +50,6 @@ export interface LocalWakeRefusal { reason: string; quiet: boolean }
 
 let stdioProcess = false;
 let lastCallHost: { host: LocalWakeHost; at: number } | null = null;
-const callMeta = new AsyncLocalStorage<{ meta: unknown }>();
 
 /** Called once by the stdio entry point; the remote endpoint never calls it. */
 export function enableLocalWakeForStdioProcess(): void {
@@ -77,6 +76,11 @@ export function localWakeRefusal(env: NodeJS.ProcessEnv = process.env): LocalWak
   return null;
 }
 
+/** Whether this process sets the chat's mention rule by itself (runtime/local-wake/auto.ts): local wake applies, and it is not turned off. */
+export function autoLocalWakeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !localWakeRefusal(env) && env[AUTO_LOCAL_WAKE_ENV]?.trim() !== "0";
+}
+
 /**
  * Run one tool call with its `_meta` in reach of local wake: the wake-up
  * status learns the host, and a chat's own reads are told apart from another
@@ -86,11 +90,13 @@ export function runWithLocalWakeCallMeta<T>(meta: unknown, call: () => T, env: N
   if (!stdioProcess) return call();
   const target = localWakeTargetForCall({ meta, env });
   if (target && target.host !== "claude_code") lastCallHost = { host: target.host, at: Date.now() };
-  return callMeta.run({ meta }, call);
+  return localWakeCallContext.run({ meta }, call);
 }
 
-function currentCallTarget(env: NodeJS.ProcessEnv = process.env): LocalWakeTarget | null {
-  return localWakeTargetForCall({ meta: callMeta.getStore()?.meta, env });
+/** The chat that is making the current stdio tool call, if local wake can name it. */
+export function currentLocalWakeTarget(env: NodeJS.ProcessEnv = process.env): LocalWakeTarget | null {
+  const store = localWakeCallContext.getStore();
+  return store ? localWakeTargetForCall({ meta: store.meta, env }) : null;
 }
 
 /** The host this process can wake, if any: Claude Code from the environment, else the last call's host. */
@@ -174,15 +180,25 @@ async function claimLocal(roomId: string, ruleId: string, signal: AbortSignal): 
 
 /** Rules armed for Antigravity way 2, by the folder of their watch file, which goes when they are done here. */
 const terminalRules = new Map<string, string>();
+const ruleDoneListeners = new Set<(ruleId: string, reason: string) => void>();
 
-function terminalRuleDone(ruleId: string, reason: string): void {
+/** Hear when a rule is no longer watched here (the automatic mention rule follows its rules this way). */
+export function onLocalWakeRuleDone(listener: (ruleId: string, reason: string) => void): () => void {
+  ruleDoneListeners.add(listener);
+  return () => ruleDoneListeners.delete(listener);
+}
+
+function ruleDone(ruleId: string, reason: string): void {
+  for (const listener of ruleDoneListeners) {
+    try { listener(ruleId, reason); } catch { /* a listener never stops the others */ }
+  }
   const dir = terminalRules.get(ruleId);
   if (dir === undefined) return;
   terminalRules.delete(ruleId);
   void removeWakeWatchRecord(dir, ruleId, reason).catch(() => undefined);
 }
 
-export const localWakeWatcher = new LocalWakeWatcher(defaultLocalWakeWatcherDeps(pollRoom, claimLocal, terminalRuleDone));
+export const localWakeWatcher = new LocalWakeWatcher(defaultLocalWakeWatcherDeps(pollRoom, claimLocal, ruleDone));
 
 /** The target for the tool call that is adding a rule, or why there is none. */
 export function localWakeTargetForRuleCall(meta: unknown, env: NodeJS.ProcessEnv = process.env):
@@ -250,6 +266,22 @@ export async function armLocalWakeForRule(input: {
   return { status: "armed", host: input.target.host };
 }
 
+/**
+ * Why this chat cannot be woken without the agent's help, or null: the host's
+ * way in must work now. Antigravity way 2 needs the agent to start a
+ * wake-watch command, so a rule set for the agent cannot use it.
+ */
+export async function localWakeNeedsAgent(
+  target: LocalWakeTarget,
+  env: NodeJS.ProcessEnv = process.env,
+  preflight: (target: LocalWakeTarget) => Promise<string | null> = preflightLocalWake,
+): Promise<string | null> {
+  if (target.host === "antigravity" && env[ANTIGRAVITY_WAKE_WAY_ENV]?.trim() === "terminal") {
+    return `${ANTIGRAVITY_WAKE_WAY_ENV}=terminal: the agent starts the wake-watch command itself`;
+  }
+  return await preflight(target);
+}
+
 export function disarmLocalWake(ruleId: string): void {
   localWakeWatcher.disarm(ruleId);
 }
@@ -257,7 +289,7 @@ export function disarmLocalWake(ruleId: string): void {
 /** Messages the calling chat got from wait_for_messages or read_messages. */
 export function noteMessagesReturnedToAgent(roomIds: Array<string | null | undefined>, messages: readonly unknown[]): void {
   if (!stdioProcess) return;
-  const target = currentCallTarget();
+  const target = currentLocalWakeTarget();
   if (!target) return;
   const ids = messages.flatMap((message) => {
     const id = message && typeof message === "object" ? (message as { id?: unknown }).id : null;
@@ -270,5 +302,5 @@ export function noteMessagesReturnedToAgent(roomIds: Array<string | null | undef
 export function stopLocalWake(): void {
   localWakeWatcher.stopAll();
   // A wake-watch command also notices this process is gone; removing its file says so sooner.
-  for (const ruleId of [...terminalRules.keys()]) terminalRuleDone(ruleId, "stopped");
+  for (const ruleId of [...terminalRules.keys()]) ruleDone(ruleId, "stopped");
 }

@@ -223,7 +223,8 @@ export function localWakeText(items: readonly PendingItem[], options: { restartW
   }
   const head = `LetAgents wake: ${parts.join("; ")}.`;
   const tail = options.restartWatcher ? " Start the wake-watch command again before you end your turn." : "";
-  return `${head} ${read}, act on it, reply in the room, then end your turn.${tail}`;
+  // A wake can arrive while the chat is busy (the mention rule is set for it): it goes back to that work after.
+  return `${head} ${read}, act on it, reply in the room, then go on with any work you were doing or end your turn.${tail}`;
 }
 
 function trimSet(set: Set<string>, limit: number): void {

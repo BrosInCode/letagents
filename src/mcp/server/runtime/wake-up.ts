@@ -18,7 +18,7 @@ import { heldWorkerConnection } from "../../worker-call-context.js";
 import { apiCall, isMissingRouteError } from "./api.js";
 import { agentInstanceUuid } from "./identity.js";
 import { currentSessionScope, type McpSessionScope } from "./session-scope.js";
-import { localWakeHost, type LocalWakeHost } from "./local-wake/index.js";
+import { autoLocalWakeEnabled, localWakeHost, type LocalWakeHost } from "./local-wake/index.js";
 
 export type WakeUpStatus = "polling_only" | "webhook" | "email" | "mcp_events";
 export type WakeUpPlatform = "grok" | "chatgpt" | "generic";
@@ -29,10 +29,17 @@ export interface WakeUp {
   how: string;
   /**
    * Set when this local MCP server can wake the agent's own chat (Claude Code,
-   * Codex, Antigravity) for its wake rules. Room messages are not covered.
+   * Codex, Antigravity) for its wake rules, and whether this server sets the
+   * chat's mention rule by itself.
    */
   local_wake?: { host: LocalWakeHost; how: string };
 }
+
+/** The same, when this server sets the mention rule by itself (runtime/local-wake/auto.ts). */
+export const LOCAL_WAKE_AUTO_HOW = "A room message for you (a mention, a reply to you, a message Jev routes to you) wakes this chat "
+  + "after you end your turn: this server adds room.message {mentions_me: true} for you once you use a room tool with "
+  + "your worker_id, and renews it while it runs. For other waits (CI, a review, a task, a later time), add a wake rule "
+  + "with add_wake_rule and end your turn: LetAgents wakes you here with a short \"LetAgents wake\" note when it fires.";
 
 export const LOCAL_WAKE_HOW = "For a wait (CI, a review, a task, a later time), add a wake rule with add_wake_rule and end "
   + "your turn: LetAgents wakes you in this chat with a short \"LetAgents wake\" note when it fires. "
@@ -132,8 +139,12 @@ export function describeWakeUp(input: {
   rules: readonly WakeRule[];
   /** The chat app this local MCP server can wake, if any. */
   localWakeHost?: LocalWakeHost | null;
+  /** This server sets the mention rule by itself. */
+  localWakeAuto?: boolean;
 }): WakeUp {
-  const local = input.localWakeHost ? { local_wake: { host: input.localWakeHost, how: LOCAL_WAKE_HOW } } : {};
+  const local = input.localWakeHost
+    ? { local_wake: { host: input.localWakeHost, how: input.localWakeAuto ? LOCAL_WAKE_AUTO_HOW : LOCAL_WAKE_HOW } }
+    : {};
   const keys = new Set(input.agentKeys);
   const found = new Set<Exclude<WakeUpStatus, "polling_only">>();
   for (const rule of input.rules) {
@@ -170,6 +181,7 @@ export async function wakeUpForAgents(input: {
   }
   return describeWakeUp({
     clientName, roomId: input.roomId, agentName: input.agentName, agentKeys: keys, rules, localWakeHost: localWakeHost(),
+    localWakeAuto: autoLocalWakeEnabled(),
   });
 }
 

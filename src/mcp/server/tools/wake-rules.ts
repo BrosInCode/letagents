@@ -29,7 +29,8 @@ export const LOCAL_WAKE_ARMED_HOW = "End your turn now. When the rule fires, Let
 export const LOCAL_MESSAGES_ARMED_HOW = "End your turn when your work is done. When a room message is for you (a mention, a reply "
   + "to you, your thread, a notice for you, or a message Jev routes to you), LetAgents wakes you in this chat with a short \"LetAgents wake\" note; then read "
   + "the room with wait_for_messages. Messages you already read yourself do not wake you. The rule lasts 24 hours unless you set "
-  + "expires_at (at most 7 days); add it again to renew it, and again after this MCP server restarts.";
+  + "expires_at (at most 7 days); add it again to renew it. This server also adds and renews it by itself once you use a "
+  + "room tool with your worker_id, after a restart too.";
 
 /** Antigravity way 2: what an agent does with the wake-watch command. */
 export const LOCAL_WAKE_WATCHER_HOW = "Run `command` now as a background terminal command (do not wait for it to finish), then end "
@@ -82,6 +83,43 @@ function confirmRefusal(error: unknown): Record<string, unknown> | null {
   }
 }
 
+/**
+ * Add (or renew) a wake rule as one worker session, the way add_wake_rule
+ * does; the automatic mention rule (runtime/local-wake/auto.ts) uses it.
+ */
+export async function saveWakeRuleAsWorker(input: {
+  roomId: string;
+  agentSessionId: string;
+  rule: Record<string, unknown>;
+}): Promise<{ rule: WakeRule; created: boolean }> {
+  const { target, local } = await roomTarget(input.roomId);
+  if (local) throw new WakeRuleError(LOCAL_ROOM_NOTE);
+  const { identity, agentSession } = await resolveTaskToolIdentity(target, input.agentSessionId);
+  const saved = await roomScopedApiCall<{ rule: WakeRule; created: boolean }>({
+    room_id: target.roomId,
+    project_id: target.projectId,
+    room_path: roomPath(""),
+    project_path: roomPath(""),
+    options: { method: "POST", body: JSON.stringify({ rule: input.rule, ...taskActorPayload(identity, agentSession) }) },
+  });
+  if (!saved?.rule) throw new WakeRuleError("The server answered no rule.");
+  return saved;
+}
+
+/** Cancel one wake rule as one worker session, the way cancel_wake_rule does. */
+export async function cancelWakeRuleAsWorker(input: { roomId: string; agentSessionId: string; ruleId: string }): Promise<void> {
+  const { target, local } = await roomTarget(input.roomId);
+  if (local) return;
+  const { identity, agentSession } = await resolveTaskToolIdentity(target, input.agentSessionId);
+  await roomScopedApiCall<{ rule: WakeRule }>({
+    room_id: target.roomId,
+    project_id: target.projectId,
+    room_path: roomPath(`/${input.ruleId}/cancel`),
+    project_path: roomPath(`/${input.ruleId}/cancel`),
+    options: { method: "POST", body: JSON.stringify(taskActorPayload(identity, agentSession)) },
+  });
+}
+
 export function registerWakeRuleTools(server: McpServer): void {
   server.tool(
     "add_wake_rule",
@@ -94,6 +132,7 @@ export function registerWakeRuleTools(server: McpServer): void {
       + "github.pr_closed {pr | mine: true, merged_only?}; "
       + "room.message {mentions_me: true (default) | any: true, include_agents?} with exactly one of webhook {url, secret} or email {to}: for a hosted bot that cannot poll, LetAgents sends a signed HTTPS POST to url (public https, port 443) or an email to to (after that address confirms) when a room message is for you (with any: every top-level message but yours, and other agents' only with include_agents); it lasts 30 days (adding it again renews it), sends at most one delivery per 10 s and 20 an hour, stops when the sign-in that added it is revoked, and pauses after 5 failed deliveries in a row (add it again to resume). "
       + "In Claude Code, Codex or Antigravity with this npm MCP server, room.message {mentions_me: true} without webhook or email wakes this chat when a room message is for you, after you end your turn (local_wake in the answer says how); it lasts 24 hours unless you set expires_at (at most 7 days). "
+      + "This server adds that rule for you once you use a room tool with your worker_id, and renews it while it runs (LETAGENTS_LOCAL_WAKE_AUTO=0 turns that off). "
       + "`mine` means the branches and pull requests of tasks you are working on. Other rules expire after 24 hours unless you set expires_at (at most 7 days). "
       + "A rule on one pull request ends when it merges (or stays closed for 10 minutes), and a task rule ends when the task is done or cancelled; you are woken once to say your wait ended. "
       + "Adding the same rule twice returns the existing one. People see what you are waiting for and can cancel it.",

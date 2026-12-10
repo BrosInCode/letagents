@@ -3,11 +3,14 @@ import type { StoredAgentSessionState } from "./local-state/types.js";
 import { readLocalStateSnapshot, withLocalStateReadLock, type LocalStateSnapshot } from "./local-state/storage.js";
 import { isMcpWorkerId } from "../shared/mcp-worker.js";
 import { currentSessionScope } from "./server/runtime/session-scope.js";
+import { noteLocalWakeWorkerSession } from "./server/runtime/local-wake/call-context.js";
 
 const calls = new AsyncLocalStorage<StoredAgentSessionState>();
 const connections = new Map<string, StoredAgentSessionState>();
 
 export function withWorkerCall<T>(session: StoredAgentSessionState, callback: () => T): T {
+  // A stdio call that runs as this chat's own worker: local wake may set the chat's mention rule for it.
+  noteLocalWakeWorkerSession(session.session_id);
   return calls.run(session, callback);
 }
 
