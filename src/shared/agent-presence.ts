@@ -195,6 +195,41 @@ export function agentProcessGoneSoonAtMs(
   return at - observer.now_ms <= AGENT_PROCESS_GONE_ON_SAME_HOST_AFTER_MS ? at : null;
 }
 
+/**
+ * Whether the session shows, right now, that its process is there: it holds
+ * a delivery connection open, it holds a process connection the server has
+ * written to within the presence window, or it made a room call within that
+ * window after its process connection closed. The last is the agent refuting
+ * a connection that may have been refused or stalled, as in
+ * isAgentProcessGone.
+ *
+ * A session whose client never opened a process connection shows it is there
+ * only by its delivery connection. Its activity is no such sign: the chat
+ * that restarted made those calls too, a moment before it did.
+ */
+export function isAgentProcessPresent(session: AgentProcessEvidence, observer: AgentProcessObserver): boolean {
+  if (session.delivery_connected) return true;
+  const { processSeenMs, disconnectedMs, heardMs } = readEvidence(session);
+  if (processSeenMs === null) return false;
+  const recent = (ms: number) => observer.now_ms - ms <= ACTIVE_AGENT_PRESENCE_WINDOW_MS;
+  if (disconnectedMs === null || disconnectedMs < processSeenMs) return recent(processSeenMs);
+  return heardMs > disconnectedMs && recent(heardMs);
+}
+
+/**
+ * Whether a session whose credential the caller showed passes its name on
+ * now. The proof shows that the caller's machine had the session, not that
+ * the session's own process is done with it, so the name passes only when
+ * nothing shows that process is there. And, as in isAgentProcessGone, never
+ * from a live session that could not recover if it was wrong: a durable
+ * worker on an older client cannot start again once its session has ended.
+ */
+export function passesNameOnProof(session: AgentProcessEvidence, observer: AgentProcessObserver): boolean {
+  if (isAgentProcessPresent(session, observer)) return false;
+  if (session.ended_at) return true;
+  return Boolean(session.process_host_id) || !isMcpWorkerId(session.agent_instance_id);
+}
+
 export const ROOM_AGENT_DELIVERY_TRANSPORTS = [
   "long_poll",
   "sse",

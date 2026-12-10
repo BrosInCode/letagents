@@ -2,6 +2,7 @@ import type { Express } from "express";
 import {
   closeRoomAgentProcessConnection,
   getDurableRoomWorkerSessions,
+  getRoomAgentSessionIdsProvenBy,
   getRoomWorkerNameHolders,
   isEndedRoomAgentSessionCredential,
   openRoomAgentProcessConnection,
@@ -46,7 +47,9 @@ import { buildAgentActorLabel, parseAgentActorLabel } from "../../../../shared/a
 import { pickLocalCodename } from "../../../../shared/codenames.js";
 import { isMessageSenderWithinBounds } from "../../../../../shared/message-contracts.mjs";
 import {
+  AGENT_DELIVERY_LINGERS_MS,
   AGENT_PROCESS_CONNECTION_REFRESH_MS,
+  passesNameOnProof,
   normalizeAgentPresenceStatus,
   normalizeRoomAgentSessionKind,
 } from "../../../../shared/agent-presence.js";
@@ -71,7 +74,10 @@ import {
   agentDisplayNameKey,
   allocateAgentDisplayName,
   isNameHeldByAnotherAgent,
+  MAX_NAME_PROOFS,
   nameComesFreeAtMs,
+  parseNameProofs,
+  selectProvenNameHolders,
   selectReleasableNameHolders,
 } from "../../../rooms/agent-display-name-allocation.js";
 
@@ -183,6 +189,7 @@ export function registerAgentSessionRoutes(
       process_host_id,
       replace_agent_session_id,
       replace_agent_session_token,
+      name_proofs,
     } = req.body as {
       actor_key?: string;
       actor_label?: string;
@@ -198,6 +205,7 @@ export function registerAgentSessionRoutes(
       process_host_id?: unknown;
       replace_agent_session_id?: string | null;
       replace_agent_session_token?: string | null;
+      name_proofs?: unknown;
     };
 
     const actorKey = typeof actor_key === "string" ? actor_key.trim() : "";
@@ -256,6 +264,14 @@ export function registerAgentSessionRoutes(
         });
         return;
       }
+      const nameProofs = parseNameProofs(name_proofs);
+      if (!nameProofs) {
+        res.status(400).json({
+          error: `name_proofs must be a list of at most ${MAX_NAME_PROOFS} { session_id, session_token_sha256 } pairs.`,
+          code: "invalid_name_proof",
+        });
+        return;
+      }
       // Reduce a replayed, already-decorated label to its base ONLY from the
       // client's explicit trusted base signal (`requested_base_display_name`),
       // never from numeric shape or name history. Absent a valid signal the
@@ -290,23 +306,47 @@ export function registerAgentSessionRoutes(
           holders: holders.map((holder) => ({ ...holder, delivery_connected: connected.has(holder.session_id) })),
         };
       };
+      // Holders whose credential the caller showed: an agent that restarted
+      // without a durable handle proves this way that the name was its own.
+      const provenSessionIds = requestedSessionKind === "worker" && normalizedAgentInstanceId
+        ? await getRoomAgentSessionIdsProvenBy(project.id, nameProofs)
+        : new Set<string>();
+      const isProvenHolder = (holder: { session_id: string; owner_account_id?: string | null; supervisor_grant_id?: string | null }) =>
+        provenSessionIds.has(holder.session_id)
+        && holder.owner_account_id === req.sessionAccount!.account_id
+        && !holder.supervisor_grant_id;
       let room = await readRoom();
       // A process that restarts registers within seconds of the one it
       // replaces. If the name it asks for is held only by sessions whose
       // process is about to be taken for gone, wait for that moment, once,
       // instead of handing it another name that it would then keep.
       if (requestedSessionKind === "worker" && normalizedAgentInstanceId) {
+        const askedName = normalizedRequestedDisplayName || canonicalDisplayName;
+        const nowMs = Date.now();
         const comesFreeAt = nameComesFreeAtMs({
-          display_name: normalizedRequestedDisplayName || canonicalDisplayName,
+          display_name: askedName,
           owner_account_id: req.sessionAccount.account_id,
           agent_key: agent.canonical_key,
           agent_instance_id: normalizedAgentInstanceId,
           process_host_id: processHostId,
-          holders: room.holders,
-          now_ms: Date.now(),
+          // A proven holder that passes its name on now is not waited for.
+          holders: room.holders.filter((holder) => !(isProvenHolder(holder) && passesNameOnProof(holder, { now_ms: nowMs }))),
+          now_ms: nowMs,
         });
-        if (comesFreeAt !== null) {
-          await new Promise((resolve) => setTimeout(resolve, Math.max(0, comesFreeAt - Date.now()) + NAME_WAIT_MARGIN_MS));
+        // The one such sign that may be only the echo of a process that has
+        // just exited: its last request for messages is held open a few
+        // seconds after it closes.
+        const askedKey = agentDisplayNameKey(askedName);
+        const provenLingers = room.holders.some((holder) => isProvenHolder(holder)
+          && !holder.ended_at
+          && agentDisplayNameKey(holder.display_name) === askedKey
+          && holder.delivery_connected
+          && passesNameOnProof({ ...holder, delivery_connected: false }, { now_ms: nowMs }));
+        const waits = [comesFreeAt, provenLingers ? nowMs + AGENT_DELIVERY_LINGERS_MS : null]
+          .filter((at): at is number => at !== null);
+        if (waits.length > 0) {
+          const until = Math.max(...waits);
+          await new Promise((resolve) => setTimeout(resolve, Math.max(0, until - Date.now()) + NAME_WAIT_MARGIN_MS));
           room = await readRoom();
         }
       }
@@ -364,19 +404,34 @@ export function registerAgentSessionRoutes(
           && session.agent_key === agent.canonical_key)?.assigned_base_display_name?.trim()
         : null) || null;
       const ownerAccountId = req.sessionAccount.account_id;
+      const releaseNowMs = Date.now();
       const releasableHolders = requestedSessionKind === "worker" && normalizedAgentInstanceId
-        ? [...new Map([baseDisplayName, firstAsked ?? baseDisplayName].flatMap((displayName) =>
-            selectReleasableNameHolders({
+        ? [...new Map([baseDisplayName, firstAsked ?? baseDisplayName].flatMap((displayName) => [
+            ...selectReleasableNameHolders({
               display_name: displayName,
               owner_account_id: ownerAccountId,
               agent_key: agent.canonical_key,
               agent_instance_id: normalizedAgentInstanceId,
               process_host_id: processHostId,
               holders: workerNameHolders,
-              now_ms: Date.now(),
-            })).map((holder) => [holder.session_id, holder] as const)).values()]
+              now_ms: releaseNowMs,
+            }),
+            // A holder whose credential the caller showed, and that shows
+            // no sign of its process now.
+            ...selectProvenNameHolders({
+              display_name: displayName,
+              owner_account_id: ownerAccountId,
+              agent_key: agent.canonical_key,
+              agent_instance_id: normalizedAgentInstanceId,
+              proven_session_ids: provenSessionIds,
+              holders: workerNameHolders,
+              now_ms: releaseNowMs,
+            }),
+          ]).map((holder) => [holder.session_id, holder] as const)).values()]
         : [];
       const releasedSessionIds = new Set(releasableHolders.map((holder) => holder.session_id));
+      // The store checks each of these again under its row locks.
+      const releasingNameProofs = nameProofs.filter((proof) => releasedSessionIds.has(proof.session_id));
       const releasedAgentKeys = new Set(releasableHolders
         .filter((holder) => holder.agent_key !== agent.canonical_key)
         .map((holder) => holder.agent_key));
@@ -596,7 +651,7 @@ export function registerAgentSessionRoutes(
           }, replacementSessionId && replacementSessionToken ? {
             session_id: replacementSessionId,
             session_token: replacementSessionToken,
-          } : null, takeoverSessionIds);
+          } : null, takeoverSessionIds, releasingNameProofs);
           // The database fence invalidates credentials first. Only after that
           // commit succeeds, wake any already-authenticated long-poll/SSE
           // request for the stable session id before returning the successor

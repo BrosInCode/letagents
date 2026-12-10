@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import test from "node:test";
@@ -2929,6 +2930,159 @@ test("an older worker that could not start again is never taken over", takeoverT
   await endRoomAgentSession!({ room_id: h.room.id, session_id: old.session_id });
   await h.evidence.none(old.session_id, 11);
   assert.equal((await askFor()).display_name, "Atlas");
+});
+
+// ---------------------------------------------------------------------------
+// A name proof: the hash of the credential that a restarted chat's machine
+// saved for the session it had under the name.
+// ---------------------------------------------------------------------------
+const nameProof = (session: { session_id: string; session_token: string }) => ({
+  session_id: session.session_id,
+  session_token_sha256: createHash("sha256").update(session.session_token).digest("hex"),
+});
+
+test("a chat that restarted shows the session it had under its name, and has the name back at once", takeoverTest, async () => {
+  const h = await takeoverHarness();
+  const common = { display_name: "ValleyFox", requested_base_display_name: "ValleyFox" };
+  // An older client: it opens no process connection, and every MCP process
+  // it runs in is a new identity.
+  const old = (await h.register({ ...common, actor_key: await h.addIdentity("EmmyMay/timberriver"),
+    agent_instance_id: "process-1" })).session;
+  await h.evidence.none(old.session_id, 23);
+  const restartedKey = await h.addIdentity("EmmyMay/reefsunlit");
+  let instance = 1;
+  const ask = (proofs?: unknown) => {
+    instance += 1;
+    return h.register({ ...common, actor_key: restartedKey, agent_instance_id: `process-${instance}`,
+      ...(proofs === undefined ? {} : { name_proofs: proofs }) });
+  };
+
+  // Without a proof the room cannot tell it from another agent, and keeps
+  // the name for the silent session for an hour.
+  const unproven = await ask();
+  assert.equal(unproven.status, 201, JSON.stringify(unproven.session));
+  assert.notEqual(unproven.session.display_name, "ValleyFox");
+  // A proof that does not match proves nothing.
+  const wrong = await ask([{ session_id: old.session_id, session_token_sha256: "0".repeat(64) }]);
+  assert.notEqual(wrong.session.display_name, "ValleyFox");
+  assert.deepEqual(await h.stored(old.session_id), { display_name: "ValleyFox", ended: false });
+
+  const proven = await ask([nameProof(old)]);
+  assert.equal(proven.status, 201, JSON.stringify(proven.session));
+  assert.equal(proven.session.display_name, "ValleyFox");
+  assert.deepEqual(await h.stored(old.session_id), { display_name: "ValleyFox", ended: true });
+  assert.deepEqual(await h.liveNamed("ValleyFox"), [proven.session.session_id]);
+
+  // A malformed proof is refused outright, and a raw credential is not one.
+  for (const proofs of ["x", [{ session_id: old.session_id, session_token: old.session_token }]]) {
+    const malformed = await ask(proofs);
+    assert.equal(malformed.status, 400);
+    assert.equal(malformed.session.code, "invalid_name_proof");
+  }
+});
+
+test("a proof takes no name from a session that shows it is there, or that is not the caller's to take", takeoverTest, async () => {
+  const h = await takeoverHarness();
+  const common = { display_name: "ValleyFox", requested_base_display_name: "ValleyFox" };
+  const holderKey = await h.addIdentity("EmmyMay/timberriver");
+  const holder = (await h.register({ ...common, actor_key: holderKey, agent_instance_id: "process-1" })).session;
+  const askerKey = await h.addIdentity("EmmyMay/reefsunlit");
+  let asked = 0;
+  const refused = async (why: string) => {
+    asked += 1;
+    const other = await h.register({ ...common, actor_key: askerKey, agent_instance_id: `asker-${asked}`,
+      name_proofs: [nameProof(holder)] });
+    assert.equal(other.status, 201, JSON.stringify(other.session));
+    assert.notEqual(other.session.display_name, "ValleyFox", why);
+    assert.deepEqual(await h.stored(holder.session_id), { display_name: "ValleyFox", ended: false }, why);
+  };
+  const setColumn = async (assignment: string) => {
+    await pool!.query("ALTER TABLE room_agent_sessions DISABLE TRIGGER ALL");
+    try {
+      await pool!.query(`UPDATE room_agent_sessions SET ${assignment} WHERE session_id = $1`, [holder.session_id]);
+    } finally {
+      await pool!.query("ALTER TABLE room_agent_sessions ENABLE TRIGGER ALL");
+    }
+  };
+
+  // Silent and without evidence, but another owner's, or supervised.
+  await h.evidence.none(holder.session_id, 23);
+  await setColumn("owner_account_id = 'acct_someone_else'");
+  await refused("another owner's session");
+  await setColumn(`owner_account_id = '${ownerAccount.id}', supervisor_grant_id = 'grant_test'`);
+  await refused("a supervised session");
+  await setColumn("supervisor_grant_id = NULL");
+
+  // Another chat on the same machine: the machine had its credential too,
+  // but the chat is there.
+  await h.evidence.quiet(holder.session_id, 30);
+  await refused("an open process connection");
+  await h.evidence.heardAfter(holder.session_id, "closed", 300, 10);
+  await refused("a room call after its process connection closed");
+  // An older client waiting for messages. The room waits out the moment
+  // such a connection outlives a process that has just exited, then looks
+  // again.
+  await h.evidence.none(holder.session_id, 23);
+  await markRoomAgentDeliveryConnected!({
+    room_id: h.room.id, actor_label: holder.actor_label, agent_key: holderKey, agent_instance_id: "process-1",
+    agent_session_id: holder.session_id, session_kind: "worker", runtime: "claude-code",
+    display_name: "ValleyFox", owner_label: "EmmyMay", ide_label: "Agent", transport: "long_poll",
+    credential_fence: { kind: "session_token", token_hash: hashToken(holder.session_token) },
+  });
+  await refused("a delivery connection");
+});
+
+test("the store passes a name on a proof only when it checks the proof itself", takeoverTest, async () => {
+  const h = await takeoverHarness();
+  if (!createFencedRoomAgentSession) throw new Error("no db");
+  const holder = (await h.register({ actor_key: await h.addIdentity("EmmyMay/timberriver"), display_name: "ValleyFox",
+    requested_base_display_name: "ValleyFox", agent_instance_id: "process-1" })).session;
+  await h.evidence.none(holder.session_id, 23);
+  const takerKey = await h.addIdentity("EmmyMay/reefsunlit");
+  const take = (instance: string, proofs: Array<{ session_id: string; session_token_sha256: string }>) =>
+    createFencedRoomAgentSession({
+      room_id: h.room.id, session_kind: "worker", runtime: "claude-code", agent_key: takerKey, agent_instance_id: instance,
+      display_name: "ValleyFox", assigned_base_display_name: "ValleyFox",
+      actor_label: buildAgentActorLabel({ display_name: "ValleyFox", owner_label: "EmmyMay", ide_label: "Agent" }),
+      owner_account_id: ownerAccount.id, owner_label: "EmmyMay", ide_label: "Agent", process_host_id: "host_a",
+    }, null, [holder.session_id], proofs);
+  const conflict = (error: unknown) => (error as { code?: string }).code === "23505";
+
+  await assert.rejects(take("process-2", []), conflict);
+  await assert.rejects(take("process-3", [{ session_id: holder.session_id, session_token_sha256: "0".repeat(64) }]), conflict);
+  await assert.rejects(take("process-4", [{ ...nameProof(holder), session_id: "agent_session_elsewhere" }]), conflict);
+  assert.deepEqual(await h.stored(holder.session_id), { display_name: "ValleyFox", ended: false });
+  const taken = await take("process-5", [nameProof(holder)]);
+  assert.equal(taken.session.display_name, "ValleyFox");
+  assert.deepEqual(await h.stored(holder.session_id), { display_name: "ValleyFox", ended: true });
+});
+
+test("a proof passes on a disconnected worker's name, never one an older worker could not start again under", takeoverTest, async () => {
+  const h = await takeoverHarness();
+  const common = { display_name: "Atlas", requested_base_display_name: "Atlas" };
+  const one = h.worker("a");
+  const old = (await h.register({ ...common, actor_key: await h.addIdentity("EmmyMay/worker-one"),
+    agent_instance_id: one.id, connection_token: one.token })).session;
+  let asked = 0;
+  const askFor = async (proofs?: unknown) => {
+    asked += 1;
+    const other = h.worker("bcdef"[asked]!);
+    return (await h.register({ ...common, actor_key: await h.addIdentity(`EmmyMay/worker-other-${asked}`),
+      agent_instance_id: other.id, connection_token: other.token,
+      ...(proofs === undefined ? {} : { name_proofs: proofs }) })).session;
+  };
+
+  // Live on an older client, and silent: ending it would leave it unable to work.
+  await h.evidence.none(old.session_id, 61);
+  assert.notEqual((await askFor([nameProof(old)])).display_name, "Atlas");
+  assert.deepEqual(await h.stored(old.session_id), { display_name: "Atlas", ended: false });
+
+  // Disconnected, its name stays reserved for it a while; a chat that shows
+  // its credential is the one it was reserved for.
+  await endRoomAgentSession!({ room_id: h.room.id, session_id: old.session_id });
+  await h.evidence.none(old.session_id, 2);
+  assert.notEqual((await askFor()).display_name, "Atlas", "reserved");
+  assert.equal((await askFor([nameProof(old)])).display_name, "Atlas");
 });
 
 test("two workers under one name cannot both be there, whatever their labels", takeoverTest, async () => {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -49,7 +50,9 @@ async function harness() {
       const taken = namesUnique.value && [...sessions.values()].some((other) => other.agent_instance_id !== body.agent_instance_id
         && !ended.has(other.session_id) && other.display_name.toLowerCase() === String(body.display_name).toLowerCase());
       const displayName = prior?.display_name ?? (taken ? `Substitute${sessions.size + 1}` : body.display_name);
-      const session = { session_id: prior?.session_id ?? `session_${sessions.size + 1}`, session_token: body.connection_token,
+      // A registration without a durable handle is given its credential.
+      const session = { session_id: prior?.session_id ?? `session_${sessions.size + 1}`,
+        session_token: body.connection_token ?? `legacy-token-${sessions.size + 1}`,
         agent_key: body.actor_key, agent_instance_id: body.agent_instance_id, session_kind: "worker", room_id: url.pathname.split("/")[2],
         display_name: displayName, actor_label: `${displayName} | Owner | Agent`, owner_label: "Owner", ide_label: "Agent",
         runtime: body.runtime, created_at: prior?.created_at ?? now, updated_at: now, last_seen_at: now, ended_at: null };
@@ -173,12 +176,19 @@ test("a chat that lost its worker_id has it back by saying so, and is handed nob
     assert.equal(again.worker_id, first.worker_id);
     assert.equal(again.name_notice, undefined);
 
-    // A process that does not hold the worker has nothing to recover and
-    // nothing to tell: the name is the room's to decide.
+    // A process that does not hold the worker has nothing to recover: the
+    // name is the room's to decide. It shows the room the session this
+    // computer had under the name, and the room, which sees that session's
+    // process is there, keeps the name for it. The chat is told it was
+    // renamed, so it does not go on answering to a name that is not its own.
     const elsewhere = await h.openClient();
     const fresh = await h.call(elsewhere, "register_agent_session",
       { room_id: "room_shared", display_name: "Juniper", registration_key: "chat-d-key" });
-    assert.equal(fresh.name_notice, undefined);
+    assert.notEqual(fresh.agent_session.display_name, "Juniper");
+    assert.match(fresh.name_notice, /Mentions of @Juniper do not reach this chat/);
+    assert.doesNotMatch(fresh.name_notice, /recover_lost_worker/);
+    assert.ok(h.registrations.at(-1)!.name_proofs.some((proof: { session_id: string }) =>
+      proof.session_id === first.agent_session.session_id));
     const notHere = await h.attempt(elsewhere, "register_agent_session",
       { room_id: "room_shared", display_name: "Cedar", recover_lost_worker: true });
     assert.equal(notHere.failed, true);
@@ -187,6 +197,39 @@ test("a chat that lost its worker_id has it back by saying so, and is handed nob
     const gone = await h.attempt(client, "register_agent_session",
       { room_id: "room_shared", display_name: "Cedar", recover_lost_worker: true });
     assert.equal(gone.failed, true);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a chat whose MCP process restarted shows the room the session it had under its name", { timeout: 60_000 }, async () => {
+  const h = await harness();
+  try {
+    const before = await h.openClient();
+    const first = await h.call(before, "register_agent_session",
+      { room_id: "room_shared", display_name: "ValleyFox", registration_key: "chat-before-restart" });
+    assert.equal(first.agent_session.display_name, "ValleyFox");
+    // The first registration had nothing to show.
+    assert.equal(h.registrations.at(-1)!.name_proofs, undefined);
+    const token = h.state().agent_sessions[first.agent_session.session_id].session_token as string;
+    await before.close();
+
+    // The MCP process restarted and the chat lost its worker_id. Whether it
+    // registers as a new worker or without a handle at all, its MCP server
+    // shows the room the session it saved, as a hash of the credential.
+    const after = await h.openClient();
+    for (const args of [
+      { room_id: "room_shared", display_name: "ValleyFox", registration_key: "chat-after-restart" },
+      { room_id: "room_shared", display_name: "ValleyFox" },
+    ]) {
+      await h.call(after, "register_agent_session", args);
+      const body = h.registrations.at(-1)!;
+      assert.deepEqual(body.name_proofs, [{
+        session_id: first.agent_session.session_id,
+        session_token_sha256: createHash("sha256").update(token).digest("hex"),
+      }], JSON.stringify(args));
+      assert.equal(JSON.stringify(body).includes(token), false, "the credential itself is never sent");
+    }
   } finally {
     await h.close();
   }

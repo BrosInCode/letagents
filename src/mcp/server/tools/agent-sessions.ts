@@ -31,6 +31,7 @@ import { getProcessHostId } from "../runtime/identity/liveness.js";
 import { wakeUpForAgents } from "../runtime/wake-up.js";
 import { localWakeWorkerSessionLeaving } from "../runtime/local-wake/index.js";
 import { WORKSPACE_CAPTURE_INSTRUCTIONS } from './workspace.js';
+import { collectNameProofs, describeNameChange } from "../runtime/name-proofs.js";
 
 /**
  * `{ wake_up }` for the worker just registered: how the bot is woken when a
@@ -49,6 +50,12 @@ function describeAdoptedTaskLeases(leases: AdoptedTaskLease[] | undefined): { re
   return { resumed_work:
     `An earlier session of this agent held these leases, and this session holds them now: ${held}. `
     + "Carry on with that work, or release what is not yours to do." };
+}
+
+/** `{ name_notice }` when the room gave this chat another name than the one it asked for. */
+function nameNoticeField(asked: string | null | undefined, given: string): { name_notice?: string } {
+  const notice = describeNameChange({ asked, given });
+  return notice ? { name_notice: notice } : {};
 }
 
 export function registerAgentSessionTools(server: McpServer): void {
@@ -107,7 +114,7 @@ export function registerAgentSessionTools(server: McpServer): void {
             + `and lost its worker_id: call register_agent_session with recover_lost_worker true, this room_id and `
             + `display_name "${result.name_held_here}", then disconnect_agent_session for worker_id `
             + `"${result.worker.worker_id}".`,
-          } : {}),
+          } : nameNoticeField(result.worker.display_name, result.session.display_name)),
           ...describeAdoptedTaskLeases(result.adopted_task_leases),
           instruction: "Keep worker_id for this chat and pass it to room tools. After an MCP restart, reconnect with register_agent_session(worker_id, room_id). A separate chat needs its own registration_key. Credentials stay private to MCP.",
           ...(await isLocalRoomStorageEnabled(roomId) ? {} : await wakeUpFields(result.session)),
@@ -254,6 +261,17 @@ export function registerAgentSessionTools(server: McpServer): void {
             && Boolean(session.session_token)
           ) ?? null
         : null;
+      // The sessions this computer had under the name it asks for. After a
+      // restart this chat has a new identity, and these show the room that
+      // the name was its own.
+      const askedDisplayName = display_name?.trim() || null;
+      const nameProofs = requestedSessionKind === "worker" && askedDisplayName
+        ? collectNameProofs({
+          roomId: apiRoomId,
+          displayNames: [askedDisplayName, requestedBaseDisplayName],
+          excludeSessionIds: [replacementSession?.session_id],
+        })
+        : [];
       const created = await apiCallWhenFree<Record<string, unknown>>(
         `/rooms/${encodeRoomIdPath(apiRoomId)}/agent-sessions`,
         {
@@ -272,6 +290,7 @@ export function registerAgentSessionTools(server: McpServer): void {
             process_host_id: getProcessHostId(),
             replace_agent_session_id: replacementSession?.session_id ?? null,
             replace_agent_session_token: replacementSession?.session_token ?? null,
+            ...(nameProofs.length > 0 ? { name_proofs: nameProofs } : {}),
           }),
         }
       );
@@ -341,6 +360,7 @@ export function registerAgentSessionTools(server: McpServer): void {
                 success: true,
                 agent_session: toPublicAgentSession(session),
                 agent_session_id: session.session_id,
+                ...(session.session_kind === "worker" ? nameNoticeField(askedDisplayName, session.display_name) : {}),
                 ...describeAdoptedTaskLeases(readAdoptedTaskLeases(created.adopted_task_leases)),
                 use_agent_session_id: "Pass this exact agent_session_id to wait_for_messages, send_message, send_thread_message, post_status, and task tools for this specific worker. Do not rely on a shared current session.",
                 ...(session.session_kind === "worker" ? await wakeUpFields(session) : {}),
