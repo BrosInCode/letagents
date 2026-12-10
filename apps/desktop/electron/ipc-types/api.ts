@@ -116,6 +116,7 @@ import type {
   DesktopRoomLatestMessage,
   DesktopMessageInfo,
   DesktopMessageReceipt,
+  DesktopMessageRerouteResult,
   DesktopRoomMessage,
   DesktopRoomMessagesPage,
   DesktopRoomThreadInboxFilter,
@@ -274,6 +275,12 @@ export interface DesktopApi {
     getMessageInfo: (roomIdentifier: string, messageId: string) => Promise<DesktopMessageInfo | null>;
     /** Receipts for the signed-in person's own messages among `messageIds`; other messages are left out. */
     getMessageReceipts?: (roomIdentifier: string, messageIds: string[]) => Promise<DesktopMessageReceipt[]>;
+    /**
+     * Give one of the person's own messages to another agent, without sending
+     * it again. `replaces` are routing's picks the person no longer wants an
+     * answer from. Offered only for a receipt that carries `routing`.
+     */
+    rerouteMessage?: (roomIdentifier: string, messageId: string, agentKey: string, replaces: string[]) => Promise<DesktopMessageRerouteResult>;
     /** The reply an agent suggested for this person's composer, or null. */
     getSuggestedReply?: (roomIdentifier: string) => Promise<{ messageId: string; agentKey: string; from: string; text: string } | null>;
     getMessagesAfter?: (roomIdentifier: string, afterMessageId: string | null) => Promise<{ messages: DesktopRoomMessage[]; hasMore: boolean }>;

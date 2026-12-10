@@ -1,6 +1,7 @@
 import { agentScheduledRetry } from "../../domain/scheduled-retry";
 import { supervisedAgentInspectorRequest } from "../../domain/agent-inspector-identity";
 import { ownerAttribution as ownerAttributionLabel } from "../../components/desktop/content/room-activity/agentTarget";
+import { useReplacedAgentTurns } from "../../components/desktop/content/room-shell/useReplacedAgentTurns";
 import { desktopIpc } from "../../ipc/index.js";
 import { hostApprovalStopsTurn } from "../../components/desktop/content/room-chat/host-approval-presentation";
 import { hostApprovalIdentity, hostApprovalRoom, refreshHostApprovals } from "../../components/desktop/content/room-chat/host-approvals";
@@ -15,7 +16,8 @@ export function useRoomShellDeliveryActions(context: unknown) {
     roomDeliverySkipCoordinator, supervisorEntries,
   } = context as RoomShellContextOf<"inputs" | "useRoomShellState">;
   const app = context as RoomShellContextOf<
-      "useRoomShellInspectorActions"
+      "useRoomShellAgentProjections"
+    | "useRoomShellInspectorActions"
     | "useRoomShellInspectorRunActions"
     | "useRoomShellSupervisorActions"
   >;
@@ -152,8 +154,16 @@ export function useRoomShellDeliveryActions(context: unknown) {
     app.openAgentDetailRequest(supervisedAgentInspectorRequest(entry, { ownerAttribution: ownerAttributionLabel(entry.createdBy) }));
     void app.runAgentInspectorAction({ entryId, roomId: entry.roomId, kind: "stop_turn" });
   }
+
   return {
     retryRoomAgentDelivery, exactRoomDeliveryControlInput, restoreAgentConversation,
     skipRoomDelivery, stopAgentTurnForApproval, postAgentAnswerNow,
+    // stopReplacedAgents: "Ask instead" stops the replaced agents this app runs. The projections are read on use; they are filled later.
+    ...useReplacedAgentTurns({
+      roomIdentifier: () => props.room.identifier,
+      supervisorEntries: () => supervisorEntries.value,
+      projections: () => app.agentInspectorProjections.value,
+      stopTurn: (entryId, roomId) => void app.runAgentInspectorAction({ entryId, roomId, kind: "stop_turn" }),
+    }),
   };
 }

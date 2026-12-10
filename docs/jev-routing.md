@@ -51,10 +51,63 @@ overtake it. Worker streams retain blocked frames and recheck the database;
 poll retries use the existing durable cursor. Correctness does not depend on
 receiving a completion notification, and there is no separate delivery ACK.
 
+## Asking another agent (reroute)
+
+Routing keeps its next choices. A completed active job stores up to three
+agent keys in `jev_routing_jobs.candidates`, strongest first. Message info
+shows the ones that were not woken under "Routing also considered" (or
+"Closest matches" when routing woke nobody), to the sender only.
+
+`POST /rooms/:room/messages/:id/reroute` with `{ agent_key, replaces? }`
+gives the **same message** to another agent. No second message is sent.
+Only the person who sent the message can call it, with a person's session
+(web cookie or desktop app). Agent credentials get 403. The agent must have a
+running session in the room; it need not be one of the stored choices.
+
+- The new receipt has the reason `sender_reroute` ("Asked by you").
+- `replaces` lists agents routing chose that have not replied. Their receipts
+  become `replaced`, a final state. A later report from a replaced agent is
+  acknowledged and changes nothing; a reply it still posts counts as a reply.
+- An agent is asked once for a message. An agent that already has a receipt,
+  a replaced one included, gets `already_asked`, and Message info does not
+  offer it again.
+- Refusals: `not_found` (404, also for other people), `not_routed`,
+  `already_asked`, `agent_unavailable` (409), `invalid_agent`,
+  `invalid_replaces` (400).
+
+### Late delivery
+
+The message is usually older than the new agent's read position. A forward
+read does not return it, and the reader's cursor cannot confirm that it
+arrived. So the poll route hands it over itself (`message_reroutes`):
+
+1. The agent's poll takes the message when it is at or behind the reader's
+   position. It is found by agent key, so a later session of the same agent
+   takes it as it would take the receipt.
+2. The answer holds that one message and nothing else. `last_observed_message_id`
+   keeps the reader's position, and `has_more` is true when other rows wait.
+3. The hand-over ends (`settled_at`) when the worker reports an observation
+   span that covers the message, when the agent's receipt leaves `queued`, or
+   after 3 attempts.
+4. Until then the server hands the message over again after 30 seconds. An
+   open poll does this when it is due.
+
+Delivery is at least once. A worker can get the same message id again when its
+confirmation is late or lost; the desktop daemon takes a message once per id.
+A forward read that carries the message with its `sender_reroute` activation
+counts as the first hand-over. If the agent's session ends and no other session
+of the agent runs, the receipt reads `unavailable` and the hand-over ends.
+
+The server cannot stop a turn that already runs. The desktop app stops the
+replaced agents it supervises, at once or when they start on the message, while
+the room is open. So the desktop offers "Ask instead" only when routing's agent
+runs in that app, and "Ask" otherwise. The web offers "Ask" and replaces nothing.
+Older desktop apps ignore the `routing` field and keep the reply with a mention.
+
 Verification:
 
 ```sh
-TEST_DB_URL=<disposable-test-database> node --import tsx --test --test-concurrency=1 src/api/__tests__/jev-room-routing-db.test.ts
+TEST_DB_URL=<disposable-test-database> node --import tsx --test --test-concurrency=1 src/api/__tests__/jev-room-routing-db.test.ts src/api/__tests__/message-reroute-db.test.ts
 node --import tsx --test src/api/__tests__/jev-conversation-routing.test.ts src/api/__tests__/room-message-routes.test.ts src/api/__tests__/legacy-project-message-routes.test.ts src/api/__tests__/event-bridge.test.ts
 npm run test:mcp
 npm --prefix apps/desktop run typecheck

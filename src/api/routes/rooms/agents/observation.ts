@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { db } from "../../../db/client.js";
 import { messages, room_agent_observation_spans } from "../../../db/schema.js";
 import { parseScopedId } from "../../../db/utils.js";
+import { settleObservedRerouteDeliveries } from "../../../db/messages/reroute.js";
 import { queueMessageInfoInvalidation } from "../../../server/message-info-events.js";
 import { resolveParticipantRoom } from "../messages/helpers.js";
 import { requireWorkerRequestAgentIdentity } from "../../../request/agent-identity.js";
@@ -64,6 +65,16 @@ export function registerAgentObservationRoute(
     if (spanFirst > spanLast) {
       res.status(400).json({ error: "Observation span names messages that do not exist" });
       return;
+    }
+
+    // A rerouted message lies behind the reader's position, so its cursor
+    // cannot confirm that the message arrived. This report can.
+    if (identity.agent_key) {
+      await settleObservedRerouteDeliveries({
+        roomId: project.id, agentKey: identity.agent_key, agentSessionId, firstNumber: spanFirst, lastNumber: spanLast,
+      }).catch((error: unknown) => {
+        console.error(`[observation] failed to settle a reroute delivery for ${project.id}`, error);
+      });
     }
 
     const timestamp = new Date().toISOString();

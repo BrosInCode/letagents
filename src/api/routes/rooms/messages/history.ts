@@ -26,6 +26,12 @@ import {
 import { replyTurnHoldAgentKey, resolveMessageActivationIdentity } from "./activation-identity.js";
 import { isAppSession } from "../../../request/app-session.js";
 import { attachReceiptAuthorityActivations } from "./receipt-activation.js";
+import {
+  claimLateRerouteDeliveries,
+  recordRerouteHandOver,
+  releaseLateRerouteDeliveries,
+  SENDER_REROUTE_REASON,
+} from "../../../db/messages/reroute.js";
 import { resolveParticipantRoom } from "./helpers.js";
 import type { RoomMessageHandlerDeps, RoomMessageRouteDeps } from "./types.js";
 import { parsePositivePgIntegerScopedId } from "../../../../shared/scoped-ids.js";
@@ -437,10 +443,14 @@ export async function pollRoomMessages(input: {
     req,
     liveController.activationIdentity,
   );
+  const lateReroutes = deps.lateRerouteStore ?? DEFAULT_LATE_REROUTE_STORE;
+  let lateRecheck: ReturnType<typeof setTimeout> | null = null;
   async function cleanup() {
     if (timeout) {
       clearTimeout(timeout);
     }
+    if (lateRecheck) clearTimeout(lateRecheck);
+    lateRecheck = null;
     subscription?.close();
     subscription = null;
     req.off("close", onClientClose);
@@ -491,25 +501,27 @@ export async function pollRoomMessages(input: {
     return cursorNumber > highest ? { last_observed_message_id: after } : {};
   }
 
+  /** Answers the poll with this page. True when the page itself was written. */
   async function resolveRequestAsync(
     msgs: Message[],
     hasMore = false,
     options?: { includeTaskOwnerLeases?: boolean }
-  ) {
-    if (settled || resolving) return;
+  ): Promise<boolean> {
+    if (settled || resolving) return false;
     resolving = true;
     try {
       if (!(await liveController.check())) {
         await denyRequestAsync();
-        return;
+        return false;
       }
       const attached = await runPollOverlay(
         () => attachReceiptAuthorityActivations(projectId, liveController.activationIdentity, msgs, options),
       );
       if (!(await liveController.check())) {
         await denyRequestAsync();
-        return;
+        return false;
       }
+      await recordForwardRerouteHandOver(attached);
       settled = true;
       await cleanup();
       res.json(renderBody({
@@ -518,6 +530,7 @@ export async function pollRoomMessages(input: {
         has_more: hasMore,
         ...cursorFloor(attached),
       }));
+      return true;
     } catch (error) {
       console.error(`[${logLabel}] failed to resolve poll for ${projectId}`, error);
       if (!settled) {
@@ -527,9 +540,118 @@ export async function pollRoomMessages(input: {
       if (!res.headersSent) {
         res.status(500).json({ error: "Messages could not be fetched." });
       }
+      return false;
     } finally {
       resolving = false;
     }
+  }
+
+  /** The worker a rerouted message can be handed to. It is found by its agent key, so a later session of the agent is found too. */
+  function lateRerouteReader(): { agentKey: string; agentSessionId: string; cursorNumber: number } | null {
+    const identity = liveController.activationIdentity;
+    const cursorNumber = after ? parseScopedId(after, "msg") : null;
+    if (!cursorNumber || identity?.session_kind !== "worker" || !identity.agent_key || !identity.agent_session_id) return null;
+    return { agentKey: identity.agent_key, agentSessionId: identity.agent_session_id, cursorNumber };
+  }
+
+  /**
+   * A message a sender gave to this worker after it had read past it (see
+   * message_reroutes). No forward read returns it, so the poll that claims it
+   * carries it, alone: the response keeps the cursor (see cursorFloor), and
+   * the reader's next poll reads forward as usual. One message on a page:
+   * a reader that cuts a page by its own size limit cannot cut this one and
+   * so cannot resume behind its position. The receipt decides whose message
+   * it is, as for every delivery; what this session may not take, or does
+   * not take now, goes back.
+   */
+  async function claimLateReroute(): Promise<{ message: Message; moreDue: boolean } | null> {
+    const reader = lateRerouteReader();
+    if (!reader || settled) return null;
+    let numbers: number[] = [];
+    try {
+      const claim = await lateReroutes.claim({ roomId: projectId, ...reader });
+      numbers = claim.messageNumbers;
+      scheduleLateRecheck(claim.retryAfterMs);
+      if (numbers.length === 0) return null;
+      const found = (await Promise.all(numbers.map((number) => lateReroutes.load(projectId, `msg_${number}`))))
+        .filter((message): message is Message => message !== null);
+      const attached = await lateReroutes.activate(projectId, liveController.activationIdentity, found);
+      const mine = new Set(attached.filter((message) => activationReasonFor(message) !== null).map((message) => message.id));
+      const taken = found.find((message) => mine.has(message.id)) ?? null;
+      const back = numbers.filter((number) => `msg_${number}` !== taken?.id);
+      if (back.length > 0) await lateReroutes.release({ roomId: projectId, agentKey: reader.agentKey, messageNumbers: back });
+      return taken ? { message: taken, moreDue: mine.size > 1 } : null;
+    } catch (error) {
+      // The ordinary read must not fail with this one. An unread claim goes
+      // back, so a later poll hands the message over.
+      console.error(`[${logLabel}] failed to claim a late reroute delivery for ${projectId}`, error);
+      await lateReroutes.release({ roomId: projectId, agentKey: reader.agentKey, messageNumbers: numbers })
+        .catch(() => undefined);
+      return null;
+    }
+  }
+
+  /**
+   * Answers the poll with the late message. `moreAfter` tells the reader
+   * that rows wait after its cursor. A claim whose page was not written goes
+   * back for the next poll.
+   */
+  async function deliverLateRerouteAsync(
+    late: { message: Message; moreDue: boolean } | null,
+    moreAfter = false,
+  ): Promise<boolean> {
+    if (!late) return false;
+    let written = false;
+    try {
+      written = await resolveRequestAsync([late.message], moreAfter || late.moreDue, { includeTaskOwnerLeases: false });
+    } finally {
+      const reader = lateRerouteReader();
+      const number = parseScopedId(late.message.id, "msg");
+      if (!written && reader && number) {
+        await lateReroutes.release({ roomId: projectId, agentKey: reader.agentKey, messageNumbers: [number] })
+          .catch((error: unknown) => {
+            console.error(`[${logLabel}] failed to release a late reroute delivery for ${projectId}`, error);
+          });
+      }
+    }
+    return written;
+  }
+
+  /**
+   * A hand-over waits for its confirmation. If none comes (the page was lost
+   * on the way), this open poll hands the message over again when it is due,
+   * instead of leaving it to the end of a long poll.
+   */
+  function scheduleLateRecheck(retryAfterMs: number | null): void {
+    if (lateRecheck) clearTimeout(lateRecheck);
+    lateRecheck = null;
+    if (retryAfterMs === null || settled) return;
+    lateRecheck = setTimeout(() => {
+      lateRecheck = null;
+      void claimLateReroute().then((late) => deliverLateRerouteAsync(late)).catch((error: unknown) => {
+        console.error(`[${logLabel}] failed to repeat a late reroute delivery for ${projectId}`, error);
+      });
+    }, retryAfterMs + LATE_REROUTE_RECHECK_SLACK_MS);
+  }
+
+  /**
+   * A forward page carried a rerouted message with its activation: the person
+   * asked before this reader reached the message. Record that hand-over, so
+   * no late one follows it at once.
+   */
+  async function recordForwardRerouteHandOver(page: readonly Message[]): Promise<void> {
+    const reader = lateRerouteReader();
+    if (!reader) return;
+    const messageNumbers = page
+      .filter((message) => activationReasonFor(message) === SENDER_REROUTE_REASON)
+      .flatMap((message) => parseScopedId(message.id, "msg") ?? [])
+      .filter((number) => number > reader.cursorNumber);
+    if (messageNumbers.length === 0) return;
+    // Before the page is written: the worker's confirmation must find it.
+    await lateReroutes.handedOver({ roomId: projectId, agentKey: reader.agentKey, agentSessionId: reader.agentSessionId, messageNumbers })
+      .catch((error: unknown) => {
+        console.error(`[${logLabel}] failed to record a reroute hand-over for ${projectId}`, error);
+      });
   }
 
   async function resolveBrokerClosedRequestAsync() {
@@ -604,6 +726,7 @@ export async function pollRoomMessages(input: {
           || isMessageVisibleToCurrentWorker(hydrated)) attached.push(hydrated);
       }
       if (!(await liveController.check())) return void await denyRequestAsync();
+      await recordForwardRerouteHandOver(attached);
       settled = true;
       await cleanup();
       res.json(renderBody({
@@ -658,7 +781,14 @@ export async function pollRoomMessages(input: {
         // Answering with only this event before the backlog read settles
         // would move the caller's cursor past the backlog rows. Once the
         // read found nothing, the event alone is the next row.
-        if (liveController.activationIdentity?.session_kind === "worker") await refreshAfterCursor();
+        if (liveController.activationIdentity?.session_kind === "worker") {
+          // A routed update of a row this worker already passed is a sender's
+          // reroute. A forward read cannot return it.
+          const late = delivery.envelope.event.kind === "message_routed"
+            && isAtOrBeforeCursor(delivery.envelope.event.message.id, after)
+            ? await claimLateReroute() : null;
+          if (!(await deliverLateRerouteAsync(late))) await refreshAfterCursor();
+        }
         else if (backlogPhase) backlogEvents.push(delivery.envelope.event.message);
         else await resolveCanonicalEventAsync(delivery.envelope.event.message);
       }
@@ -698,15 +828,23 @@ export async function pollRoomMessages(input: {
   });
 
   try {
-    const existing = await (deps.getMessagesAfter ?? getMessagesAfter)(projectId, after, {
-      limit,
-      include_prompt_only: includePromptOnly,
-      account_id: accountId,
-      account_agent_routing: accountAgentRouting,
-      wait_for_routing: liveController.activationIdentity?.session_kind === "worker",
-      hold_agent_key: replyTurnHoldAgentKey(liveController.activationIdentity),
-    });
+    const [existing, lateRerouted] = await Promise.all([
+      (deps.getMessagesAfter ?? getMessagesAfter)(projectId, after, {
+        limit,
+        include_prompt_only: includePromptOnly,
+        account_id: accountId,
+        account_agent_routing: accountAgentRouting,
+        wait_for_routing: liveController.activationIdentity?.session_kind === "worker",
+        hold_agent_key: replyTurnHoldAgentKey(liveController.activationIdentity),
+      }),
+      claimLateReroute(),
+    ]);
     const page = existing.messages;
+    if (lateRerouted) {
+      backlogPhase = false;
+      await deliverLateRerouteAsync(lateRerouted, page.length > 0 || existing.has_more);
+      if (settled) return;
+    }
     if (!settled && page.length > 0) {
       backlogPhase = false;
       // The initial/backlog response is awaited so the route handler does
@@ -759,6 +897,36 @@ export async function pollRoomMessages(input: {
       );
     }
   }
+}
+
+/** The rerouted messages a worker has not been given yet; injectable for tests. */
+export interface LateRerouteStore {
+  claim: typeof claimLateRerouteDeliveries;
+  release: typeof releaseLateRerouteDeliveries;
+  handedOver: typeof recordRerouteHandOver;
+  load(roomId: string, messageId: string): Promise<Message | null>;
+  /** The receipt authority's decision for this reader, as every delivery gets it. */
+  activate(roomId: string, identity: LateRerouteIdentity, page: Message[]): Promise<Message[]>;
+}
+
+type LateRerouteIdentity = Parameters<typeof attachReceiptAuthorityActivations>[1];
+
+const DEFAULT_LATE_REROUTE_STORE: LateRerouteStore = {
+  claim: claimLateRerouteDeliveries,
+  release: releaseLateRerouteDeliveries,
+  handedOver: recordRerouteHandOver,
+  load: (roomId, messageId) => getMessageById(roomId, messageId),
+  activate: (roomId, identity, page) => attachReceiptAuthorityActivations(roomId, identity, page, { includeTaskOwnerLeases: false }),
+};
+
+/** A timer fires a little after the row is due, so the claim finds it due. */
+const LATE_REROUTE_RECHECK_SLACK_MS = 250;
+
+/** The reason this worker is asked to answer the message, or null when it is not asked. */
+function activationReasonFor(message: unknown): string | null {
+  const current = (message as { activation?: { for_current_agent?: { decision?: string; reason?: string } } })
+    .activation?.for_current_agent;
+  return current?.decision === "activate" ? current.reason ?? "" : null;
 }
 
 function isAtOrBeforeCursor(messageId: string, after: string | undefined): boolean {

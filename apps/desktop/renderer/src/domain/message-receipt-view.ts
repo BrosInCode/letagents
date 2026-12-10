@@ -37,6 +37,7 @@ export function receiptRowLabel(state: string): string {
     case "blocked": return "Needs attention";
     case "unavailable": return "Unavailable";
     case "cancelled": return "Cancelled";
+    case "replaced": return "Replaced";
     default: return "Ended";
   }
 }
@@ -52,8 +53,12 @@ export interface ReceiptSummary {
   title: string;
 }
 
+/** The sender gave the message to another agent before this one replied. */
+export const REPLACED_STATE = "replaced";
+
 export function summarizeReceipt(receipt: Pick<DesktopMessageReceipt, "agents" | "noWake">): ReceiptSummary {
-  const agents = receipt.agents;
+  // An agent the sender replaced no longer counts: the mark follows the agent that has the message now.
+  const agents = receipt.agents.filter((agent) => agent.state !== REPLACED_STATE);
   const total = agents.length;
   const kinds = agents.map((agent) => receiptRowKind(agent.state));
   const replied = kinds.filter((kind) => kind === "replied").length;
@@ -126,7 +131,7 @@ export function receiptRowDetail(agent: ReceiptAgent, sentAt: string, now: numbe
   if (agent.activationReasonLabel) parts.push(agent.activationReasonLabel);
   const kind = receiptRowKind(agent.state);
   if (kind === "replied" && agent.finishedAt) {
-    const took = secondsBetween(sentAt, agent.finishedAt);
+    const took = secondsBetween(agent.askedAt || sentAt, agent.finishedAt);
     if (took !== null) parts.push(`in ${formatDuration(took)}`);
   } else if (kind === "working" || kind === "waiting") {
     const elapsed = secondsBetween(agent.askedAt, now);
@@ -143,7 +148,8 @@ export function readersLabel(receipt: Pick<DesktopMessageReceipt, "readers" | "n
   return receipt.notRead ? `Read by ${read} of ${read + receipt.notRead.length}` : `Read by ${read}`;
 }
 
-/** Your own agents first, then everyone's by the time they were asked. */
+/** Your own agents first, then everyone's by the time they were asked; a replaced agent goes last. */
 export function orderReceiptAgents(agents: readonly ReceiptAgent[]): ReceiptAgent[] {
-  return [...agents].sort((a, b) => Number(b.mine) - Number(a.mine) || a.askedAt.localeCompare(b.askedAt));
+  const replaced = (agent: ReceiptAgent) => Number(agent.state === REPLACED_STATE);
+  return [...agents].sort((a, b) => replaced(a) - replaced(b) || Number(b.mine) - Number(a.mine) || a.askedAt.localeCompare(b.askedAt));
 }

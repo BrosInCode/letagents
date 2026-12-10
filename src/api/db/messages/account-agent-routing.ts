@@ -194,6 +194,8 @@ export async function getHumanThreadRootRecipientOwners(
       LEFT JOIN ${message_agent_receipts} AS receipt
         ON receipt.message_room_id = root.room_id AND receipt.message_number = root.number
           AND receipt.room_id = root.room_id
+          -- The sender gave the message to another agent.
+          AND receipt.receipt_state <> 'replaced'
           AND receipt.agent_key IN (
             SELECT value FROM jsonb_array_elements_text(${JSON.stringify(currentAgentKeys)}::jsonb)
           )
@@ -256,6 +258,9 @@ export async function getRecentHumanConversationRecipient(
           AND captured.session_kind = 'worker'
         LEFT JOIN recent AS answer ON answer.number = receipt.reply_message_number
        WHERE receipt.message_room_id = ${roomId}
+         -- The sender gave that message to another agent: the conversation
+         -- continues with the agent they chose, not the one routing chose.
+         AND receipt.receipt_state <> 'replaced'
     )
     SELECT COUNT(*)::integer AS recipient_count,
            MIN(agent_key) AS agent_key, MIN(owner_account_id) AS owner_account_id,
@@ -487,6 +492,7 @@ export async function getMessageAccountAgentRoutings(
        ) AS captured
        WHERE receipt.message_room_id = ${roomId}
          AND receipt.message_number = ANY(${sql.param(snapshotNumbers)}::int[])
+         AND receipt.receipt_state <> 'replaced'
          AND captured.room_id = receipt.room_id
          AND captured.agent_key = receipt.agent_key
          AND captured.session_kind = 'worker'

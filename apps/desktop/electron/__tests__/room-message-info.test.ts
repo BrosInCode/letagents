@@ -99,6 +99,24 @@ test("receipt payloads map to the sender's projection and drop malformed rows", 
   assert.deepEqual(mapped[1]!.noWake, { reason: "recent_agent_left", agentCount: 3, recentAgent: "Mossbank" });
 });
 
+test("routing's shortlist maps only when the server sent it, and drops malformed keys", async () => {
+  const { mapDesktopMessageReceiptsPayload } = await import("../main/rooms/messages.js");
+  const base = { sent_at: "2026-11-08T10:00:00.000Z", agents: [], readers: [], not_read: null, no_wake: { reason: "unknown" } };
+  const mapped = mapDesktopMessageReceiptsPayload({
+    receipts: [
+      { ...base, message_id: "msg_1", routing: { candidate_agent_keys: ["a/one", 4, "", "a/two"] } },
+      { ...base, message_id: "msg_2", routing: { candidate_agent_keys: "a/one" } },
+      { ...base, message_id: "msg_3", routing: null },
+      { ...base, message_id: "msg_4" },
+    ],
+  });
+  assert.deepEqual(mapped[0]!.routing, { candidateAgentKeys: ["a/one", "a/two"] });
+  assert.deepEqual(mapped[1]!.routing, { candidateAgentKeys: [] }, "routing judged the message, with no shortlist to show");
+  // No `routing` means the server takes no reroute: the popover keeps the reply with a mention.
+  assert.equal("routing" in mapped[2]!, false);
+  assert.equal("routing" in mapped[3]!, false);
+});
+
 test("an unknown or malformed no-wake reason still says nobody was woken", async () => {
   const { mapDesktopMessageNoWake } = await import("../main/rooms/messages.js");
   assert.equal(mapDesktopMessageNoWake(null), null);

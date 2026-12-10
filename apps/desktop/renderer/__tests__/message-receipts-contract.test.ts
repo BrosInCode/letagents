@@ -38,6 +38,25 @@ test("Ask is a reply to your own message that mentions one agent", () => {
   assert.match(popover, /participant\.kind === "agent" && participant\.agentKey && !participant\.hiddenAt/);
 });
 
+test("Ask on a routed message gives the same message to the agent: no second message is sent", () => {
+  const shell = source("../src/components/desktop/content/DesktopRoomShell.vue");
+  const delivery = source("../src/composables/room-shell/useRoomShellDelivery.ts");
+  assert.match(chatView, /<RoomMessageReceiptPopover[\s\S]{0,500}?@reroute="rerouteFromReceipt"/);
+  const reroute = chatView.slice(chatView.indexOf("async function rerouteFromReceipt"), chatView.indexOf("interface ModelRecovery"));
+  assert.match(reroute, /await reroute\(room, messageId, target\.agentKey, replaces\)/);
+  assert.doesNotMatch(reroute, /send-message/, "a reroute never sends a message");
+  assert.match(reroute, /if \(!result\.ok\) \{\s*pushActionToast\(result\.message, "error"/, "a refusal says why");
+  assert.match(reroute, /invalidateRoomMessageReceipts\(room\);\s*if \(result\.replacedAgentKeys\.length\) emit\("stop-replaced-agents", messageId, result\.replacedAgentKeys\);/);
+  // The popover offers the reroute only on a receipt that routing judged, and keeps the reply with a mention otherwise.
+  assert.match(popover, /<template v-if="receipt\.routing">/);
+  // "Ask instead" names only agents this app can stop; an agent that runs elsewhere keeps the message.
+  assert.match(popover, /const replaceable = computed\(\(\) => agents\.value\.filter\(\(agent\) => agent\.activationReason === ROUTED_REASON\s*&& \["working", "waiting"\]\.includes\(receiptRowKind\(agent\.state\)\) && mySupervisedKeys\.value\.has\(agent\.agentKey\)\)\);/);
+  assert.match(popover, /const askWord = computed\(\(\) => replaceable\.value\.length \? "Ask instead" : "Ask"\);/);
+  // The server cannot stop a turn: the app that runs the replaced agent does.
+  assert.match(shell, /@stop-replaced-agents="stopReplacedAgents"/);
+  assert.match(delivery, /\.\.\.useReplacedAgentTurns\(\{[\s\S]*?stopTurn: \(entryId, roomId\) => void app\.runAgentInspectorAction\(\{ entryId, roomId, kind: "stop_turn" \}\),\s*\}\),/);
+});
+
 test("receipts load in batches, refresh on the live Message info event, and reset per room", () => {
   assert.match(store, /const BATCH_LIMIT = 100;/);
   assert.match(store, /getMessageReceipts!\(room, ids\)/);
