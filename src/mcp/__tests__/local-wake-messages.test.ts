@@ -125,7 +125,7 @@ test("a local room.message rule claims after a poll and wakes its chat after the
   await room.clock.advance(LOCAL_WAKE_GRACE_MS);
   assert.equal(room.delivered.length, 1);
   assert.equal(room.delivered[0]!.text, "LetAgents wake: a message for you is in room r1 (message msg_9). "
-    + "Read it with wait_for_messages (room_id r1, after_message_id msg_8), act on it, reply in the room, then end your turn.");
+    + "Read it with wait_for_messages (room_id r1, after_message_id msg_8), act on it, reply in the room, then go on with any work you were doing or end your turn.");
   assert.deepEqual(room.delivered[0]!.ruleIds, ["wake_m1"]);
   assert.deepEqual(room.watcher.armedRuleIds(), ["wake_m1"], "a messages rule keeps watching");
   room.watcher.stopAll();

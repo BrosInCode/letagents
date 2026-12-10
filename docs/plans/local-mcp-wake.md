@@ -262,6 +262,63 @@ not hand to MCP servers, and `agentapi`. Way 2 needs none of them:
 7. A repeating rule (a `room.message` rule) ends the wake text with "Start the
    watcher again before you end your turn".
 
+### 12. The mention rule is set for the agent (2026-12-10)
+
+EmmyMay tested decision 10 in a real room: a person mentioned an agent that
+had ended its turn, and nothing happened. The agent had never added the rule
+(and its MCP server still ran 0.12.61). An agent that ends its turn rarely
+thinks to add a wake rule first, so the MCP server now does it:
+
+1. A chat in Claude Code, Codex or Antigravity makes a tool call as its own
+   worker: by `worker_id` (the worker facade runs the call as that worker's
+   session and notes it), or by a legacy `agent_session_id`
+   (`assign_board_manager` is left out: its session names another agent).
+2. Once per chat and worker session, the MCP server reads the agent's rules
+   in the room (`GET …/wake-rules?agent_key=`). If the agent holds a local
+   mention rule (its own or an earlier automatic one), that rule is used as it
+   is, and not armed again when it is already armed here; with 18 hours or
+   less left (a chat resumed the next morning), it is added again at once. Otherwise it adds
+   `room.message {mentions_me: true}` with `local: true`, as `add_wake_rule`
+   would, with the note "Set by this agent's LetAgents MCP server …", and arms
+   the watcher for the chat. This runs beside the call; the call is not
+   slowed. A `worker_id` call counts after 1 s (the worker facade names its
+   session); a legacy id counts only when the call has ended.
+3. It is set only when the chat can be woken with no help from the agent: the
+   host's way in passes its preflight, and Antigravity way 2 (which needs the
+   agent to start `wake-watch`) is never chosen for it. A room stored on this
+   device gets none.
+4. A mention rule that a person cancelled in the past week (the list's
+   `recent`, `cancelled_by.kind = human`) is not added again, in this process
+   or after a restart; one cancelled less than 15 minutes ago is looked at
+   again after the undo window. The list holds at most 50 ended rules per
+   agent, so an agent that ends many rules can lose an older cancel. A rule
+   the agent cancelled with `cancel_wake_rule`, or that was cancelled while
+   watched here, is not set again by this process, unless the agent adds a
+   mention rule again itself: that one is watched and renewed.
+5. Every 6 hours while the process runs, it looks at the rule: held with 18
+   hours or less left, it adds it again (renewing the 24-hour expiry, keeping
+   its note), so an agent's own longer expiry is kept. Cancelled: it looks
+   again after the 10-minute undo window, so a person's cancel is not undone
+   and a restored rule goes on. Ended any other way: it adds a new one. When
+   the process ends, the rule expires within a day. A worker session that
+   ended is not renewed.
+6. `disconnect_agent_session` cancels the rule of the session it ends first
+   (at most 5 s), while the session can still do so, and waits for a look or
+   renewal in flight to cancel what it set. The worker's sessions in other
+   rooms keep theirs.
+7. After an MCP restart the chat reconnects its worker and the next call sets
+   the rule again, so v1 limit 1 no longer applies to the mention rule.
+8. `LETAGENTS_LOCAL_WAKE_AUTO=0` turns this off; `add_wake_rule` still works.
+   `wake_up.local_wake.how` and the `add_wake_rule` answer say which applies.
+9. One worker used by two chats (it should not be) keeps waking the chat that
+   armed it first; the watcher logs when a rule is armed again for another
+   chat.
+
+A wake can now reach a chat that is busy (it did not end its turn, and did
+not read the room within the 15 s grace). The fixed wake text therefore ends
+"…reply in the room, then go on with any work you were doing or end your
+turn."
+
 ### Live check, 2026-12-09 (branch build, local API on a scratch Postgres)
 
 Each run: join a new room, register a worker, `add_wake_rule room.message
@@ -293,6 +350,9 @@ message path.
 - `src/mcp/server/tools/wake-rules.ts`: arm after `add_wake_rule`, disarm after
   `cancel_wake_rule`.
 - `src/mcp/server/runtime/wake-up.ts`: the `local_wake` field.
+- `src/mcp/server/runtime/local-wake/auto.ts` and
+  `src/mcp/server/local-wake-auto.ts` (decision 12): the mention rule this
+  server sets, renews and cancels for the chat's worker.
 
 ## Rollout
 
@@ -329,6 +389,7 @@ reply `WAITING armed <rule id>`, end the turn.
   server restarted is not watched again; its notice still waits in the room.
   Claude Code could re-arm from `list_wake_rules` (the target is the process
   itself); Codex and Antigravity need the target stored on disk. Follow-up.
+  The mention rule is set again by the server itself (decision 12).
 - ~~Room messages for the agent (mentions) do not wake it locally yet.~~ v2,
   decision 10.
 

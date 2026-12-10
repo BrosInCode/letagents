@@ -223,7 +223,8 @@ export function localWakeText(items: readonly PendingItem[], options: { restartW
   }
   const head = `LetAgents wake: ${parts.join("; ")}.`;
   const tail = options.restartWatcher ? " Start the wake-watch command again before you end your turn." : "";
-  return `${head} ${read}, act on it, reply in the room, then end your turn.${tail}`;
+  // A wake can arrive while the chat is busy (the mention rule is set for it): it goes back to that work after.
+  return `${head} ${read}, act on it, reply in the room, then go on with any work you were doing or end your turn.${tail}`;
 }
 
 function trimSet(set: Set<string>, limit: number): void {
@@ -271,6 +272,9 @@ export class LocalWakeWatcher {
     else {
       // Added again: the server renewed it (a later expiry), and the call may come from another way in.
       armed.expiresAt = input.expiresAt ?? null;
+      if (localWakeTargetKey(armed.target) !== localWakeTargetKey(input.target)) {
+        this.deps.log(`${input.ruleId} now wakes another chat (${input.target.host}): the same worker is used there`);
+      }
       armed.target = input.target;
       armed.repeat = input.repeat;
       delete armed.cancelledSeenAt;

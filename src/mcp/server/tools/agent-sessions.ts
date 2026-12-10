@@ -29,6 +29,7 @@ import { holdProcessConnection, releaseProcessConnection } from "../runtime/proc
 import { apiCallWhenFree } from "../runtime/api.js";
 import { getProcessHostId } from "../runtime/identity/liveness.js";
 import { wakeUpForAgents } from "../runtime/wake-up.js";
+import { localWakeWorkerSessionLeaving } from "../runtime/local-wake/index.js";
 import { WORKSPACE_CAPTURE_INSTRUCTIONS } from './workspace.js';
 
 /**
@@ -465,6 +466,8 @@ export function registerAgentSessionTools(server: McpServer): void {
         };
       }
 
+      // The mention rule this server set for the worker goes first, while the session can still cancel it.
+      await localWakeWorkerSessionLeaving(targetSessionId);
       const { cloudRoomId } = await resolveLocalRoomStorageIdentifiers(targetRoomId);
       const apiRoomId = cloudRoomId || targetRoomId;
       const result = await apiCall<Record<string, unknown>>(

@@ -17,7 +17,7 @@ delete process.env.LETAGENTS_EXECUTION_PROFILE;
 delete process.env.LETAGENTS_LOCAL_WAKE;
 
 const runtime = await import("../server/runtime/local-wake/index.js");
-const { describeWakeUp, LOCAL_WAKE_HOW } = await import("../server/runtime/wake-up.js");
+const { describeWakeUp, LOCAL_WAKE_AUTO_HOW, LOCAL_WAKE_HOW } = await import("../server/runtime/wake-up.js");
 const { localWakeTargetKey } = await import("../server/runtime/local-wake/host.js");
 
 test.after(() => {
@@ -134,4 +134,18 @@ test("wake_up names local wake for waits, and how room messages wake this chat t
   assert.match(LOCAL_WAKE_HOW, /room\.message \{mentions_me: true\} with no webhook or email/);
   assert.match(LOCAL_WAKE_HOW, /Without it, room messages need the way above/);
   assert.equal(describeWakeUp({ clientName: "codex", roomId: "r1", agentName: "Ada", agentKeys: ["k"], rules: [] }).local_wake, undefined);
+  // When this server sets the mention rule by itself, the agent is told so.
+  const auto = describeWakeUp({ clientName: "codex", roomId: "r1", agentName: "Ada", agentKeys: ["k"], rules: [], localWakeHost: "codex", localWakeAuto: true });
+  assert.deepEqual(auto.local_wake, { host: "codex", how: LOCAL_WAKE_AUTO_HOW });
+  assert.match(LOCAL_WAKE_AUTO_HOW, /this server adds room\.message \{mentions_me: true\} for you once you use a room tool with your worker_id/);
+});
+
+test("the mention rule is set by this server unless turned off or local wake does not apply", () => {
+  runtime.enableLocalWakeForStdioProcess();
+  assert.equal(runtime.autoLocalWakeEnabled({}), true);
+  assert.equal(runtime.autoLocalWakeEnabled({ LETAGENTS_LOCAL_WAKE_AUTO: "0" }), false);
+  assert.equal(runtime.autoLocalWakeEnabled({ LETAGENTS_LOCAL_WAKE: "0" }), false);
+  assert.equal(runtime.autoLocalWakeEnabled({ LETAGENTS_EXECUTION_PROFILE: "supervised_room_turn", LETAGENTS_SUPERVISED_BOUNDED_TURNS: "1" }), false);
+  runtime.resetLocalWakeForTests();
+  assert.equal(runtime.autoLocalWakeEnabled({}), false);
 });
