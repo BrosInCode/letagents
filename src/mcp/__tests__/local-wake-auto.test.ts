@@ -492,6 +492,21 @@ test("cancel_wake_rule during the look is not undone by it", async () => {
   assert.deepEqual(late.calls.cancel.map((cancel) => cancel.ruleId), ["wake_r1"]);
 });
 
+test("an agent cancel that lands before the look renews its held rule leaves no new rule on the server", async () => {
+  const h = harness();
+  h.rules.push({ id: "wake_own", session: "sess_1", status: "active", note: null, expiresAt: h.now() + 10 * HOUR });
+  const plainSave = (h.auto as unknown as { deps: AutoLocalWakeDeps }).deps.save;
+  (h.auto as unknown as { deps: AutoLocalWakeDeps }).deps.save = async (input) => {
+    // cancel_wake_rule reaches the server after the list and before the save: the save adds a new rule.
+    h.rules[0]!.status = "cancelled";
+    h.auto.agentCancelled(CLAUDE, "sess_1", { id: "wake_own", event: "room.message", arguments: { mentions_me: true }, delivery: { kind: "local" } } as never);
+    return plainSave(input);
+  };
+  await h.auto.noteCall(CLAUDE, "sess_1");
+  assert.equal(h.calls.arm.length, 0);
+  assert.deepEqual(h.calls.cancel.map((cancel) => cancel.ruleId), ["wake_r1"]);
+});
+
 test("a person's cancel within the undo window is looked at again after it; a restored rule is then used", async () => {
   const h = harness();
   h.rules.push({ id: "wake_old", session: "sess_1", status: "cancelled", note: null, expiresAt: h.now() + 10 * HOUR,

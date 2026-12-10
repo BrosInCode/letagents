@@ -159,7 +159,12 @@ export class AutoLocalWake {
       let savedHere = false;
       if (rule) {
         // The agent's own (or an earlier automatic) rule: kept as it is, renewed now only when it nears its end.
-        if (nearEnd(rule, this.deps.now())) rule = await this.deps.save({ roomId, sessionId, note: rule.note ?? AUTO_LOCAL_WAKE_NOTE });
+        if (nearEnd(rule, this.deps.now())) {
+          const heldId = rule.id;
+          rule = await this.deps.save({ roomId, sessionId, note: rule.note ?? AUTO_LOCAL_WAKE_NOTE });
+          // Cancelled just before the save: the server added a new rule, which is this look's own.
+          savedHere = rule.id !== heldId;
+        }
       } else {
         const personCancel = page.recent.find((recent) => isLocalMentionRule(recent)
           && recent.status === "cancelled" && recent.cancelled_by?.kind === "human");
