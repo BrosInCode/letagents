@@ -15,7 +15,9 @@ import { jsonToolResponse, taskToolError } from "./tasks/response.js";
 import { roomAccessToolResponse } from "../runtime/room-access.js";
 import {
   armLocalWakeForRule,
+  autoLocalWakeEnabled,
   disarmLocalWake,
+  localWakeAgentCancelledRule,
   latestRoomMessageId,
   localWakeTargetForRuleCall,
   type LocalWakeAnswer,
@@ -29,8 +31,13 @@ export const LOCAL_WAKE_ARMED_HOW = "End your turn now. When the rule fires, Let
 export const LOCAL_MESSAGES_ARMED_HOW = "End your turn when your work is done. When a room message is for you (a mention, a reply "
   + "to you, your thread, a notice for you, or a message Jev routes to you), LetAgents wakes you in this chat with a short \"LetAgents wake\" note; then read "
   + "the room with wait_for_messages. Messages you already read yourself do not wake you. The rule lasts 24 hours unless you set "
-  + "expires_at (at most 7 days); add it again to renew it. This server also adds and renews it by itself once you use a "
-  + "room tool with your worker_id, after a restart too.";
+  + "expires_at (at most 7 days); add it again to renew it, and again after this MCP server restarts.";
+
+/** The same, when this server sets the mention rule by itself (runtime/local-wake/auto.ts). */
+export const LOCAL_MESSAGES_AUTO_ARMED_HOW = LOCAL_MESSAGES_ARMED_HOW.replace(
+  "add it again to renew it, and again after this MCP server restarts.",
+  "this server renews it while it runs, and adds it again by itself once you use a room tool with your worker_id after a restart.",
+);
 
 /** Antigravity way 2: what an agent does with the wake-watch command. */
 export const LOCAL_WAKE_WATCHER_HOW = "Run `command` now as a background terminal command (do not wait for it to finish), then end "
@@ -104,6 +111,22 @@ export async function saveWakeRuleAsWorker(input: {
   });
   if (!saved?.rule) throw new WakeRuleError("The server answered no rule.");
   return saved;
+}
+
+/** The rules of one worker session's agent in its room, the way list_wake_rules lists them. */
+export async function listWakeRulesAsWorker(input: { roomId: string; agentSessionId: string }): Promise<WakeRulePage> {
+  const { target, local } = await roomTarget(input.roomId);
+  if (local) return { room_id: input.roomId, active: [], recent: [] } as unknown as WakeRulePage;
+  const { agentSession } = await resolveTaskToolIdentity(target, input.agentSessionId);
+  const query = `?agent_key=${encodeURIComponent(agentSession.agent_key)}`;
+  const page = await roomScopedApiCall<WakeRulePage>({
+    room_id: target.roomId,
+    project_id: target.projectId,
+    room_path: roomPath(query),
+    project_path: roomPath(query),
+  });
+  if (!page || !Array.isArray(page.active) || !Array.isArray(page.recent)) throw new WakeRuleError("The server answered no rule list.");
+  return page;
 }
 
 /** Cancel one wake rule as one worker session, the way cancel_wake_rule does. */
@@ -188,7 +211,7 @@ export function registerWakeRuleTools(server: McpServer): void {
         return jsonToolResponse({
           ...saved,
           local_wake: localWake.status === "armed"
-            ? { ...localWake, how: localMessages ? LOCAL_MESSAGES_ARMED_HOW : LOCAL_WAKE_ARMED_HOW }
+            ? { ...localWake, how: localMessages ? (autoLocalWakeEnabled() ? LOCAL_MESSAGES_AUTO_ARMED_HOW : LOCAL_MESSAGES_ARMED_HOW) : LOCAL_WAKE_ARMED_HOW }
             : localWake.status === "needs_watcher"
               ? { ...localWake, how: LOCAL_WAKE_WATCHER_HOW }
               : localWake,
@@ -233,6 +256,8 @@ export function registerWakeRuleTools(server: McpServer): void {
           options: { method: "POST", body: JSON.stringify(taskActorPayload(identity, agentSession)) },
         });
         disarmLocalWake(rule_id);
+        // The agent stopped its mention rule: this server does not add it again for that worker.
+        if (cancelled?.rule) localWakeAgentCancelledRule(agentSession.session_id, cancelled.rule);
         return jsonToolResponse(cancelled);
       } catch (error) { return toolError(error); }
     },

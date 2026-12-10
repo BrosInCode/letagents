@@ -78,7 +78,42 @@ export function localWakeRefusal(env: NodeJS.ProcessEnv = process.env): LocalWak
 
 /** Whether this process sets the chat's mention rule by itself (runtime/local-wake/auto.ts): local wake applies, and it is not turned off. */
 export function autoLocalWakeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return !localWakeRefusal(env) && env[AUTO_LOCAL_WAKE_ENV]?.trim() !== "0";
+  try {
+    return !localWakeRefusal(env) && env[AUTO_LOCAL_WAKE_ENV]?.trim() !== "0";
+  } catch {
+    // An invalid worker-bearer setup throws here; the tool call itself says so.
+    return false;
+  }
+}
+
+const leavingListeners = new Set<(sessionId: string) => Promise<void>>();
+const agentCancelListeners = new Set<(input: { target: LocalWakeTarget | null; sessionId: string; rule: WakeRule }) => void>();
+
+/** Hear when a worker session is about to disconnect (the automatic mention rule is cancelled first). */
+export function onLocalWakeWorkerLeaving(listener: (sessionId: string) => Promise<void>): () => void {
+  leavingListeners.add(listener);
+  return () => leavingListeners.delete(listener);
+}
+
+/** Hear when an agent cancelled one of its rules with cancel_wake_rule. */
+export function onLocalWakeAgentCancelledRule(listener: (input: { target: LocalWakeTarget | null; sessionId: string; rule: WakeRule }) => void): () => void {
+  agentCancelListeners.add(listener);
+  return () => agentCancelListeners.delete(listener);
+}
+
+/** disconnect_agent_session is about to end this worker session (stdio only); waits for the listeners. */
+export async function localWakeWorkerSessionLeaving(sessionId: string): Promise<void> {
+  if (!stdioProcess) return;
+  await Promise.allSettled([...leavingListeners].map((listener) => listener(sessionId)));
+}
+
+/** cancel_wake_rule cancelled this rule for this worker session, from the current call's chat (stdio only). */
+export function localWakeAgentCancelledRule(sessionId: string, rule: WakeRule): void {
+  if (!stdioProcess) return;
+  const target = currentLocalWakeTarget();
+  for (const listener of agentCancelListeners) {
+    try { listener({ target, sessionId, rule }); } catch { /* a listener never stops the others */ }
+  }
 }
 
 /**

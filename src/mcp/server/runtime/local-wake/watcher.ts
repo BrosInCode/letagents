@@ -272,6 +272,9 @@ export class LocalWakeWatcher {
     else {
       // Added again: the server renewed it (a later expiry), and the call may come from another way in.
       armed.expiresAt = input.expiresAt ?? null;
+      if (localWakeTargetKey(armed.target) !== localWakeTargetKey(input.target)) {
+        this.deps.log(`${input.ruleId} now wakes another chat (${input.target.host}): the same worker is used there`);
+      }
       armed.target = input.target;
       armed.repeat = input.repeat;
       delete armed.cancelledSeenAt;

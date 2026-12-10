@@ -1,16 +1,12 @@
 /**
  * Wires the automatic mention rule (runtime/local-wake/auto.ts) into stdio
  * tool calls: a call that runs as the chat's own worker sets the rule once,
- * and a disconnect cancels it first.
+ * cancel_wake_rule on it holds it off, and a disconnect cancels it first.
  */
 import { getStoredAgentSession } from "../local-state/agent-sessions.js";
 import { isLocalRoomStorageEnabled } from "./runtime.js";
 import { localWakeCallContext } from "./runtime/local-wake/call-context.js";
-import {
-  AUTO_LOCAL_WAKE_NOTE,
-  AutoLocalWake,
-  type AutoLocalWakeDeps,
-} from "./runtime/local-wake/auto.js";
+import { AUTO_LOCAL_WAKE_NOTE, AutoLocalWake, type AutoLocalWakeDeps } from "./runtime/local-wake/auto.js";
 import {
   armLocalWakeForRule,
   autoLocalWakeEnabled,
@@ -18,20 +14,24 @@ import {
   disarmLocalWake,
   latestRoomMessageId,
   localWakeNeedsAgent,
+  localWakeWatcher,
+  onLocalWakeAgentCancelledRule,
   onLocalWakeRuleDone,
+  onLocalWakeWorkerLeaving,
 } from "./runtime/local-wake/index.js";
-import { cancelWakeRuleAsWorker, saveWakeRuleAsWorker } from "./tools/wake-rules.js";
+import { cancelWakeRuleAsWorker, listWakeRulesAsWorker, saveWakeRuleAsWorker } from "./tools/wake-rules.js";
 
 /** The tools whose agent_session_id names another agent, not the caller. */
 const OTHER_AGENT_SESSION_TOOLS = new Set(["assign_board_manager"]);
-const DISCONNECT_TOOL = "disconnect_agent_session";
+/** Calls that must not set the rule: a cancel of it, and a disconnect (which cancels it). */
+const NO_RULE_TOOLS = new Set(["cancel_wake_rule", "disconnect_agent_session"]);
 /** A worker_id call names its session a moment after it starts; look then, not only when it ends (a wait can take minutes). */
 const WORKER_SESSION_LOOK_MS = 1_000;
 
+/** The rule this server adds; the note is the automatic one unless the agent's own rule had another. */
 export const AUTO_LOCAL_WAKE_RULE = {
   event: "room.message",
   arguments: { mentions_me: true },
-  note: AUTO_LOCAL_WAKE_NOTE,
   local: true,
 } as const;
 
@@ -44,9 +44,11 @@ export function defaultAutoLocalWakeDeps(): AutoLocalWakeDeps {
     isLocalRoom: (roomId) => isLocalRoomStorageEnabled(roomId),
     needsAgent: (target) => localWakeNeedsAgent(target),
     latest: (roomId) => latestRoomMessageId(roomId),
-    save: async ({ roomId, sessionId }) =>
-      (await saveWakeRuleAsWorker({ roomId, agentSessionId: sessionId, rule: { ...AUTO_LOCAL_WAKE_RULE } })).rule,
+    agentRules: ({ roomId, sessionId }) => listWakeRulesAsWorker({ roomId, agentSessionId: sessionId }),
+    save: async ({ roomId, sessionId, note }) =>
+      (await saveWakeRuleAsWorker({ roomId, agentSessionId: sessionId, rule: { ...AUTO_LOCAL_WAKE_RULE, arguments: { mentions_me: true }, note } })).rule,
     arm: ({ rule, target, latest }) => armLocalWakeForRule({ rule, target, latest }),
+    isArmed: (ruleId) => localWakeWatcher.armedRuleIds().includes(ruleId),
     cancel: ({ roomId, sessionId, ruleId }) => cancelWakeRuleAsWorker({ roomId, agentSessionId: sessionId, ruleId }),
     disarm: (ruleId) => disarmLocalWake(ruleId),
     now: () => Date.now(),
@@ -61,6 +63,10 @@ export function defaultAutoLocalWakeDeps(): AutoLocalWakeDeps {
 
 export const autoLocalWake = new AutoLocalWake(defaultAutoLocalWakeDeps());
 onLocalWakeRuleDone((ruleId, reason) => autoLocalWake.ruleDone(ruleId, reason));
+onLocalWakeAgentCancelledRule(({ target, sessionId, rule }) => autoLocalWake.agentCancelled(target, sessionId, rule));
+onLocalWakeWorkerLeaving((sessionId) => autoLocalWake.leave(sessionId));
+
+export { AUTO_LOCAL_WAKE_NOTE };
 
 function stringField(input: unknown, key: string): string | undefined {
   if (!input || typeof input !== "object") return undefined;
@@ -70,40 +76,38 @@ function stringField(input: unknown, key: string): string | undefined {
 
 /**
  * Run one stdio tool call; a call made as the chat's own worker sets the
- * chat's mention rule (once), and a disconnect cancels it first. Runs inside
- * runWithLocalWakeCallMeta, which names the chat.
+ * chat's mention rule (once). Runs inside runWithLocalWakeCallMeta, which
+ * names the chat.
+ *
+ * The worker a worker_id call runs as is known for sure (the worker facade
+ * runs the call as that session). A legacy agent_session_id is used only once
+ * the call has finished, so a call the facade refuses is not counted early.
  */
 export function withAutoLocalWake<T>(
   tool: string,
   input: unknown,
   call: () => T,
-  options: { auto?: AutoLocalWake; env?: NodeJS.ProcessEnv } = {},
+  options: { auto?: Pick<AutoLocalWake, "noteCall">; env?: NodeJS.ProcessEnv } = {},
 ): T {
   const store = localWakeCallContext.getStore();
   const env = options.env ?? process.env;
-  if (!store || !autoLocalWakeEnabled(env)) return call();
+  if (!store || NO_RULE_TOOLS.has(tool) || !autoLocalWakeEnabled(env)) return call();
   const target = currentLocalWakeTarget(env);
   if (!target) return call();
   const auto = options.auto ?? autoLocalWake;
   const legacySessionId = OTHER_AGENT_SESSION_TOOLS.has(tool) ? undefined : stringField(input, "agent_session_id");
-  const workerId = stringField(input, "worker_id");
-  if (tool === DISCONNECT_TOOL) {
-    return (async () => {
-      await auto.leave({ sessionId: legacySessionId, workerId }).catch(() => undefined);
-      return await call();
-    })() as T;
-  }
   let looked = false;
-  const look = () => {
-    if (looked) return;
-    const sessionId = store.workerSessionId ?? legacySessionId;
-    if (!sessionId) return;
+  const look = (sessionId: string | undefined) => {
+    if (looked || !sessionId) return;
     looked = true;
-    void auto.noteCall(target, sessionId, workerId).catch(() => undefined);
+    void auto.noteCall(target, sessionId).catch(() => undefined);
   };
-  const timer = setTimeout(look, WORKER_SESSION_LOOK_MS);
+  const timer = setTimeout(() => look(store.workerSessionId), WORKER_SESSION_LOOK_MS);
   timer.unref?.();
   const result = call();
-  void Promise.resolve(result).then(() => { clearTimeout(timer); look(); }, () => clearTimeout(timer));
+  void Promise.resolve(result).then(
+    () => { clearTimeout(timer); look(store.workerSessionId ?? legacySessionId); },
+    () => clearTimeout(timer),
+  );
   return result;
 }
