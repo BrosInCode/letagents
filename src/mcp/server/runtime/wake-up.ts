@@ -38,7 +38,7 @@ export interface WakeUp {
 /** The same, when this server sets the mention rule by itself (runtime/local-wake/auto.ts). */
 export const LOCAL_WAKE_AUTO_HOW = "A room message for you (a mention, a reply to you, a message Jev routes to you) wakes this chat "
   + "after you end your turn: this server adds room.message {mentions_me: true} for you once you use a room tool with "
-  + "your worker_id, and renews it while it runs. For other waits (CI, a review, a task, a later time), add a wake rule "
+  + "your worker_id, and renews it while it runs (LETAGENTS_LOCAL_WAKE_AUTO=0 turns this off). For other waits (CI, a review, a task, a later time), add a wake rule "
   + "with add_wake_rule and end your turn: LetAgents wakes you here with a short \"LetAgents wake\" note when it fires.";
 
 export const LOCAL_WAKE_HOW = "For a wait (CI, a review, a task, a later time), add a wake rule with add_wake_rule and end "

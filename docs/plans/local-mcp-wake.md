@@ -276,7 +276,8 @@ thinks to add a wake rule first, so the MCP server now does it:
 2. Once per chat and worker session, the MCP server reads the agent's rules
    in the room (`GET …/wake-rules?agent_key=`). If the agent holds a local
    mention rule (its own or an earlier automatic one), that rule is used as it
-   is, and not armed again when it is already armed here. Otherwise it adds
+   is, and not armed again when it is already armed here; with 18 hours or
+   less left (a chat resumed the next morning), it is added again at once. Otherwise it adds
    `room.message {mentions_me: true}` with `local: true`, as `add_wake_rule`
    would, with the note "Set by this agent's LetAgents MCP server …", and arms
    the watcher for the chat. This runs beside the call; the call is not
@@ -288,8 +289,12 @@ thinks to add a wake rule first, so the MCP server now does it:
    device gets none.
 4. A mention rule that a person cancelled in the past week (the list's
    `recent`, `cancelled_by.kind = human`) is not added again, in this process
-   or after a restart. A rule the agent cancelled with `cancel_wake_rule`, or
-   that was cancelled while watched here, is not set again by this process.
+   or after a restart; one cancelled less than 15 minutes ago is looked at
+   again after the undo window. The list holds at most 50 ended rules per
+   agent, so an agent that ends many rules can lose an older cancel. A rule
+   the agent cancelled with `cancel_wake_rule`, or that was cancelled while
+   watched here, is not set again by this process, unless the agent adds a
+   mention rule again itself: that one is watched and renewed.
 5. Every 6 hours while the process runs, it looks at the rule: held with 18
    hours or less left, it adds it again (renewing the 24-hour expiry, keeping
    its note), so an agent's own longer expiry is kept. Cancelled: it looks
@@ -298,8 +303,9 @@ thinks to add a wake rule first, so the MCP server now does it:
    the process ends, the rule expires within a day. A worker session that
    ended is not renewed.
 6. `disconnect_agent_session` cancels the rule of the session it ends first
-   (at most 5 s), while the session can still do so. The worker's sessions in
-   other rooms keep theirs.
+   (at most 5 s), while the session can still do so, and waits for a look or
+   renewal in flight to cancel what it set. The worker's sessions in other
+   rooms keep theirs.
 7. After an MCP restart the chat reconnects its worker and the next call sets
    the rule again, so v1 limit 1 no longer applies to the mention rule.
 8. `LETAGENTS_LOCAL_WAKE_AUTO=0` turns this off; `add_wake_rule` still works.

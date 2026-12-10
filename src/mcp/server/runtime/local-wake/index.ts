@@ -88,6 +88,7 @@ export function autoLocalWakeEnabled(env: NodeJS.ProcessEnv = process.env): bool
 
 const leavingListeners = new Set<(sessionId: string) => Promise<void>>();
 const agentCancelListeners = new Set<(input: { target: LocalWakeTarget | null; sessionId: string; rule: WakeRule }) => void>();
+const agentAddListeners = new Set<(input: { target: LocalWakeTarget | null; sessionId: string; rule: WakeRule }) => void>();
 
 /** Hear when a worker session is about to disconnect (the automatic mention rule is cancelled first). */
 export function onLocalWakeWorkerLeaving(listener: (sessionId: string) => Promise<void>): () => void {
@@ -99,6 +100,20 @@ export function onLocalWakeWorkerLeaving(listener: (sessionId: string) => Promis
 export function onLocalWakeAgentCancelledRule(listener: (input: { target: LocalWakeTarget | null; sessionId: string; rule: WakeRule }) => void): () => void {
   agentCancelListeners.add(listener);
   return () => agentCancelListeners.delete(listener);
+}
+
+/** Hear when an agent added a rule with add_wake_rule and it was armed for its chat. */
+export function onLocalWakeAgentAddedRule(listener: (input: { target: LocalWakeTarget | null; sessionId: string; rule: WakeRule }) => void): () => void {
+  agentAddListeners.add(listener);
+  return () => agentAddListeners.delete(listener);
+}
+
+/** add_wake_rule armed this rule for this worker session's chat (stdio only). */
+export function localWakeAgentAddedRule(sessionId: string, rule: WakeRule, target: LocalWakeTarget): void {
+  if (!stdioProcess) return;
+  for (const listener of agentAddListeners) {
+    try { listener({ target, sessionId, rule }); } catch { /* a listener never stops the others */ }
+  }
 }
 
 /** disconnect_agent_session is about to end this worker session (stdio only); waits for the listeners. */

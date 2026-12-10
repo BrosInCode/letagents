@@ -56,6 +56,7 @@ interface ServerRule {
   expiresAt: number;
   endedAt?: number;
   cancelledBy?: { kind: "agent" | "human"; id: string; label: string } | null;
+  updatedAt?: number;
   event?: string;
   delivery?: string;
 }
@@ -78,6 +79,7 @@ function harness(overrides: Partial<AutoLocalWakeDeps> = {}) {
   const toRule = (rule: ServerRule) => ({
     id: rule.id, room_id: ROOM, event: rule.event ?? "room.message", arguments: { mentions_me: true }, status: rule.status,
     repeat: true, note: rule.note, expires_at: new Date(rule.expiresAt).toISOString(), cancelled_by: rule.cancelledBy ?? null,
+    updated_at: new Date(rule.updatedAt ?? 0).toISOString(),
     delivery: { kind: rule.delivery ?? "local" },
   }) as unknown as WakeRule;
   const deps: AutoLocalWakeDeps = {
@@ -384,28 +386,139 @@ test("a disconnect waits only a few seconds for its cancel, and a failed cancel 
   assert.match(calls.logs.join("\n"), /could not cancel wake_r1 \(network down\); it expires within a day/);
 });
 
-test("a worker that leaves while its rule is being set keeps no watch and no rule", async () => {
+test("a disconnect waits for a look in flight: nothing it set stays, on the watch or on the server", async () => {
   let readLatest!: () => void;
   const early = harness({ latest: () => new Promise((resolve) => { readLatest = () => resolve({ ok: true, id: "msg_7" }); }) });
   const arming = early.auto.noteCall(CLAUDE, "sess_1");
   await flush();
-  await early.auto.leave("sess_1");
+  let left = false;
+  const leaving = early.auto.leave("sess_1").then(() => { left = true; });
+  await flush();
+  assert.equal(left, false);
   readLatest();
-  await arming;
+  await Promise.all([arming, leaving]);
   assert.equal(early.calls.save.length, 0);
 
-  // Left after the save: the new rule is cancelled on the server too.
+  // Left while the new rule was being armed: it is taken off the watch and cancelled before the disconnect goes on.
   let finishArm!: () => void;
-  const late = harness();
-  const armFake = async () => { await new Promise<void>((resolve) => { finishArm = resolve; }); return { status: "armed" as const, host: "claude_code" as const }; };
-  const lateAuto = new AutoLocalWake({ ...(late.auto as unknown as { deps: AutoLocalWakeDeps }).deps, arm: armFake });
-  const lateArming = lateAuto.noteCall(CLAUDE, "sess_1");
+  const late = harness({
+    arm: async () => { await new Promise<void>((resolve) => { finishArm = resolve; }); return { status: "armed", host: "claude_code" }; },
+  });
+  const lateArming = late.auto.noteCall(CLAUDE, "sess_1");
   await flush();
-  await lateAuto.leave("sess_1");
+  const lateLeaving = late.auto.leave("sess_1");
+  await flush();
+  assert.deepEqual(late.calls.cancel, []);
   finishArm();
-  await lateArming;
+  await Promise.all([lateArming, lateLeaving]);
   assert.deepEqual(late.calls.disarm, ["wake_r1"]);
   assert.deepEqual(late.calls.cancel, [{ roomId: ROOM, sessionId: "sess_1", ruleId: "wake_r1" }]);
+
+  // A look that hangs does not hold the disconnect past the wait.
+  const stuck = harness({ agentRules: () => new Promise(() => undefined) });
+  void stuck.auto.noteCall(CLAUDE, "sess_1");
+  await flush();
+  let stuckLeft = false;
+  const stuckLeaving = stuck.auto.leave("sess_1").then(() => { stuckLeft = true; });
+  await stuck.advance(5_000);
+  await stuckLeaving;
+  assert.equal(stuckLeft, true);
+});
+
+test("a disconnect during a renewal cancels the new rule the renewal added", async () => {
+  let finishSave!: () => void;
+  let slow = false;
+  const h = harness();
+  const plainSave = (h.auto as unknown as { deps: AutoLocalWakeDeps }).deps.save;
+  (h.auto as unknown as { deps: AutoLocalWakeDeps }).deps.save = async (input) => {
+    if (slow) await new Promise<void>((resolve) => { finishSave = resolve; });
+    return plainSave(input);
+  };
+  await h.auto.noteCall(CLAUDE, "sess_1");
+  h.rules[0]!.status = "expired";
+  slow = true;
+  await h.advance(AUTO_LOCAL_WAKE_RENEW_MS);
+  const leaving = h.auto.leave("sess_1");
+  await flush();
+  finishSave();
+  await leaving;
+  assert.deepEqual(h.calls.cancel.map((cancel) => cancel.ruleId), ["wake_r1", "wake_r2"]);
+  assert.deepEqual(h.calls.arm.map((arm) => arm.ruleId), ["wake_r1"]);
+});
+
+test("an agent's own rule near its end is renewed at once (an overnight restart), keeping its note", async () => {
+  const h = harness();
+  h.rules.push({ id: "wake_own", session: "sess_1", status: "active", note: "answer Ada", expiresAt: h.now() + HOUR });
+  await h.auto.noteCall(CLAUDE, "sess_1");
+  assert.deepEqual(h.calls.save, [{ roomId: ROOM, sessionId: "sess_1", note: "answer Ada" }]);
+  assert.equal(h.rules[0]!.expiresAt, h.now() + 24 * HOUR);
+  assert.deepEqual(h.calls.arm.map((arm) => arm.ruleId), ["wake_own"]);
+});
+
+test("cancel_wake_rule during the look is not undone by it", async () => {
+  // The rule list comes back after the agent's cancel: no held rule, and the look must not add one.
+  let answerList!: () => void;
+  const h = harness();
+  const plainRules = (h.auto as unknown as { deps: AutoLocalWakeDeps }).deps.agentRules;
+  (h.auto as unknown as { deps: AutoLocalWakeDeps }).deps.agentRules = async (input) => {
+    await new Promise<void>((resolve) => { answerList = resolve; });
+    return plainRules(input);
+  };
+  h.rules.push({ id: "wake_x", session: "sess_1", status: "active", note: null, expiresAt: h.now() + 20 * HOUR });
+  const looking = h.auto.noteCall(CLAUDE, "sess_1");
+  await flush();
+  h.rules[0]!.status = "cancelled";
+  h.rules[0]!.cancelledBy = { kind: "agent", id: "k", label: "agent" };
+  h.auto.agentCancelled(CLAUDE, "sess_1", { id: "wake_x", event: "room.message", arguments: { mentions_me: true }, delivery: { kind: "local" } } as never);
+  answerList();
+  await looking;
+  assert.equal(h.calls.save.length, 0);
+  assert.equal(h.calls.arm.length, 0);
+
+  // A save already in flight when the agent cancels is cancelled again, not armed.
+  let finishSave!: () => void;
+  const late = harness();
+  const plainSave = (late.auto as unknown as { deps: AutoLocalWakeDeps }).deps.save;
+  (late.auto as unknown as { deps: AutoLocalWakeDeps }).deps.save = async (input) => {
+    await new Promise<void>((resolve) => { finishSave = resolve; });
+    return plainSave(input);
+  };
+  const lateLooking = late.auto.noteCall(CLAUDE, "sess_1");
+  await flush();
+  late.auto.agentCancelled(CLAUDE, "sess_1", { id: "wake_other", event: "room.message", arguments: { mentions_me: true }, delivery: { kind: "local" } } as never);
+  finishSave();
+  await lateLooking;
+  assert.equal(late.calls.arm.length, 0);
+  assert.deepEqual(late.calls.cancel.map((cancel) => cancel.ruleId), ["wake_r1"]);
+});
+
+test("a person's cancel within the undo window is looked at again after it; a restored rule is then used", async () => {
+  const h = harness();
+  h.rules.push({ id: "wake_old", session: "sess_1", status: "cancelled", note: null, expiresAt: h.now() + 10 * HOUR,
+    cancelledBy: { kind: "human", id: "acct_ada", label: "Ada" }, updatedAt: h.now() - 60_000 });
+  await h.auto.noteCall(CLAUDE, "sess_1");
+  assert.equal(h.calls.save.length, 0);
+  assert.match(h.calls.logs.join("\n"), /Ada just cancelled wake_old and may undo it/);
+  h.rules[0]!.status = "active";
+  await h.advance(AUTO_LOCAL_WAKE_CANCEL_RECHECK_MS);
+  await h.auto.noteCall(CLAUDE, "sess_1");
+  assert.deepEqual(h.calls.arm.map((arm) => arm.ruleId), ["wake_old"]);
+  assert.equal(h.calls.save.length, 1);
+});
+
+test("a mention rule the agent adds again itself is watched and renewed again", async () => {
+  const h = harness();
+  await h.auto.noteCall(CLAUDE, "sess_1");
+  h.rules[0]!.status = "cancelled";
+  h.auto.agentCancelled(CLAUDE, "sess_1", { id: "wake_r1", event: "room.message", arguments: { mentions_me: true }, delivery: { kind: "local" } } as never);
+  // add_wake_rule: the server adds a new rule, and that call armed it here.
+  h.rules.push({ id: "wake_mine", session: "sess_1", status: "active", note: "mine", expiresAt: h.now() + 24 * HOUR });
+  h.armed.add("wake_mine");
+  h.auto.agentAdded(CLAUDE, "sess_1", { id: "wake_mine", event: "room.message", arguments: { mentions_me: true }, delivery: { kind: "local" } } as never);
+  await flush();
+  assert.match(h.calls.logs.join("\n"), /mention rule wake_mine armed for claude_code/);
+  await h.advance(AUTO_LOCAL_WAKE_RENEW_MS);
+  assert.deepEqual(h.calls.save.at(-1), { roomId: ROOM, sessionId: "sess_1", note: "mine" });
 });
 
 test("the rule this server adds is the agent's local mention rule; only local mention rules count as one", () => {
@@ -477,6 +590,10 @@ test("no rule for another agent's session, a cancel or disconnect, when turned o
   await run({ progressToken: 1 }, "send_message", { agent_session_id: "sess_1" });
   await withAutoLocalWake("send_message", { agent_session_id: "sess_1" }, async () => "ok", { auto, env: {} });
   await run(CODEX_META, "send_message", { agent_session_id: "sess_1" }, {}, async () => { throw new Error("refused"); }).catch(() => undefined);
+  // A refusal answered as a result, as tools do.
+  await run(CODEX_META, "send_message", { agent_session_id: "sess_1" }, {},
+    async () => ({ content: [{ type: "text", text: JSON.stringify({ success: false, error: "not your session" }) }] }) as never);
+  await run(CODEX_META, "send_message", { agent_session_id: "sess_1" }, {}, async () => ({ isError: true, content: [] }) as never);
   // An invalid worker-bearer setup turns it off instead of failing every call.
   process.env.LETAGENTS_SUPERVISED_BOUNDED_TURNS = "1";
   try {

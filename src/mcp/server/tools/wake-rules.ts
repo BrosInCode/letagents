@@ -17,6 +17,7 @@ import {
   armLocalWakeForRule,
   autoLocalWakeEnabled,
   disarmLocalWake,
+  localWakeAgentAddedRule,
   localWakeAgentCancelledRule,
   latestRoomMessageId,
   localWakeTargetForRuleCall,
@@ -208,6 +209,10 @@ export function registerWakeRuleTools(server: McpServer): void {
         const localWake: LocalWakeAnswer = "target" in wakeTarget
           ? await armLocalWakeForRule({ rule: saved.rule, target: wakeTarget.target, latest: latest ?? { ok: false } })
           : { status: "unavailable", reason: wakeTarget.reason };
+        // The agent's own mention rule: this server watches and renews it from now on, after a cancel too.
+        if (localWake.status === "armed" && localMessages && "target" in wakeTarget) {
+          localWakeAgentAddedRule(agentSession.session_id, saved.rule, wakeTarget.target);
+        }
         return jsonToolResponse({
           ...saved,
           local_wake: localWake.status === "armed"

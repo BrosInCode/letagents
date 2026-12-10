@@ -16,6 +16,7 @@
  *    not set again by this process; one cancelled by a person is renewed
  *    again only if that person undoes the cancel. One that expired or went
  *    away is set again. A worker that disconnects has its rule cancelled first.
+ *    A mention rule the agent adds again itself is watched and renewed again.
  *
  * Pure: the network, the clock and the watcher are injected.
  */
@@ -73,6 +74,10 @@ interface Entry {
   ruleId?: string;
   retryAt?: number;
   renew?: { cancel(): void };
+  /** The look or renewal in flight: a disconnect waits for it to clean up. */
+  busy?: Promise<void>;
+  /** The worker session is disconnecting: a rule set in flight is cancelled. */
+  left?: boolean;
 }
 
 function reasonOf(error: unknown): string {
@@ -85,6 +90,12 @@ function refused(error: unknown): boolean {
   return typeof status === "number" && status >= 400 && status < 500;
 }
 
+/** Whether a held rule has AUTO_LOCAL_WAKE_RENEW_WITHIN_MS or less left (or no known expiry). */
+function nearEnd(rule: Pick<WakeRule, "expires_at">, now: number): boolean {
+  const expiresAt = rule.expires_at ? Date.parse(rule.expires_at) : NaN;
+  return !Number.isFinite(expiresAt) || expiresAt - now <= AUTO_LOCAL_WAKE_RENEW_WITHIN_MS;
+}
+
 /** The agent's local mention rule: room.message, delivered to its own chat, for messages that are for it. */
 export function isLocalMentionRule(rule: Pick<WakeRule, "event" | "arguments" | "delivery">): boolean {
   const args = (rule.arguments ?? {}) as Record<string, unknown>;
@@ -93,6 +104,8 @@ export function isLocalMentionRule(rule: Pick<WakeRule, "event" | "arguments" | 
 
 export class AutoLocalWake {
   private readonly entries = new Map<string, Entry>();
+  /** Rules this server cancelled: each is cancelled once. */
+  private readonly cancelled = new Set<string>();
 
   constructor(private readonly deps: AutoLocalWakeDeps) {}
 
@@ -106,19 +119,33 @@ export class AutoLocalWake {
     if (known && (known.state !== "retry" || this.deps.now() < (known.retryAt ?? Infinity))) return;
     const entry: Entry = { key, state: "arming", target, sessionId };
     this.entries.set(key, entry);
-    const current = () => this.entries.get(key) === entry;
+    const busy = this.look(entry);
+    entry.busy = busy;
+    await busy;
+    if (entry.busy === busy) delete entry.busy;
+  }
+
+  private async look(entry: Entry): Promise<void> {
+    const { key, target, sessionId } = entry;
+    // Still this look's to finish: not replaced, not left, not cancelled by the agent meanwhile.
+    const current = () => this.entries.get(key) === entry && entry.state === "arming";
     const retry = (ms: number, why: string) => {
       if (!current()) return;
       entry.state = "retry";
       entry.retryAt = this.deps.now() + ms;
       this.deps.log(`auto: no mention rule for ${target.host} yet (${why}); trying again at a call after ${Math.round(ms / 1000)} s`);
     };
+    /** The look ended early: a rule it set or armed does not stay when the worker left or the agent cancelled it. */
+    const giveUp = async (roomId: string, rule: WakeRule, savedHere: boolean, armedHere: boolean) => {
+      if (armedHere) this.deps.disarm(rule.id);
+      if (entry.left || (entry.state === "off" && savedHere)) await this.cancelQuietly(roomId, sessionId, rule.id);
+    };
     try {
       const roomId = this.deps.sessionRoom(sessionId);
       if (!roomId) return retry(AUTO_LOCAL_WAKE_REFUSED_RETRY_MS, "the call's worker session is not a current worker");
       entry.roomId = roomId;
       if (await this.deps.isLocalRoom(roomId)) {
-        entry.state = "off";
+        if (current()) entry.state = "off";
         return;
       }
       const blocked = await this.deps.needsAgent(target);
@@ -129,25 +156,30 @@ export class AutoLocalWake {
       const page = await this.deps.agentRules({ roomId, sessionId });
       if (!current()) return;
       let rule = page.active.find(isLocalMentionRule);
-      if (!rule) {
+      let savedHere = false;
+      if (rule) {
+        // The agent's own (or an earlier automatic) rule: kept as it is, renewed now only when it nears its end.
+        if (nearEnd(rule, this.deps.now())) rule = await this.deps.save({ roomId, sessionId, note: rule.note ?? AUTO_LOCAL_WAKE_NOTE });
+      } else {
         const personCancel = page.recent.find((recent) => isLocalMentionRule(recent)
           && recent.status === "cancelled" && recent.cancelled_by?.kind === "human");
         if (personCancel) {
+          const cancelledAt = Date.parse(personCancel.updated_at);
+          if (Number.isFinite(cancelledAt) && this.deps.now() - cancelledAt < AUTO_LOCAL_WAKE_CANCEL_RECHECK_MS) {
+            return retry(AUTO_LOCAL_WAKE_CANCEL_RECHECK_MS, `${personCancel.cancelled_by!.label} just cancelled ${personCancel.id} and may undo it`);
+          }
           entry.state = "off";
           this.deps.log(`auto: ${personCancel.cancelled_by!.label} cancelled this agent's mention rule ${personCancel.id}; this server does not add it again`);
           return;
         }
         rule = await this.deps.save({ roomId, sessionId, note: AUTO_LOCAL_WAKE_NOTE });
+        savedHere = true;
       }
-      if (!current()) return await this.cancelQuietly(roomId, sessionId, rule.id);
+      if (!current()) return await giveUp(roomId, rule, savedHere, false);
       // The agent armed its own rule here already: it watches for the agent's chat as it is.
       if (!this.deps.isArmed(rule.id)) {
         const answer = await this.deps.arm({ rule, target, latest });
-        if (!current()) {
-          // Left (disconnected) while this was arming: the rule goes too.
-          this.deps.disarm(rule.id);
-          return await this.cancelQuietly(roomId, sessionId, rule.id);
-        }
+        if (!current()) return await giveUp(roomId, rule, savedHere, true);
         if (answer.status !== "armed") {
           // A way in that changed since the check (Antigravity way 2 wrote a watch file): nothing stays armed.
           if (answer.status === "needs_watcher") this.deps.disarm(rule.id);
@@ -201,27 +233,43 @@ export class AutoLocalWake {
   }
 
   /**
+   * The agent added a local mention rule itself with add_wake_rule (armed
+   * here by that call). A worker held off by an earlier cancel, or waiting to
+   * try again, is looked at again now, so its rule is renewed while this runs.
+   */
+  agentAdded(target: LocalWakeTarget | null, sessionId: string, rule: Pick<WakeRule, "id" | "event" | "arguments" | "delivery">): void {
+    if (!isLocalMentionRule(rule)) return;
+    for (const entry of [...this.entries.values()]) {
+      if (entry.sessionId === sessionId && (entry.state === "off" || entry.state === "retry")) this.entries.delete(entry.key);
+    }
+    if (target) void this.noteCall(target, sessionId).catch(() => undefined);
+  }
+
+  /**
    * This worker session is disconnecting: cancel its mention rule first,
    * while the session can still do so. Waits at most a few seconds. The
    * worker's sessions in other rooms keep theirs.
    */
   async leave(sessionId: string): Promise<void> {
     const leaving = [...this.entries.values()].filter((entry) => entry.sessionId === sessionId);
-    const cancels: Promise<void>[] = [];
-    const cancelled = new Set<string>();
+    const waits: Promise<void>[] = [];
+    const handled = new Set<string>();
     for (const entry of leaving) {
       this.entries.delete(entry.key);
+      entry.left = true;
       entry.renew?.cancel();
+      // A look or renewal in flight cancels what it set itself, while the session can still do so.
+      if (entry.busy) waits.push(entry.busy.catch(() => undefined));
       const { ruleId, roomId } = entry;
-      // The same rule armed for two chats is cancelled once.
-      if (entry.state !== "armed" || !ruleId || !roomId || cancelled.has(ruleId)) continue;
-      cancelled.add(ruleId);
-      cancels.push(this.cancelQuietly(roomId, sessionId, ruleId).finally(() => this.deps.disarm(ruleId)));
+      // The same rule armed for two chats is cancelled and taken off the watch once.
+      if (entry.state !== "armed" || !ruleId || !roomId || handled.has(ruleId)) continue;
+      handled.add(ruleId);
+      waits.push(this.cancelQuietly(roomId, sessionId, ruleId).finally(() => this.deps.disarm(ruleId)));
     }
-    if (!cancels.length) return;
+    if (!waits.length) return;
     let timer: { cancel(): void } | undefined;
     await Promise.race([
-      Promise.allSettled(cancels),
+      Promise.allSettled(waits),
       new Promise<void>((resolve) => { timer = this.deps.setTimer(resolve, AUTO_LOCAL_WAKE_LEAVE_WAIT_MS); }),
     ]);
     timer?.cancel();
@@ -232,8 +280,11 @@ export class AutoLocalWake {
     this.entries.clear();
   }
 
-  private cancelQuietly(roomId: string, sessionId: string, ruleId: string): Promise<void> {
-    return this.deps.cancel({ roomId, sessionId, ruleId })
+  private async cancelQuietly(roomId: string, sessionId: string, ruleId: string): Promise<void> {
+    // The same rule armed for two chats, or cancelled by a leave and by its look, is cancelled once.
+    if (this.cancelled.has(ruleId)) return;
+    this.cancelled.add(ruleId);
+    await this.deps.cancel({ roomId, sessionId, ruleId })
       .catch((error: unknown) => this.deps.log(`auto: could not cancel ${ruleId} (${reasonOf(error)}); it expires within a day`));
   }
 
@@ -241,7 +292,9 @@ export class AutoLocalWake {
     entry.renew?.cancel();
     entry.renew = this.deps.setTimer(() => {
       delete entry.renew;
-      void this.renew(entry);
+      const busy = this.renew(entry);
+      entry.busy = busy;
+      void busy.finally(() => { if (entry.busy === busy) delete entry.busy; });
     }, ms);
   }
 
@@ -263,19 +316,21 @@ export class AutoLocalWake {
       if (!live()) return;
       const held = page.active.find((rule) => rule.id === entry.ruleId);
       if (held) {
-        const expiresAt = held.expires_at ? Date.parse(held.expires_at) : NaN;
-        if (!Number.isFinite(expiresAt) || expiresAt - this.deps.now() <= AUTO_LOCAL_WAKE_RENEW_WITHIN_MS) {
-          await this.deps.save({ roomId, sessionId, note: held.note ?? AUTO_LOCAL_WAKE_NOTE });
-        }
-        return this.scheduleRenew(entry);
+        if (nearEnd(held, this.deps.now())) await this.deps.save({ roomId, sessionId, note: held.note ?? AUTO_LOCAL_WAKE_NOTE });
+        if (live()) this.scheduleRenew(entry);
+        return;
       }
       const ended = page.recent.find((rule) => rule.id === entry.ruleId);
       if (ended?.status === "cancelled") return this.scheduleRenew(entry, AUTO_LOCAL_WAKE_CANCEL_RECHECK_MS);
       const rule = await this.deps.save({ roomId, sessionId, note: AUTO_LOCAL_WAKE_NOTE });
-      if (!live()) return;
+      // Left (disconnected) while this was adding it: the new rule goes too.
+      if (!live()) return entry.left ? await this.cancelQuietly(roomId, sessionId, rule.id) : undefined;
       const latest = await this.deps.latest(roomId);
       const answer = await this.deps.arm({ rule, target: entry.target, latest });
-      if (!live()) return;
+      if (!live()) {
+        this.deps.disarm(rule.id);
+        return entry.left ? await this.cancelQuietly(roomId, sessionId, rule.id) : undefined;
+      }
       if (answer.status !== "armed") {
         if (answer.status === "needs_watcher") this.deps.disarm(rule.id);
         throw new Error(answer.status === "unavailable" ? answer.reason : answer.status);

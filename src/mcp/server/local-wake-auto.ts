@@ -15,6 +15,7 @@ import {
   latestRoomMessageId,
   localWakeNeedsAgent,
   localWakeWatcher,
+  onLocalWakeAgentAddedRule,
   onLocalWakeAgentCancelledRule,
   onLocalWakeRuleDone,
   onLocalWakeWorkerLeaving,
@@ -64,9 +65,26 @@ export function defaultAutoLocalWakeDeps(): AutoLocalWakeDeps {
 export const autoLocalWake = new AutoLocalWake(defaultAutoLocalWakeDeps());
 onLocalWakeRuleDone((ruleId, reason) => autoLocalWake.ruleDone(ruleId, reason));
 onLocalWakeAgentCancelledRule(({ target, sessionId, rule }) => autoLocalWake.agentCancelled(target, sessionId, rule));
+onLocalWakeAgentAddedRule(({ target, sessionId, rule }) => {
+  if (autoLocalWakeEnabled()) autoLocalWake.agentAdded(target, sessionId, rule);
+});
 onLocalWakeWorkerLeaving((sessionId) => autoLocalWake.leave(sessionId));
 
 export { AUTO_LOCAL_WAKE_NOTE };
+
+/** A tool result that reports a failure (tools answer errors as results, not rejections). */
+function failedResult(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const result = value as { isError?: unknown; content?: Array<{ type?: unknown; text?: unknown }> };
+  if (result.isError === true) return true;
+  const text = result.content?.find((part) => part?.type === "text")?.text;
+  if (typeof text !== "string" || !text.trimStart().startsWith("{")) return false;
+  try {
+    return (JSON.parse(text) as { success?: unknown }).success === false;
+  } catch {
+    return false;
+  }
+}
 
 function stringField(input: unknown, key: string): string | undefined {
   if (!input || typeof input !== "object") return undefined;
@@ -81,7 +99,7 @@ function stringField(input: unknown, key: string): string | undefined {
  *
  * The worker a worker_id call runs as is known for sure (the worker facade
  * runs the call as that session). A legacy agent_session_id is used only once
- * the call has finished, so a call the facade refuses is not counted early.
+ * the call has worked, so a call the server refuses is not counted.
  */
 export function withAutoLocalWake<T>(
   tool: string,
@@ -106,7 +124,11 @@ export function withAutoLocalWake<T>(
   timer.unref?.();
   const result = call();
   void Promise.resolve(result).then(
-    () => { clearTimeout(timer); look(store.workerSessionId ?? legacySessionId); },
+    (value) => {
+      clearTimeout(timer);
+      // A legacy id counts only for a call that worked: a refused one may name a session that is not the caller's.
+      look(store.workerSessionId ?? (failedResult(value) ? undefined : legacySessionId));
+    },
     () => clearTimeout(timer),
   );
   return result;
