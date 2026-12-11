@@ -228,6 +228,7 @@ import { provideRoomMessageReactions, useMessageViewer, useRoomMessageReactions 
 import { claudeLimitNotice } from "../../../domain/claude-usage-limit";
 import { savedModelLabel } from "../../../domain/claude-model-labels";
 import { latestFailedAgentMessage } from "../../../domain/room-message-receipts";
+import { replacedTurnsInReceipts } from "../../../domain/replaced-agent-turns";
 import { agentScheduledRetry } from "../../../domain/scheduled-retry";
 import { invalidateRoomMessageReceipts, provideRoomMessageReceipts, useRoomMessageReceipts, type RoomMessageModelRecoveryAction } from "../../../composables/useRoomMessageReceipts";
 import { buildLetAgentsMessageUrl, isLocalRoomIdentifier } from "../../../domain/room-urls";
@@ -907,6 +908,12 @@ async function rerouteFromReceipt(
   if (result.replacedAgentKeys.length) emit("stop-replaced-agents", messageId, result.replacedAgentKeys);
   done(true);
 }
+// The receipt decides too, not only that answer: the answer can be lost, and the person can ask from another window.
+watch(() => replacedTurnsInReceipts(roomSupervisorEntries.value.map((entry) => ({
+  agentKey: entry.agentKey ?? null, sourceMessageId: entry.roomAgentState?.turn.sourceMessageId ?? null,
+})), messageReceipts.receiptFor), (turns) => {
+  for (const turn of turns) emit("stop-replaced-agents", turn.messageId, [turn.agentKey]);
+});
 
 interface ModelRecovery {
   key: string;

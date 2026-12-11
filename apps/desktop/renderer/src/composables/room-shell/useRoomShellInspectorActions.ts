@@ -411,6 +411,6 @@ export function useRoomShellInspectorRunActions(context: unknown) {
     }
   }
   return {
-    currentAgentInspectorActionIdentity, currentAgentInspectorAction, runAgentInspectorAction, steerComposerTurn,
+    currentAgentInspectorActionIdentity, currentAgentInspectorAction, runAgentInspectorAction, steerComposerTurn, dispatchExactTurnControl,
   };
 }

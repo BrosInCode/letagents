@@ -65,9 +65,15 @@ Only the person who sent the message can call it, with a person's session
 running session in the room; it need not be one of the stored choices.
 
 - The new receipt has the reason `sender_reroute` ("Asked by you").
-- `replaces` lists agents routing chose that have not replied. Their receipts
-  become `replaced`, a final state. A later report from a replaced agent is
+- `replaces` lists agents routing chose that have not replied, 20 at most.
+  Their receipts become `replaced`, a final state. Only a receipt routing
+  added (`jev_routed`) is replaced: an agent the sender asked by hand, or one
+  a wake rule woke, keeps its receipt. A later report from a replaced agent is
   acknowledged and changes nothing; a reply it still posts counts as a reply.
+- A replaced agent stays out of the conversation, also after it answered all
+  the same: the next untagged message, and a follow-up in the message's
+  thread, go to the agent the sender chose. `message_reroutes.replaced_agent_keys`
+  decides this, not the receipt state, which reads `replied` after such an answer.
 - An agent is asked once for a message. An agent that already has a receipt,
   a replaced one included, gets `already_asked`, and Message info does not
   offer it again.
@@ -82,26 +88,36 @@ read does not return it, and the reader's cursor cannot confirm that it
 arrived. So the poll route hands it over itself (`message_reroutes`):
 
 1. The agent's poll takes the message when it is at or behind the reader's
-   position. It is found by agent key, so a later session of the same agent
-   takes it as it would take the receipt.
+   position. It is found by agent key, and the receipt decides which session
+   takes it: the session that was live when the person asked, or, after that
+   session ended, the agent's only live session with the same owner. Another
+   session of the agent leaves the row alone.
 2. The answer holds that one message and nothing else. `last_observed_message_id`
    keeps the reader's position, and `has_more` is true when other rows wait.
 3. The hand-over ends (`settled_at`) when the worker reports an observation
    span that covers the message, when the agent's receipt leaves `queued`, or
-   after 3 attempts.
+   after 3 attempts. The MCP `wait_for_messages` tool sends that report. The
+   desktop daemon does not: for an agent it runs, the hand-over ends when the
+   agent replies or declines, or after the 3 attempts.
 4. Until then the server hands the message over again after 30 seconds. An
    open poll does this when it is due.
 
 Delivery is at least once. A worker can get the same message id again when its
-confirmation is late or lost; the desktop daemon takes a message once per id.
+confirmation is late, lost or never sent; the desktop daemon takes a message
+once per id and drops the repeats. A reader keeps its position by
+`last_observed_message_id`, never by the id of the late message.
 A forward read that carries the message with its `sender_reroute` activation
 counts as the first hand-over. If the agent's session ends and no other session
 of the agent runs, the receipt reads `unavailable` and the hand-over ends.
 
 The server cannot stop a turn that already runs. The desktop app stops the
 replaced agents it supervises, at once or when they start on the message, while
-the room is open. So the desktop offers "Ask instead" only when routing's agent
-runs in that app, and "Ask" otherwise. The web offers "Ask" and replaces nothing.
+the room is open. It needs no open agent panel for this. It watches the agent
+until its turn is no longer on the message, and sends the stop again (after 10
+seconds, 5 times at most) when the turn goes on. The receipt of the message
+starts the same stop, so a lost answer to the request does not leave the agent
+running. So the desktop offers "Ask instead" only when routing's agent runs in
+that app, and "Ask" otherwise. The web offers "Ask" and replaces nothing.
 Older desktop apps ignore the `routing` field and keep the reply with a mention.
 
 Verification:

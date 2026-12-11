@@ -14,10 +14,10 @@ import {
   message_agent_receipts,
   message_reroutes,
   messages,
+  room_agent_sessions,
 } from "../schema.js";
 import type { MessageRecipientAgentTarget } from "../types.js";
 import { enqueueWakeDeliveriesForDeferredReceiptsTx } from "../../wake-rules/webhook-enqueue.js";
-import { MAX_ACCOUNT_ROUTING_TARGETS } from "./account-agent-routing.js";
 import { applyDeferredJevReceipts } from "./jev-routing-hint.js";
 import { finishReplyTurnsTx, type ReleasedReplyTurn } from "./reply-turns.js";
 
@@ -29,6 +29,12 @@ export const REPLACED_RECEIPT_STATE = "replaced";
 
 /** A receipt in one of these states has an agent that may still answer; only such a receipt can be replaced. */
 export const REPLACEABLE_RECEIPT_STATES = ["queued", "responding", "retrying", "blocked"] as const;
+
+/** The activation reason of a receipt conversation routing added. Only such a receipt can be replaced. */
+export const ROUTED_RECEIPT_REASON = "jev_routed";
+
+/** Routing wakes a few agents for one message, so a longer list is not a real request. */
+export const MAX_REROUTE_REPLACES = 20;
 
 export type RerouteMessageResult =
   | {
@@ -57,7 +63,7 @@ export async function rerouteMessageToAgent(input: {
 }): Promise<RerouteMessageResult> {
   const agentKey = input.agentKey.trim();
   const replaces = [...new Set(input.replaces.map((key) => key.trim()).filter((key) => key && key !== agentKey))]
-    .slice(0, MAX_ACCOUNT_ROUTING_TARGETS);
+    .slice(0, MAX_REROUTE_REPLACES);
   return db.transaction(async (tx): Promise<RerouteMessageResult> => {
     // The same fence as a send and a routing pass: deletion of room content
     // takes it exclusively.
@@ -105,7 +111,19 @@ export async function rerouteMessageToAgent(input: {
       { reason: SENDER_REROUTE_REASON, agentKeys: [agentKey] },
     );
     const target = applied.find((candidate) => candidate.agent_key === agentKey);
-    if (!target) return { status: "agent_unavailable" };
+    if (!target) {
+      // Two requests for this agent ran at the same time (the desktop app and
+      // the web). The other one added the receipt while this one waited.
+      const [added] = await tx
+        .select({ id: message_agent_receipts.id })
+        .from(message_agent_receipts)
+        .where(and(
+          eq(message_agent_receipts.message_room_id, input.roomId),
+          eq(message_agent_receipts.message_number, input.messageNumber),
+          eq(message_agent_receipts.agent_key, agentKey),
+        ));
+      return { status: added ? "already_asked" : "agent_unavailable" };
+    }
 
     // Compare-and-set per receipt, with its history event in the same
     // transaction: an agent that finished meanwhile keeps its real outcome.
@@ -119,6 +137,8 @@ export async function rerouteMessageToAgent(input: {
            AND receipt.message_number = ${input.messageNumber}
            AND receipt.agent_key IN (SELECT value FROM jsonb_array_elements_text(${JSON.stringify(replaces)}::jsonb))
            AND receipt.receipt_state IN (${sql.join(REPLACEABLE_RECEIPT_STATES.map((state) => sql`${state}`), sql`, `)})
+           -- An agent the sender asked by hand, or one a wake rule woke, is not routing's choice.
+           AND receipt.activation_reason = ${ROUTED_RECEIPT_REASON}
          FOR UPDATE OF receipt
       )
       UPDATE ${message_agent_receipts} AS receipt
@@ -219,10 +239,21 @@ export interface LateRerouteClaim {
 }
 
 /**
- * Take the rerouted messages that are due for this agent: at or behind the
+ * Take the rerouted messages that are due for this session: at or behind the
  * reader's position, not settled, receipt still `queued`. A message ahead of
  * the reader is left alone; the ordinary read reaches it. Rows whose receipt
  * moved on, or whose attempts ran out, are settled here.
+ *
+ * A receipt belongs to the session that was live when the person asked. So
+ * this session takes a row only when it is that session, or when that session
+ * has ended and this one is the agent's only live session, with the same
+ * owner (the rule of attachReceiptAuthorityActivations). Another session of
+ * the agent leaves the row alone: it neither takes an attempt nor delays the
+ * session that may have it.
+ *
+ * A row another poll holds at this moment is waited for, not skipped: a
+ * skipped row would give this poll no time to come back, and the hand-over
+ * would wait for the reader's next poll.
  */
 export async function claimLateRerouteDeliveries(input: {
   roomId: string;
@@ -234,7 +265,29 @@ export async function claimLateRerouteDeliveries(input: {
   const retrySeconds = LATE_REROUTE_RETRY_MS / 1000;
   const result = await db.execute<{ claimed: number[] | string; wait_ms: string | number | null }>(sql`
     WITH pending AS (
-      SELECT reroute.message_number, reroute.delivered_at, reroute.delivery_attempts, receipt.receipt_state
+      SELECT reroute.message_number, reroute.delivered_at, reroute.delivery_attempts, receipt.receipt_state,
+             (reroute.agent_session_id = ${input.agentSessionId} OR EXISTS (
+               SELECT 1
+                 FROM ${room_agent_sessions} AS captured
+                 JOIN ${room_agent_sessions} AS reader
+                   ON reader.room_id = captured.room_id
+                  AND reader.session_id = ${input.agentSessionId}
+                  AND reader.agent_key = captured.agent_key
+                  AND reader.session_kind = 'worker'
+                  AND reader.ended_at IS NULL
+                  AND reader.owner_account_id = captured.owner_account_id
+                WHERE captured.room_id = reroute.room_id
+                  AND captured.session_id = reroute.agent_session_id
+                  AND captured.agent_key = reroute.agent_key
+                  AND captured.ended_at IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM ${room_agent_sessions} AS other
+                     WHERE other.room_id = reroute.room_id
+                       AND other.agent_key = reroute.agent_key
+                       AND other.session_kind = 'worker'
+                       AND other.ended_at IS NULL
+                       AND other.session_id <> ${input.agentSessionId})
+             )) AS mine
         FROM ${message_reroutes} AS reroute
         LEFT JOIN ${message_agent_receipts} AS receipt
           ON receipt.message_room_id = reroute.room_id
@@ -244,7 +297,8 @@ export async function claimLateRerouteDeliveries(input: {
          AND reroute.agent_key = ${input.agentKey}
          AND reroute.settled_at IS NULL
          AND reroute.message_number <= ${input.cursorNumber}
-         FOR UPDATE OF reroute SKIP LOCKED
+       ORDER BY reroute.message_number
+         FOR UPDATE OF reroute
     ), settled AS (
       UPDATE ${message_reroutes} AS reroute
          SET settled_at = now()
@@ -262,6 +316,7 @@ export async function claimLateRerouteDeliveries(input: {
        WHERE reroute.room_id = ${input.roomId}
          AND reroute.agent_key = ${input.agentKey}
          AND reroute.message_number = pending.message_number
+         AND pending.mine
          AND pending.receipt_state = 'queued'
          AND pending.delivery_attempts < ${LATE_REROUTE_MAX_ATTEMPTS}
          AND (pending.delivered_at IS NULL OR pending.delivered_at <= now() - make_interval(secs => ${retrySeconds}))
@@ -271,7 +326,8 @@ export async function claimLateRerouteDeliveries(input: {
       (SELECT coalesce(jsonb_agg(claimed.message_number ORDER BY claimed.message_number), '[]'::jsonb) FROM claimed) AS claimed,
       (SELECT ceil(extract(epoch FROM (min(pending.delivered_at) + make_interval(secs => ${retrySeconds}) - now())) * 1000)
          FROM pending
-        WHERE pending.receipt_state = 'queued'
+        WHERE pending.mine
+          AND pending.receipt_state = 'queued'
           AND pending.delivery_attempts < ${LATE_REROUTE_MAX_ATTEMPTS}
           AND pending.delivered_at > now() - make_interval(secs => ${retrySeconds})) AS wait_ms
   `);

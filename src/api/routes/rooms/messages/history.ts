@@ -605,16 +605,20 @@ export async function pollRoomMessages(input: {
     try {
       written = await resolveRequestAsync([late.message], moreAfter || late.moreDue, { includeTaskOwnerLeases: false });
     } finally {
-      const reader = lateRerouteReader();
-      const number = parseScopedId(late.message.id, "msg");
-      if (!written && reader && number) {
-        await lateReroutes.release({ roomId: projectId, agentKey: reader.agentKey, messageNumbers: [number] })
-          .catch((error: unknown) => {
-            console.error(`[${logLabel}] failed to release a late reroute delivery for ${projectId}`, error);
-          });
-      }
+      if (!written) await releaseLateReroute(late);
     }
     return written;
+  }
+
+  /** A claimed message that this poll did not hand over goes back for the next poll. */
+  async function releaseLateReroute(late: { message: Message } | null): Promise<void> {
+    const reader = lateRerouteReader();
+    const number = late ? parseScopedId(late.message.id, "msg") : null;
+    if (!reader || !number) return;
+    await lateReroutes.release({ roomId: projectId, agentKey: reader.agentKey, messageNumbers: [number] })
+      .catch((error: unknown) => {
+        console.error(`[${logLabel}] failed to release a late reroute delivery for ${projectId}`, error);
+      });
   }
 
   /**
@@ -827,18 +831,23 @@ export async function pollRoomMessages(input: {
     }
   });
 
+  // Never rejects: it answers null when its own read fails.
+  const lateClaim = claimLateReroute();
   try {
-    const [existing, lateRerouted] = await Promise.all([
-      (deps.getMessagesAfter ?? getMessagesAfter)(projectId, after, {
-        limit,
-        include_prompt_only: includePromptOnly,
-        account_id: accountId,
-        account_agent_routing: accountAgentRouting,
-        wait_for_routing: liveController.activationIdentity?.session_kind === "worker",
-        hold_agent_key: replyTurnHoldAgentKey(liveController.activationIdentity),
-      }),
-      claimLateReroute(),
-    ]);
+    const existing = await (deps.getMessagesAfter ?? getMessagesAfter)(projectId, after, {
+      limit,
+      include_prompt_only: includePromptOnly,
+      account_id: accountId,
+      account_agent_routing: accountAgentRouting,
+      wait_for_routing: liveController.activationIdentity?.session_kind === "worker",
+      hold_agent_key: replyTurnHoldAgentKey(liveController.activationIdentity),
+    }).catch(async (error: unknown) => {
+      // The forward read failed, so this poll hands nothing over. The claim
+      // goes back: the next poll takes the message at once, with no attempt lost.
+      await releaseLateReroute(await lateClaim);
+      throw error;
+    });
+    const lateRerouted = await lateClaim;
     const page = existing.messages;
     if (lateRerouted) {
       backlogPhase = false;

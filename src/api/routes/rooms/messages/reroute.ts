@@ -8,7 +8,7 @@
 import type { Express, Response } from "express";
 
 import { getMessageById } from "../../../db/messages/history.js";
-import { rerouteMessageToAgent, type RerouteMessageResult } from "../../../db/messages/reroute.js";
+import { MAX_REROUTE_REPLACES, rerouteMessageToAgent, type RerouteMessageResult } from "../../../db/messages/reroute.js";
 import { queueReplyTurnWakes } from "../../../db/messages/reply-turns.js";
 import { parseScopedId } from "../../../db/utils.js";
 import type { AuthenticatedRequest } from "../../../http/helpers.js";
@@ -16,7 +16,6 @@ import { CROSS_SITE_WRITE_REFUSED, isAppSession, isSameOriginCookieWrite } from 
 import { messageEvents } from "../../../server/events.js";
 import { wakeJobQueue } from "../../../server/job-queue-wakes.js";
 import { queueMessageInfoInvalidation } from "../../../server/message-info-events.js";
-import { MAX_ACCOUNT_ROUTING_TARGETS } from "../../../db/messages/account-agent-routing.js";
 import { resolveParticipantRoom, routeParam } from "./helpers.js";
 import type { RoomMessageRouteDeps } from "./types.js";
 
@@ -64,7 +63,7 @@ export function registerMessageRerouteRoute(app: Express, deps: RoomMessageRoute
         res.status(400).json({ code: "invalid_agent", error: "agent_key is required." });
         return;
       }
-      if (!replaces || replaces.includes(null) || replaces.length > MAX_ACCOUNT_ROUTING_TARGETS) {
+      if (!replaces || replaces.includes(null) || replaces.length > MAX_REROUTE_REPLACES) {
         res.status(400).json({ code: "invalid_replaces", error: "replaces must be a short list of agent keys." });
         return;
       }

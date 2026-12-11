@@ -148,7 +148,7 @@ async function withServer<T>(run: (call: (accountId: string | null, method: "GET
 const room = (a: Seeded) => encodeURIComponent(a.room.id);
 
 /** One worker long-poll through the real route, with a short hold. */
-async function workerPoll(a: Seeded, index: number, after: string, timeout = "1000", identity = a.identity(index)) {
+async function workerPoll(a: Seeded, index: number, after: string, timeout = "1000", identity = a.identity(index), overrides: Record<string, unknown> = {}) {
   const handlers = new Map<string, (req: unknown, res: unknown) => Promise<void>>();
   const app = {
     get(routePath: RegExp, handler: (req: unknown, res: unknown) => Promise<void>) { handlers.set(routePath.toString(), handler); },
@@ -174,6 +174,7 @@ async function workerPoll(a: Seeded, index: number, after: string, timeout = "10
     beginRoomAgentDelivery: async () => ({
       identity, checkCredential: async () => true, end: async () => undefined,
     }),
+    ...overrides,
   } as never);
   const handler = handlers.get("/^\\/rooms\\/(.+)\\/messages\\/poll$/");
   assert.ok(handler);
@@ -378,6 +379,51 @@ test("the next untagged message continues with the agent the sender chose", skip
   assert.equal((await accountRouting!.getRecentHumanConversationRecipient(client!.db, a.room.id, next))?.agentKey, a.key(1));
 });
 
+test("a replaced agent that answers all the same does not get the conversation back", skip, async () => {
+  const a = await seed();
+  const sent = await a.routed("Who can check the deploy script?", [0], { 0: [0.6, 0.6], 1: [0.3, 0.4] });
+  await askAgent1(a, sent.number);
+  const nextAfter = (id: string) => accountRouting!.getRecentHumanConversationRecipient(client!.db, a.room.id, {
+    number: Number(id.slice(4)) + 1, timestamp: new Date().toISOString(), publisher_account_id: a.ownerId,
+  });
+  // Agent0 runs where nobody could stop it, and answers.
+  const stray = await a.reply(0, sent.id);
+  assert.deepEqual((await a.receipts(sent.number)).map((row) => [row.agent_key, row.receipt_state]),
+    [[a.key(0), "replied"], [a.key(1), "queued"]]);
+  assert.equal((await nextAfter(stray.message.id))?.agentKey, a.key(1), "the only answer is the replaced agent's: the chosen agent continues");
+  const chosen = await a.reply(1, sent.id);
+  assert.equal((await nextAfter(chosen.message.id))?.agentKey, a.key(1), "both answered: the chosen agent continues");
+
+  // A follow-up in the message's thread goes to the chosen agent too.
+  const follow = await a.send("And the rollback?", { thread_root_message_id: sent.id, reply_to_message_id: sent.id });
+  const owners = await accountRouting!.getHumanThreadRootRecipientOwners(
+    client!.db, a.room.id, sent.number, Number(follow.message.id.slice(4)), [a.key(0), a.key(1)]);
+  assert.deepEqual([...owners.keys()], [a.key(1)]);
+});
+
+test("Ask instead replaces only the agents routing chose, and two requests at once give one receipt", skip, async () => {
+  const a = await seed();
+  const sent = await a.routed("Who can check the migration?", [0], { 0: [0.5, 0.7], 1: [0.4, 0.6], 2: [0.2, 0.3] });
+  const ask = (index: number, replaces: number[]) => reroutes!.rerouteMessageToAgent({
+    roomId: a.room.id, messageNumber: sent.number, agentKey: a.key(index), replaces: replaces.map(a.key), requesterAccountId: a.ownerId,
+  });
+  // The desktop app and the web ask for the same agent at the same moment.
+  const both = await Promise.all([ask(1, []), ask(1, [])]);
+  assert.deepEqual(both.map((result) => result.status).sort(), ["already_asked", "rerouted"]);
+
+  // Agent1 was asked by hand. A later "Ask instead" names it, and takes only routing's own choice.
+  const third = await ask(2, [0, 1]);
+  assert.deepEqual(third.status === "rerouted" && third.replaced_agent_keys, [a.key(0)]);
+  assert.deepEqual((await a.receipts(sent.number)).map((row) => [row.agent_key, row.receipt_state]),
+    [[a.key(0), "replaced"], [a.key(1), "queued"], [a.key(2), "queued"]]);
+
+  await withServer(async (call) => {
+    const many = Array.from({ length: reroutes!.MAX_REROUTE_REPLACES + 1 }, (_, index) => `${a.ownerId}/extra${index}`);
+    const refused = await call(a.ownerId, "POST", `/rooms/${room(a)}/messages/${sent.id}/reroute`, { agent_key: a.key(3), replaces: many });
+    assert.deepEqual([refused.status, refused.body.code], [400, "invalid_replaces"]);
+  });
+});
+
 /** The hand-over state of one rerouted message for one agent. */
 async function handOver(a: Seeded, number: number, index = 1) {
   const { rows } = await client!.pool.query<{
@@ -526,9 +572,9 @@ test("an open poll repeats an unconfirmed hand-over when it is due, not at its o
 });
 
 /** A second worker session of agent 1: the same agent, started again. */
-async function secondSession(a: Seeded) {
+async function secondSession(a: Seeded, label = "Agent1 again") {
   const session = await api!.createRoomAgentSession({
-    room_id: a.room.id, session_kind: "worker", runtime: "codex", actor_label: "Agent1 again", agent_key: a.key(1),
+    room_id: a.room.id, session_kind: "worker", runtime: "codex", actor_label: label, agent_key: a.key(1),
     display_name: "Agent1", owner_account_id: a.ownerId, owner_label: a.ownerId, ide_label: "Codex",
   });
   assert.notEqual(session.session_id, a.sessions[1]!.session_id);
@@ -557,16 +603,55 @@ test("a second session that the receipt does not belong to takes nothing and blo
   const later = await a.send("@Agent2 a later message for another agent");
   await askAgent1(a, sent.number);
   // The first session still runs: the receipt is its own.
-  const stray = await workerPoll(a, 1, later.message.id, "200", await secondSession(a));
+  const strayIdentity = await secondSession(a);
+  const stray = await workerPoll(a, 1, later.message.id, "200", strayIdentity);
   assert.deepEqual((await stray.body).messages, []);
   await stray.done();
   assert.deepEqual(await handOver(a, sent.number),
-    { delivery_attempts: 0, delivered_session_id: null, delivered: false, settled: false }, "its claim went back whole");
+    { delivery_attempts: 0, delivered_session_id: null, delivered: false, settled: false }, "it took nothing");
+  // It does not claim at all: no attempt is used, and the receipt's session is not made to wait.
+  assert.deepEqual(await reroutes!.claimLateRerouteDeliveries({
+    roomId: a.room.id, agentKey: a.key(1), agentSessionId: strayIdentity.agent_session_id, cursorNumber: sent.number,
+  }), { messageNumbers: [], retryAfterMs: null });
 
   const poll = await workerPoll(a, 1, later.message.id);
   const body = await poll.body;
   await poll.done();
   assert.deepEqual(body.messages.map((message: any) => message.id), [sent.id], "the receipt's own session takes it at once");
+});
+
+test("when the receipt's session ended and two sessions run, neither takes the message; the one that stays takes it", skip, async () => {
+  const a = await seed();
+  const sent = await a.routed("Who can check the deploy script?", [0], { 0: [0.6, 0.6], 1: [0.3, 0.4] });
+  await askAgent1(a, sent.number);
+  const second = await secondSession(a);
+  const third = await secondSession(a, "Agent1 once more");
+  await api!.endRoomAgentSession({ session_id: a.sessions[1]!.session_id, room_id: a.room.id });
+  const claim = (identity: { agent_session_id: string }) => reroutes!.claimLateRerouteDeliveries({
+    roomId: a.room.id, agentKey: a.key(1), agentSessionId: identity.agent_session_id, cursorNumber: sent.number,
+  });
+  // No session has the right to the receipt, so no poll writes to the row again and again.
+  for (const identity of [second, third, second]) assert.deepEqual(await claim(identity), { messageNumbers: [], retryAfterMs: null });
+  assert.deepEqual(await handOver(a, sent.number), { delivery_attempts: 0, delivered_session_id: null, delivered: false, settled: false });
+  await api!.endRoomAgentSession({ session_id: third.agent_session_id, room_id: a.room.id });
+  assert.deepEqual((await claim(second)).messageNumbers, [sent.number], "the agent's only live session takes it");
+});
+
+test("a forward read that fails gives the claimed message back, with no attempt lost", skip, async () => {
+  const a = await seed();
+  const sent = await a.routed("Who can check the deploy script?", [0], { 0: [0.6, 0.6], 1: [0.3, 0.4] });
+  const later = await a.send("@Agent2 a later message for another agent");
+  await askAgent1(a, sent.number);
+  const failed = await workerPoll(a, 1, later.message.id, "200", a.identity(1), {
+    getMessagesAfter: async () => { throw new Error("the read failed"); },
+  });
+  assert.equal((await failed.body).error, "Messages could not be fetched.");
+  await failed.done();
+  assert.deepEqual(await handOver(a, sent.number), { delivery_attempts: 0, delivered_session_id: null, delivered: false, settled: false });
+  const poll = await workerPoll(a, 1, later.message.id);
+  const body = await poll.body;
+  await poll.done();
+  assert.deepEqual(body.messages.map((message: any) => message.id), [sent.id], "the next poll takes it at once");
 });
 
 test("an agent whose session ended with no other session is shown as unavailable, and the hand-over ends", skip, async () => {

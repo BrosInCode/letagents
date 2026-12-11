@@ -251,6 +251,8 @@ const othersOpen = ref(false);
 const otherQuery = ref("");
 const otherSearch = ref<HTMLInputElement | null>(null);
 let askingTimer: ReturnType<typeof setTimeout> | null = null;
+/** Counts the requests of this popover. An answer that is not the newest one's changes nothing. */
+let askRequest = 0;
 const position = shallowRef<Record<string, string>>({});
 /** The side of the mark the popover opened on. It keeps that side while it is open, so a row never moves away from the pointer. */
 const side = ref<"below" | "above">("below");
@@ -354,7 +356,9 @@ function ask(agent: { agentKey: string; displayName: string }): void {
   const request = opened.value;
   if (!request || asking.value) return;
   asking.value = agent.agentKey;
+  const mine = ++askRequest;
   emit("ask", request.messageId, request.threadRootId, { agentKey: agent.agentKey, displayName: agent.displayName, mention: props.mentionFor(agent.agentKey, agent.displayName) }, (sent) => {
+    if (mine !== askRequest) return;
     asking.value = null;
     if (sent) close(false);
   });
@@ -364,7 +368,10 @@ function reroute(agent: Askable): void {
   const request = opened.value;
   if (!request || asking.value) return;
   asking.value = agent.agentKey;
+  const mine = ++askRequest;
   emit("reroute", request.messageId, { agentKey: agent.agentKey, displayName: agent.displayName }, replaceable.value.map((entry) => entry.agentKey), (sent) => {
+    // The popover closed, or moved to another message, while the request ran.
+    if (mine !== askRequest) return;
     if (askingTimer) clearTimeout(askingTimer);
     if (!sent) { asking.value = null; return; }
     // The button stays busy until the receipt shows the agent; this is the limit of that wait.
@@ -477,6 +484,7 @@ watch(() => opened.value?.messageId, async (messageId, previous) => {
   if (copyTimer) clearTimeout(copyTimer);
   copied.value = false;
   asking.value = null;
+  askRequest += 1;
   if (askingTimer) clearTimeout(askingTimer);
   othersOpen.value = false;
   otherQuery.value = "";
