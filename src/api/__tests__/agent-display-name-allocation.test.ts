@@ -6,7 +6,10 @@ import {
   allocateAgentDisplayName,
   isNameHeldByAnotherAgent,
   nameComesFreeAtMs,
+  MAX_NAME_PROOFS,
+  parseNameProofs,
   resolveSupervisedWorkerDisplayName,
+  selectProvenNameHolders,
   selectReleasableNameHolders,
   type RoomWorkerNameHolder,
 } from "../rooms/agent-display-name-allocation.js";
@@ -18,7 +21,10 @@ import {
   agentProcessGoneSoonAtMs,
   hasAgentProcessExited,
   AGENT_PROCESS_GONE_ON_SAME_HOST_AFTER_MS,
+  ACTIVE_AGENT_PRESENCE_WINDOW_MS,
   isAgentProcessGone,
+  isAgentProcessPresent,
+  passesNameOnProof,
 } from "../../shared/agent-presence.js";
 
 function holder(
@@ -338,6 +344,107 @@ test("a name passes on only from a session of the same owner whose process is go
     released.map((entry) => entry.session_id).sort(),
     ["gone", "keyed", "offline-durable", "own-other-process", "respelled"],
   );
+});
+
+test("a session shows it may be there by a connection, a recent room call, or a connection that just closed", () => {
+  const now = Date.parse("2026-12-10T03:17:35.000Z");
+  const at = (msAgo: number) => new Date(now - msAgo).toISOString();
+  const observer = { now_ms: now };
+  const long = 20 * 60_000;
+  assert.equal(isAgentProcessPresent({ delivery_connected: true }, observer), true, "a delivery connection open now");
+  assert.equal(isAgentProcessPresent({ process_seen_at: at(10_000), process_disconnected_at: null, agent_heard_at: at(long) },
+    observer), true, "an open process connection");
+  assert.equal(isAgentProcessPresent({ process_seen_at: at(10_000), process_disconnected_at: at(20_000), agent_heard_at: at(long) },
+    observer), true, "a connection reopened after it dropped");
+  assert.equal(isAgentProcessPresent({ process_seen_at: at(ACTIVE_AGENT_PRESENCE_WINDOW_MS + 1), process_disconnected_at: null,
+    agent_heard_at: at(long) }, observer), false, "a connection the server has not written to for longer than the window");
+  // A connection that closed a moment ago may be a gap the process
+  // reconnects across, unless the process said it was exiting.
+  const closed = (msAgo: number, connection = "closed-connection") => ({ process_seen_at: at(msAgo),
+    process_disconnected_at: at(msAgo), process_connection_id: connection, agent_heard_at: at(long) });
+  assert.equal(isAgentProcessPresent(closed(4_000), observer), true);
+  assert.equal(isAgentProcessPresent(closed(AGENT_PROCESS_GONE_ON_SAME_HOST_AFTER_MS + 1), observer), false);
+  assert.equal(isAgentProcessPresent(closed(4_000, AGENT_PROCESS_EXITED), observer), false);
+  // A room call within the window, whatever its client: a proof cannot tell
+  // the chat that restarted from another chat on the same machine.
+  assert.equal(isAgentProcessPresent({ ...closed(long), agent_heard_at: at(5_000) }, observer), true);
+  assert.equal(isAgentProcessPresent({ process_seen_at: null, process_host_id: "host_a", agent_heard_at: at(5_000) }, observer),
+    true, "a newer client whose process connection never opened");
+  assert.equal(isAgentProcessPresent({ process_seen_at: null, last_seen_at: at(5_000), agent_heard_at: at(5_000) }, observer),
+    true, "an older client");
+  assert.equal(isAgentProcessPresent({ process_seen_at: null, last_seen_at: at(120_000), agent_heard_at: at(120_000) }, observer),
+    false);
+
+  // A proof passes a name on only from a session that is not there, and never
+  // from a live session that could not recover: a durable worker on an older
+  // client, which cannot start again once its session has ended.
+  const olderClient = { process_seen_at: null, process_host_id: null, last_seen_at: at(120_000), agent_heard_at: at(120_000) };
+  assert.equal(passesNameOnProof({ ...olderClient, agent_instance_id: "f4819709-instance" }, observer), true);
+  assert.equal(passesNameOnProof({ ...olderClient, agent_instance_id: `worker_${"a".repeat(32)}` }, observer), false);
+  assert.equal(passesNameOnProof({ ...olderClient, agent_instance_id: `worker_${"a".repeat(32)}`,
+    ended_at: at(60_000) }, observer), true, "an ended one has nothing left to lose");
+  assert.equal(passesNameOnProof({ ...olderClient, agent_instance_id: `worker_${"a".repeat(32)}`,
+    process_host_id: "host_a" }, observer), true, "a newer client starts its worker again");
+  assert.equal(passesNameOnProof({ ...olderClient, agent_instance_id: "f4819709-instance", delivery_connected: true }, observer),
+    false);
+});
+
+test("a name passes at once from a holder whose credential the caller showed, unless the holder is there", () => {
+  const now = Date.parse("2026-12-10T03:17:35.000Z");
+  const base = { owner_account_id: "acct_owner", display_name: "ValleyFox" };
+  // The session an older client left behind: no evidence, silent 23 minutes.
+  const leftBehind = holder({ ...base, agent_key: "EmmyMay/timberriver", session_id: "agent_session_1605",
+    agent_instance_id: "f4819709", last_seen_at: new Date(now - 23 * 60_000).toISOString() });
+  const connected = holder({ ...base, agent_key: "EmmyMay/a", session_id: "connected",
+    process_seen_at: new Date(now - 5_000).toISOString(), process_disconnected_at: null });
+  const polling = holder({ ...base, agent_key: "EmmyMay/b", session_id: "polling", delivery_connected: true });
+  const otherOwner = holder({ ...base, agent_key: "Someone/c", session_id: "other_owner", owner_account_id: "acct_other" });
+  const supervised = holder({ ...base, agent_key: "EmmyMay/d", session_id: "supervised", supervisor_grant_id: "grant_1" });
+  const ownInstance = holder({ ...base, agent_key: "EmmyMay/reefsunlit", session_id: "own", agent_instance_id: "260d48ba" });
+  const otherName = holder({ ...base, agent_key: "EmmyMay/e", session_id: "other_name", display_name: "WaveSwift" });
+  const unproven = holder({ ...base, agent_key: "EmmyMay/f", session_id: "unproven" });
+  // A proof from another machine was carried there in a copied state file.
+  const elsewhere = holder({ ...base, agent_key: "EmmyMay/g", session_id: "elsewhere", process_host_id: "host_b" });
+  const holders = [leftBehind, connected, polling, otherOwner, supervised, ownInstance, otherName, unproven, elsewhere];
+  const ask = (displayName: string) => selectProvenNameHolders({
+    display_name: displayName, owner_account_id: "acct_owner", agent_key: "EmmyMay/reefsunlit", agent_instance_id: "260d48ba",
+    process_host_id: "host_a",
+    proven_session_ids: new Set(holders.filter((h) => h !== unproven).map((h) => h.session_id)),
+    holders, now_ms: now,
+  }).map((h) => h.session_id);
+
+  // Without the proof the silent session keeps the name for an hour.
+  assert.equal(isAgentProcessGone(leftBehind, { now_ms: now }), false);
+  assert.deepEqual(ask("ValleyFox"), ["agent_session_1605"]);
+  assert.deepEqual(ask("valley fox"), ["agent_session_1605"], "names compare as mentions do");
+  assert.deepEqual(ask("Nobody"), []);
+  assert.deepEqual(selectProvenNameHolders({
+    display_name: "ValleyFox", owner_account_id: "acct_owner", agent_key: "EmmyMay/reefsunlit", agent_instance_id: "260d48ba",
+    process_host_id: "host_a", proven_session_ids: new Set(), holders, now_ms: now,
+  }), [], "no proof, no release");
+});
+
+test("name proofs are hashes, few, and well formed", () => {
+  const digest = "a".repeat(64);
+  assert.deepEqual(parseNameProofs(undefined), []);
+  assert.deepEqual(parseNameProofs(null), []);
+  assert.deepEqual(parseNameProofs([{ session_id: " s1 ", session_token_sha256: digest.toUpperCase() }]),
+    [{ session_id: "s1", session_token_sha256: digest }]);
+  assert.deepEqual(parseNameProofs([
+    { session_id: "s1", session_token_sha256: digest },
+    { session_id: "s1", session_token_sha256: "b".repeat(64) },
+  ]), [{ session_id: "s1", session_token_sha256: "b".repeat(64) }], "one proof per session");
+  for (const malformed of [
+    "s1", {}, [{ session_id: "s1" }], [{ session_id: "s1", session_token: "raw-token" }],
+    [{ session_id: "s1", session_token_sha256: "abc" }], [{ session_id: "", session_token_sha256: digest }],
+    [{ session_id: "x".repeat(241), session_token_sha256: digest }],
+  ]) {
+    assert.equal(parseNameProofs(malformed), null, JSON.stringify(malformed).slice(0, 80));
+  }
+  // Proofs past the limit are left unread, not refused: they are optional.
+  const many = Array.from({ length: MAX_NAME_PROOFS + 3 }, (_, index) => ({ session_id: `s${index}`, session_token_sha256: digest }));
+  assert.deepEqual(parseNameProofs(many)!.map((proof) => proof.session_id),
+    many.slice(0, MAX_NAME_PROOFS).map((proof) => proof.session_id));
 });
 
 test("avatar presentation accepts the catalog and bounded PNGs, never remote or active content", async () => {

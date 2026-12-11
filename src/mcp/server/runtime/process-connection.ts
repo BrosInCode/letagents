@@ -245,6 +245,11 @@ export function holdProcessConnection(session: StoredAgentSessionState | null | 
   void hold(connection);
 }
 
+/** Whether this process holds the process connection of a session. */
+export function holdsProcessConnection(sessionId: string): boolean {
+  return held.has(sessionId);
+}
+
 /** Stop holding it, because this process ended the session itself. */
 export function releaseProcessConnection(sessionId: string): void {
   held.get(sessionId)?.controller.abort();
