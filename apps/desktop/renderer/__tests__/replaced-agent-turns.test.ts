@@ -278,7 +278,8 @@ test("the stop of a replaced turn leaves every other turn alone", async (t) => {
 test("the room sends the replaced-turn stop through the path that needs no Inspector", () => {
   const source = readFileSync(new URL("../src/composables/room-shell/useRoomShellDelivery.ts", import.meta.url), "utf8");
   const wiring = source.slice(source.indexOf("...useReplacedAgentTurns({"));
-  assert.match(wiring, /stopTurn: replacedTurnStop\(context as ReplacedTurnStopContext\),/);
+  // The context keeps its own types here, so the compiler checks every name the stop reads.
+  assert.match(wiring, /stopTurn: replacedTurnStop\(context as typeof app & RoomShellContextOf<"inputs" \| "useRoomShellState">\),/);
   // The Inspector's action returns early while its agent is not open, and sends nothing.
   assert.doesNotMatch(wiring, /runAgentInspectorAction/);
 });

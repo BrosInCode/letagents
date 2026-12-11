@@ -54,7 +54,7 @@ test("Ask on a routed message gives the same message to the agent: no second mes
   assert.match(popover, /const askWord = computed\(\(\) => replaceable\.value\.length \? "Ask instead" : "Ask"\);/);
   // The server cannot stop a turn: the app that runs the replaced agent does.
   assert.match(shell, /@stop-replaced-agents="stopReplacedAgents"/);
-  assert.match(delivery, /\.\.\.useReplacedAgentTurns\(\{[\s\S]*?stopTurn: replacedTurnStop\(context as ReplacedTurnStopContext\),[^\n]*\s*\}\),/);
+  assert.match(delivery, /\.\.\.useReplacedAgentTurns\(\{[\s\S]*?stopTurn: replacedTurnStop\(context as typeof app & RoomShellContextOf<"inputs" \| "useRoomShellState">\),[^\n]*\s*\}\),/);
 });
 
 test("receipts load in batches, refresh on the live Message info event, and reset per room", () => {
