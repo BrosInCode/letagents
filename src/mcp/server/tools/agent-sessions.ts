@@ -60,8 +60,9 @@ function nameNoticeField(
   asked: string | null | undefined,
   given: string,
   previous?: string | null,
+  base?: string | null,
 ): { name_notice?: string } {
-  const notice = describeNameChange({ asked, given, previous });
+  const notice = describeNameChange({ asked, given, previous, base });
   return notice ? { name_notice: notice } : {};
 }
 
@@ -368,7 +369,8 @@ export function registerAgentSessionTools(server: McpServer): void {
                 agent_session: toPublicAgentSession(session),
                 agent_session_id: session.session_id,
                 ...(session.session_kind === "worker"
-                  ? nameNoticeField(askedDisplayName, session.display_name, replacementSession?.display_name)
+                  ? nameNoticeField(askedDisplayName, session.display_name, replacementSession?.display_name,
+                    requestedBaseDisplayName)
                   : {}),
                 ...describeAdoptedTaskLeases(readAdoptedTaskLeases(created.adopted_task_leases)),
                 use_agent_session_id: "Pass this exact agent_session_id to wait_for_messages, send_message, send_thread_message, post_status, and task tools for this specific worker. Do not rely on a shared current session.",

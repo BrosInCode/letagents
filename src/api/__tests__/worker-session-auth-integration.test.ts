@@ -3057,6 +3057,10 @@ test("the store passes a name on a proof only when it checks the proof itself", 
   await assert.rejects(take("process-2", []), conflict);
   await assert.rejects(take("process-3", [{ session_id: holder.session_id, session_token_sha256: "0".repeat(64) }]), conflict);
   await assert.rejects(take("process-4", [{ ...nameProof(holder), session_id: "agent_session_elsewhere" }]), conflict);
+  // A proof is read only in the room of the registration.
+  const { getRoomAgentSessionIdsProvenBy } = await import("../db/auth/room-agent-sessions.js");
+  assert.deepEqual([...await getRoomAgentSessionIdsProvenBy(h.room.id, [nameProof(holder)])], [holder.session_id]);
+  assert.deepEqual([...await getRoomAgentSessionIdsProvenBy(`${h.room.id}-other`, [nameProof(holder)])], []);
   // A good proof, but the holder showed it is there after the route looked.
   await h.evidence.quiet(holder.session_id, 30);
   await assert.rejects(take("process-5", [nameProof(holder)]), conflict);

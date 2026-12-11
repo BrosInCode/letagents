@@ -438,10 +438,13 @@ test("name proofs are hashes, few, and well formed", () => {
     "s1", {}, [{ session_id: "s1" }], [{ session_id: "s1", session_token: "raw-token" }],
     [{ session_id: "s1", session_token_sha256: "abc" }], [{ session_id: "", session_token_sha256: digest }],
     [{ session_id: "x".repeat(241), session_token_sha256: digest }],
-    Array.from({ length: MAX_NAME_PROOFS + 1 }, (_, index) => ({ session_id: `s${index}`, session_token_sha256: digest })),
   ]) {
     assert.equal(parseNameProofs(malformed), null, JSON.stringify(malformed).slice(0, 80));
   }
+  // Proofs past the limit are left unread, not refused: they are optional.
+  const many = Array.from({ length: MAX_NAME_PROOFS + 3 }, (_, index) => ({ session_id: `s${index}`, session_token_sha256: digest }));
+  assert.deepEqual(parseNameProofs(many)!.map((proof) => proof.session_id),
+    many.slice(0, MAX_NAME_PROOFS).map((proof) => proof.session_id));
 });
 
 test("avatar presentation accepts the catalog and bounded PNGs, never remote or active content", async () => {

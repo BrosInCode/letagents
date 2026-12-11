@@ -78,11 +78,15 @@ export function collectNameProofs(input: {
 export function describeNameChange(input: {
   asked: string | null | undefined;
   given: string;
+  /** The name it had here already, if any. */
   previous?: string | null;
+  /** The base of a decorated label it asked for, which the room may give back instead. */
+  base?: string | null;
 }): string | null {
   const asked = input.asked?.trim();
-  if (!asked || nameKey(asked) === nameKey(input.given)) return null;
-  if (input.previous?.trim() && nameKey(input.previous.trim()) === nameKey(input.given)) return null;
+  if (!asked) return null;
+  const given = nameKey(input.given);
+  if ([asked, input.previous, input.base].some((name) => name?.trim() && nameKey(name.trim()) === given)) return null;
   return `"${asked}" is held by another session in this room, so this chat was registered as "${input.given}". `
     + `Mentions of @${asked} do not reach this chat. Tell the people in the room to write @${input.given}, `
     + `and call yourself ${input.given} from now on.`;

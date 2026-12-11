@@ -124,13 +124,15 @@ export const MAX_NAME_PROOFS = 8;
 /**
  * `name_proofs`: for sessions that held the name being asked for, the SHA-256
  * of the credential the caller's MCP server saved when it registered them.
- * Absent means none. Null when the value is malformed.
+ * Absent means none. Null when the value is malformed. Proofs past the limit
+ * are left unread rather than refused: they are optional, and a client that
+ * sends more must still be able to register.
  */
 export function parseNameProofs(value: unknown): RoomAgentSessionNameProof[] | null {
   if (value === undefined || value === null) return [];
-  if (!Array.isArray(value) || value.length > MAX_NAME_PROOFS) return null;
+  if (!Array.isArray(value)) return null;
   const proofs = new Map<string, RoomAgentSessionNameProof>();
-  for (const entry of value) {
+  for (const entry of value.slice(0, MAX_NAME_PROOFS)) {
     const sessionId = typeof entry?.session_id === "string" ? entry.session_id.trim() : "";
     const digest = typeof entry?.session_token_sha256 === "string" ? entry.session_token_sha256.trim().toLowerCase() : "";
     if (!sessionId || sessionId.length > 240 || !/^[0-9a-f]{64}$/.test(digest)) return null;

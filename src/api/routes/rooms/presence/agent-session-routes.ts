@@ -74,7 +74,6 @@ import {
   allocateAgentDisplayName,
   isNameHeldByAnotherAgent,
   isProofFromHoldersMachine,
-  MAX_NAME_PROOFS,
   nameComesFreeAtMs,
   parseNameProofs,
   selectProvenNameHolders,
@@ -267,7 +266,7 @@ export function registerAgentSessionRoutes(
       const nameProofs = parseNameProofs(name_proofs);
       if (!nameProofs) {
         res.status(400).json({
-          error: `name_proofs must be a list of at most ${MAX_NAME_PROOFS} { session_id, session_token_sha256 } pairs.`,
+          error: "name_proofs must be a list of { session_id, session_token_sha256 } pairs.",
           code: "invalid_name_proof",
         });
         return;

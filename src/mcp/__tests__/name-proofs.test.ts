@@ -87,6 +87,8 @@ test("a chat is told when the room gave it another name, and only then", () => {
   assert.equal(describeNameChange({ asked: "ValleyFox", given: "RidgeHarbor", previous: "RidgeHarbor" }), null,
     "a chat that had the name here already was told when it got it");
   assert.ok(describeNameChange({ asked: "ValleyFox", given: "RidgeHarbor", previous: "ValleyFox" }));
+  assert.equal(describeNameChange({ asked: "MistyMorrow 2", given: "MistyMorrow", base: "MistyMorrow" }), null,
+    "a decorated label the room gave back as its base");
 });
 
 function registerHandler() {
