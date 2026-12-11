@@ -189,6 +189,11 @@ test("a chat that lost its worker_id has it back by saying so, and is handed nob
     assert.doesNotMatch(fresh.name_notice, /recover_lost_worker/);
     assert.ok(h.registrations.at(-1)!.name_proofs.some((proof: { session_id: string }) =>
       proof.session_id === first.agent_session.session_id));
+    // It is told once, when it gets the name, not each time it reconnects.
+    const freshAgain = await h.call(elsewhere, "register_agent_session",
+      { room_id: "room_shared", display_name: "Juniper", registration_key: "chat-d-key" });
+    assert.equal(freshAgain.agent_session.display_name, fresh.agent_session.display_name);
+    assert.equal(freshAgain.name_notice, undefined);
     const notHere = await h.attempt(elsewhere, "register_agent_session",
       { room_id: "room_shared", display_name: "Cedar", recover_lost_worker: true });
     assert.equal(notHere.failed, true);
@@ -230,6 +235,16 @@ test("a chat whose MCP process restarted shows the room the session it had under
       }], JSON.stringify(args));
       assert.equal(JSON.stringify(body).includes(token), false, "the credential itself is never sent");
     }
+
+    // The chat that had the worker reconnects it by its key. The session it
+    // had is the one it replaces, and is not offered as a proof.
+    const reconnected = await h.call(after, "register_agent_session",
+      { room_id: "room_shared", display_name: "ValleyFox", registration_key: "chat-before-restart" });
+    assert.equal(reconnected.worker_id, first.worker_id);
+    const own = h.registrations.at(-1)!;
+    assert.equal(own.agent_instance_id, first.worker_id);
+    assert.equal((own.name_proofs ?? []).some((proof: { session_id: string }) =>
+      proof.session_id === first.agent_session.session_id), false);
   } finally {
     await h.close();
   }

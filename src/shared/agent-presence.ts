@@ -196,24 +196,26 @@ export function agentProcessGoneSoonAtMs(
 }
 
 /**
- * Whether the session shows, right now, that its process is there: it holds
- * a delivery connection open, it holds a process connection the server has
- * written to within the presence window, or it made a room call within that
- * window after its process connection closed. The last is the agent refuting
- * a connection that may have been refused or stalled, as in
- * isAgentProcessGone.
+ * Whether the session shows, lately, that its process is there.
  *
- * A session whose client never opened a process connection shows it is there
- * only by its delivery connection. Its activity is no such sign: the chat
- * that restarted made those calls too, a moment before it did.
+ * A name proof shows that the caller's machine had the session, and any chat
+ * on that machine could show it. So, for a proof, anything that may be the
+ * holder's own process counts: an open delivery connection, a room call
+ * within the presence window, a process connection the server has written to
+ * within that window, or one that closed moments ago without the process
+ * saying it was exiting, which may be a gap it reconnects across.
  */
 export function isAgentProcessPresent(session: AgentProcessEvidence, observer: AgentProcessObserver): boolean {
   if (session.delivery_connected) return true;
   const { processSeenMs, disconnectedMs, heardMs } = readEvidence(session);
+  const within = (ms: number, windowMs: number) => observer.now_ms - ms <= windowMs;
+  if (within(heardMs, ACTIVE_AGENT_PRESENCE_WINDOW_MS)) return true;
   if (processSeenMs === null) return false;
-  const recent = (ms: number) => observer.now_ms - ms <= ACTIVE_AGENT_PRESENCE_WINDOW_MS;
-  if (disconnectedMs === null || disconnectedMs < processSeenMs) return recent(processSeenMs);
-  return heardMs > disconnectedMs && recent(heardMs);
+  if (disconnectedMs === null || disconnectedMs < processSeenMs) {
+    return within(processSeenMs, ACTIVE_AGENT_PRESENCE_WINDOW_MS);
+  }
+  if (session.process_connection_id === AGENT_PROCESS_EXITED) return false;
+  return within(disconnectedMs, AGENT_PROCESS_GONE_ON_SAME_HOST_AFTER_MS);
 }
 
 /**

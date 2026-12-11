@@ -84,6 +84,9 @@ test("a chat is told when the room gave it another name, and only then", () => {
   assert.equal(describeNameChange({ asked: "valleyfox", given: "ValleyFox" }), null, "the same name to a mention");
   assert.equal(describeNameChange({ asked: undefined, given: "RidgeHarbor" }), null, "nothing asked, nothing to tell");
   assert.equal(describeNameChange({ asked: "  ", given: "RidgeHarbor" }), null);
+  assert.equal(describeNameChange({ asked: "ValleyFox", given: "RidgeHarbor", previous: "RidgeHarbor" }), null,
+    "a chat that had the name here already was told when it got it");
+  assert.ok(describeNameChange({ asked: "ValleyFox", given: "RidgeHarbor", previous: "ValleyFox" }));
 });
 
 function registerHandler() {
@@ -137,6 +140,15 @@ test("a restarted chat shows the room the session it had under its name, and hea
       assert.equal(JSON.stringify(bodies[0]).includes("token-of-agent_session_1605"), false);
       assert.match(renamed.name_notice, /Mentions of @ValleyFox do not reach this chat/);
       assert.match(renamed.name_notice, /RidgeHarbor/);
+
+      // Registering again in this process, it is given the same other name
+      // and was told already.
+      const again = JSON.parse((await register({
+        room_id: "github.com/brosincode/nod", display_name: "ValleyFox", session_kind: "worker", runtime: "claude-code",
+      })).content[0]!.text);
+      assert.equal(again.agent_session.display_name, "RidgeHarbor");
+      assert.equal(again.name_notice, undefined);
+      bodies.splice(1);
 
       // The room gave the name back: nothing to tell. The session this
       // process now runs is never offered as a proof again.

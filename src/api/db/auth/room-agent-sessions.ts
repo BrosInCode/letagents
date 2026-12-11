@@ -4,7 +4,7 @@ import { getSessionConnections } from "../messages/session-connections.js";
 import { finishReplyTurnsTx, queueReplyTurnWakes, type ReleasedReplyTurn } from "../messages/reply-turns.js";
 import { adoptTaskLeasesFromEndedSessionsTx, relabelTaskWorkTx, type AdoptedTaskLease } from "../coordination/lease-adoption.js";
 import { announceRemovedLiveActivity, deleteLiveActivityOfDepartedAgentTx } from "../reasoning.js";
-import { agentDisplayNameKey } from "../../rooms/agent-display-name-allocation.js";
+import { agentDisplayNameKey, isProofFromHoldersMachine } from "../../rooms/agent-display-name-allocation.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql } from "drizzle-orm";
 
 import { db } from "../client.js";
@@ -615,7 +615,9 @@ export async function createFencedRoomAgentSession(
       : new Set<string>();
     const passesNameOn = (holder: AgentProcessEvidence & { session_id: string }): boolean =>
       isAgentProcessGone(holder, observer)
-      || (provenIds.has(holder.session_id) && passesNameOnProof(holder, observer));
+      || (provenIds.has(holder.session_id)
+        && isProofFromHoldersMachine(holder, input.process_host_id ?? null)
+        && passesNameOnProof(holder, observer));
     const takenOver: RoomAgentSessionRow[] = [];
     if (takeover.length > 0) {
       const holders = lockedRows.filter((row) => takeover.includes(row.session_id));

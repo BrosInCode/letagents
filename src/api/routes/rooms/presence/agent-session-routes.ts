@@ -47,7 +47,6 @@ import { buildAgentActorLabel, parseAgentActorLabel } from "../../../../shared/a
 import { pickLocalCodename } from "../../../../shared/codenames.js";
 import { isMessageSenderWithinBounds } from "../../../../../shared/message-contracts.mjs";
 import {
-  AGENT_DELIVERY_LINGERS_MS,
   AGENT_PROCESS_CONNECTION_REFRESH_MS,
   passesNameOnProof,
   normalizeAgentPresenceStatus,
@@ -74,6 +73,7 @@ import {
   agentDisplayNameKey,
   allocateAgentDisplayName,
   isNameHeldByAnotherAgent,
+  isProofFromHoldersMachine,
   MAX_NAME_PROOFS,
   nameComesFreeAtMs,
   parseNameProofs,
@@ -311,10 +311,12 @@ export function registerAgentSessionRoutes(
       const provenSessionIds = requestedSessionKind === "worker" && normalizedAgentInstanceId
         ? await getRoomAgentSessionIdsProvenBy(project.id, nameProofs)
         : new Set<string>();
-      const isProvenHolder = (holder: { session_id: string; owner_account_id?: string | null; supervisor_grant_id?: string | null }) =>
-        provenSessionIds.has(holder.session_id)
+      const isProvenHolder = (holder: {
+        session_id: string; owner_account_id?: string | null; supervisor_grant_id?: string | null; process_host_id?: string | null;
+      }) => provenSessionIds.has(holder.session_id)
         && holder.owner_account_id === req.sessionAccount!.account_id
-        && !holder.supervisor_grant_id;
+        && !holder.supervisor_grant_id
+        && isProofFromHoldersMachine(holder, processHostId);
       let room = await readRoom();
       // A process that restarts registers within seconds of the one it
       // replaces. If the name it asks for is held only by sessions whose
@@ -333,20 +335,8 @@ export function registerAgentSessionRoutes(
           holders: room.holders.filter((holder) => !(isProvenHolder(holder) && passesNameOnProof(holder, { now_ms: nowMs }))),
           now_ms: nowMs,
         });
-        // The one such sign that may be only the echo of a process that has
-        // just exited: its last request for messages is held open a few
-        // seconds after it closes.
-        const askedKey = agentDisplayNameKey(askedName);
-        const provenLingers = room.holders.some((holder) => isProvenHolder(holder)
-          && !holder.ended_at
-          && agentDisplayNameKey(holder.display_name) === askedKey
-          && holder.delivery_connected
-          && passesNameOnProof({ ...holder, delivery_connected: false }, { now_ms: nowMs }));
-        const waits = [comesFreeAt, provenLingers ? nowMs + AGENT_DELIVERY_LINGERS_MS : null]
-          .filter((at): at is number => at !== null);
-        if (waits.length > 0) {
-          const until = Math.max(...waits);
-          await new Promise((resolve) => setTimeout(resolve, Math.max(0, until - Date.now()) + NAME_WAIT_MARGIN_MS));
+        if (comesFreeAt !== null) {
+          await new Promise((resolve) => setTimeout(resolve, Math.max(0, comesFreeAt - Date.now()) + NAME_WAIT_MARGIN_MS));
           room = await readRoom();
         }
       }
@@ -423,6 +413,7 @@ export function registerAgentSessionRoutes(
               owner_account_id: ownerAccountId,
               agent_key: agent.canonical_key,
               agent_instance_id: normalizedAgentInstanceId,
+              process_host_id: processHostId,
               proven_session_ids: provenSessionIds,
               holders: workerNameHolders,
               now_ms: releaseNowMs,

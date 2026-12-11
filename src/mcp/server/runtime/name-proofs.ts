@@ -72,14 +72,17 @@ export function collectNameProofs(input: {
 /**
  * What a chat is told when the room gave it another name than the one it
  * asked for. Without it the chat goes on calling itself by the old name while
- * mentions of that name reach someone else, or no one.
+ * mentions of that name reach someone else, or no one. A chat that had the
+ * given name here already was told when it got it.
  */
 export function describeNameChange(input: {
   asked: string | null | undefined;
   given: string;
+  previous?: string | null;
 }): string | null {
   const asked = input.asked?.trim();
   if (!asked || nameKey(asked) === nameKey(input.given)) return null;
+  if (input.previous?.trim() && nameKey(input.previous.trim()) === nameKey(input.given)) return null;
   return `"${asked}" is held by another session in this room, so this chat was registered as "${input.given}". `
     + `Mentions of @${asked} do not reach this chat. Tell the people in the room to write @${input.given}, `
     + `and call yourself ${input.given} from now on.`;

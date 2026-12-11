@@ -3012,6 +3012,14 @@ test("a proof takes no name from a session that shows it is there, or that is no
   await setColumn(`owner_account_id = '${ownerAccount.id}', supervisor_grant_id = 'grant_test'`);
   await refused("a supervised session");
   await setColumn("supervisor_grant_id = NULL");
+  // A newer client on another machine: the proof was carried there in a
+  // copied state file.
+  await setColumn("process_host_id = 'host_b'");
+  await refused("a session on another machine");
+  // A newer client on this machine whose process connection never opened,
+  // and that made a room call a moment ago.
+  await setColumn("process_host_id = 'host_a', agent_heard_at = NOW() - INTERVAL '10 seconds', last_seen_at = NOW() - INTERVAL '10 seconds'");
+  await refused("a recent room call");
 
   // Another chat on the same machine: the machine had its credential too,
   // but the chat is there.
@@ -3019,9 +3027,7 @@ test("a proof takes no name from a session that shows it is there, or that is no
   await refused("an open process connection");
   await h.evidence.heardAfter(holder.session_id, "closed", 300, 10);
   await refused("a room call after its process connection closed");
-  // An older client waiting for messages. The room waits out the moment
-  // such a connection outlives a process that has just exited, then looks
-  // again.
+  // An older client waiting for messages.
   await h.evidence.none(holder.session_id, 23);
   await markRoomAgentDeliveryConnected!({
     room_id: h.room.id, actor_label: holder.actor_label, agent_key: holderKey, agent_instance_id: "process-1",
@@ -3051,8 +3057,12 @@ test("the store passes a name on a proof only when it checks the proof itself", 
   await assert.rejects(take("process-2", []), conflict);
   await assert.rejects(take("process-3", [{ session_id: holder.session_id, session_token_sha256: "0".repeat(64) }]), conflict);
   await assert.rejects(take("process-4", [{ ...nameProof(holder), session_id: "agent_session_elsewhere" }]), conflict);
+  // A good proof, but the holder showed it is there after the route looked.
+  await h.evidence.quiet(holder.session_id, 30);
+  await assert.rejects(take("process-5", [nameProof(holder)]), conflict);
   assert.deepEqual(await h.stored(holder.session_id), { display_name: "ValleyFox", ended: false });
-  const taken = await take("process-5", [nameProof(holder)]);
+  await h.evidence.none(holder.session_id, 23);
+  const taken = await take("process-6", [nameProof(holder)]);
   assert.equal(taken.session.display_name, "ValleyFox");
   assert.deepEqual(await h.stored(holder.session_id), { display_name: "ValleyFox", ended: true });
 });

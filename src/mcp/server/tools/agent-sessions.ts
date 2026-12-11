@@ -52,9 +52,16 @@ function describeAdoptedTaskLeases(leases: AdoptedTaskLease[] | undefined): { re
     + "Carry on with that work, or release what is not yours to do." };
 }
 
-/** `{ name_notice }` when the room gave this chat another name than the one it asked for. */
-function nameNoticeField(asked: string | null | undefined, given: string): { name_notice?: string } {
-  const notice = describeNameChange({ asked, given });
+/**
+ * `{ name_notice }` when the room gave this chat another name than the one it
+ * asked for, and not the name it had here already.
+ */
+function nameNoticeField(
+  asked: string | null | undefined,
+  given: string,
+  previous?: string | null,
+): { name_notice?: string } {
+  const notice = describeNameChange({ asked, given, previous });
   return notice ? { name_notice: notice } : {};
 }
 
@@ -114,7 +121,7 @@ export function registerAgentSessionTools(server: McpServer): void {
             + `and lost its worker_id: call register_agent_session with recover_lost_worker true, this room_id and `
             + `display_name "${result.name_held_here}", then disconnect_agent_session for worker_id `
             + `"${result.worker.worker_id}".`,
-          } : nameNoticeField(result.worker.display_name, result.session.display_name)),
+          } : nameNoticeField(result.worker.display_name, result.session.display_name, result.previous_display_name)),
           ...describeAdoptedTaskLeases(result.adopted_task_leases),
           instruction: "Keep worker_id for this chat and pass it to room tools. After an MCP restart, reconnect with register_agent_session(worker_id, room_id). A separate chat needs its own registration_key. Credentials stay private to MCP.",
           ...(await isLocalRoomStorageEnabled(roomId) ? {} : await wakeUpFields(result.session)),
@@ -360,7 +367,9 @@ export function registerAgentSessionTools(server: McpServer): void {
                 success: true,
                 agent_session: toPublicAgentSession(session),
                 agent_session_id: session.session_id,
-                ...(session.session_kind === "worker" ? nameNoticeField(askedDisplayName, session.display_name) : {}),
+                ...(session.session_kind === "worker"
+                  ? nameNoticeField(askedDisplayName, session.display_name, replacementSession?.display_name)
+                  : {}),
                 ...describeAdoptedTaskLeases(readAdoptedTaskLeases(created.adopted_task_leases)),
                 use_agent_session_id: "Pass this exact agent_session_id to wait_for_messages, send_message, send_thread_message, post_status, and task tools for this specific worker. Do not rely on a shared current session.",
                 ...(session.session_kind === "worker" ? await wakeUpFields(session) : {}),

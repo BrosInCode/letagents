@@ -140,6 +140,19 @@ export function parseNameProofs(value: unknown): RoomAgentSessionNameProof[] | n
 }
 
 /**
+ * Whether a proof for `holder` comes from the machine that ran it. The proof
+ * is a credential saved on that machine; one shown from another machine was
+ * carried there in a copied or shared state file. A holder from a client that
+ * does not say which machine it is on cannot be checked this way.
+ */
+export function isProofFromHoldersMachine(
+  holder: { process_host_id?: string | null },
+  callerProcessHostId: string | null,
+): boolean {
+  return !holder.process_host_id || holder.process_host_id === callerProcessHostId;
+}
+
+/**
  * Holders of `display_name` whose credential the caller presented.
  *
  * An agent that restarts without a durable handle is given a new identity, so
@@ -150,14 +163,16 @@ export function parseNameProofs(value: unknown): RoomAgentSessionNameProof[] | n
  *
  * `proven_session_ids` lists the sessions whose credential matched. Holders
  * are released only on the same terms as a gone one (same owner, not
- * supervised, not the caller's own instance), and never while the holder
- * shows that its process is there: see passesNameOnProof.
+ * supervised, not the caller's own instance), only to a caller on the
+ * holder's machine, and never while the holder shows that its process is
+ * there: see passesNameOnProof.
  */
 export function selectProvenNameHolders<Holder extends RoomWorkerNameHolder>(input: {
   display_name: string;
   owner_account_id: string;
   agent_key: string;
   agent_instance_id: string | null;
+  process_host_id: string | null;
   proven_session_ids: ReadonlySet<string>;
   holders: readonly Holder[];
   now_ms: number;
@@ -170,6 +185,7 @@ export function selectProvenNameHolders<Holder extends RoomWorkerNameHolder>(inp
     if (holder.supervisor_grant_id) return false;
     if (holder.agent_key === input.agent_key && holder.agent_instance_id === input.agent_instance_id) return false;
     if (agentDisplayNameKey(holder.display_name) !== key) return false;
+    if (!isProofFromHoldersMachine(holder, input.process_host_id)) return false;
     return passesNameOnProof(holder, { now_ms: input.now_ms });
   });
 }

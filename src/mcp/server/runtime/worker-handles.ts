@@ -27,6 +27,8 @@ type WorkerConnection = {
   session: StoredAgentSessionState;
   /** The name that was asked for, when a worker this process holds has it. */
   name_held_here?: string | null;
+  /** The name this worker had in the room before this registration. */
+  previous_display_name?: string | null;
   /** Leases an earlier session of this agent held, which this one now holds. */
   adopted_task_leases?: AdoptedTaskLease[];
 };
@@ -183,6 +185,8 @@ export async function registerMcpWorker(input: {
   const key = `${getLocalStatePath()}\n${worker.worker_id}\n${roomId}`;
   const inFlight = connecting().get(key);
   if (inFlight) return inFlight;
+  const priorSessionId = worker.rooms[roomId]?.session_id;
+  const previousDisplayName = priorSessionId ? snapshot().agent_sessions?.[priorSessionId]?.display_name ?? null : null;
   const result = connectWorker(input, worker, scope, roomId, local);
   connecting().set(key, result);
   try {
@@ -192,6 +196,7 @@ export async function registerMcpWorker(input: {
     return {
       ...connection,
       ...(nameHeldHere ? { name_held_here: nameHeldHere } : {}),
+      previous_display_name: previousDisplayName,
       ...(adopted?.length ? { adopted_task_leases: adopted } : {}),
     };
   } finally {
