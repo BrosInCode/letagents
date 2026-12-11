@@ -111,6 +111,65 @@
 .room-receipt-ask:disabled { cursor: default; opacity: 0.55; }
 .room-receipt-ask:focus-visible { outline: 2px solid var(--blue-text); outline-offset: 2px; }
 @media (hover: hover) and (pointer: fine) { .room-receipt-ask:not(:disabled):hover { background: var(--text); color: var(--bg); box-shadow: none; } }
+/* The label keeps the button's width while the dots show, so the row does not move. */
+.room-receipt-ask-label { display: block; transition: opacity 120ms ease; }
+.room-receipt-ask[data-busy] { opacity: 1; }
+.room-receipt-ask[data-busy] .room-receipt-ask-label { opacity: 0; }
+.room-receipt-ask-dots { position: absolute; inset: 0; justify-content: center; color: var(--text-secondary); }
+
+/* ── Routing's next choices, and the other agents ─────────────────── */
+.room-receipt-eyebrow-next { margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+.room-receipt-why + .room-receipt-eyebrow-next { margin-top: 0; padding-top: 0; border-top: 0; }
+.room-receipt-row[data-replaced] .room-receipt-who > strong { color: var(--text-secondary); font-weight: 560; }
+.room-receipt-row[data-replaced] .room-receipt-tile { opacity: 0.55; }
+.room-receipt-reached > .room-receipt-row { transition: opacity 180ms cubic-bezier(0.23, 1, 0.32, 1); }
+@starting-style { .room-receipt-popover.is-shown .room-receipt-reached > .room-receipt-row { opacity: 0; } }
+/* The list unfolds away from the mark, the way the popover grows, so the row that opened it stays under the pointer. */
+.room-receipt-others-wrap { display: flex; flex-direction: column; margin-top: 2px; }
+.room-receipt-others-wrap[data-side="above"] { flex-direction: column-reverse; }
+.room-receipt-others-wrap[data-side="above"] .room-receipt-chevron { transform: rotate(180deg); }
+.room-receipt-others-wrap[data-side="above"] .room-receipt-others[aria-expanded="true"] .room-receipt-chevron { transform: none; }
+.room-receipt-ask.is-quiet { background: transparent; box-shadow: none; color: var(--text-secondary); font-weight: 560; }
+@media (hover: hover) and (pointer: fine) {
+  .room-receipt-ask.is-quiet:not(:disabled):hover { background: var(--accent-active); color: var(--text); }
+  .room-receipt-scroll > .room-receipt-row:hover { background: var(--accent-dim); }
+}
+.room-receipt-others .room-receipt-tile { flex: none; }
+.room-receipt-count { flex: none; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.room-receipt-others .room-receipt-chevron { margin-inline-start: auto; }
+.room-receipt-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  margin: 2px 8px 6px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  color: var(--text-tertiary);
+  transition: border-color var(--duration-fast) ease;
+}
+.room-receipt-search:focus-within { border-color: var(--border-accent); color: var(--text-secondary); }
+.room-receipt-search svg { flex: none; }
+.room-receipt-search input { width: 100%; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 0.75rem; }
+.room-receipt-search input::placeholder { color: var(--text-tertiary); }
+.room-receipt-search input::-webkit-search-cancel-button { display: none; }
+/* Four rows and the top of a fifth. The last 24px fade while more rows wait below, and only then. */
+@property --room-receipt-fade { syntax: "<length>"; inherits: false; initial-value: 0px; }
+.room-receipt-scroll {
+  max-height: 206px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--room-receipt-fade)), transparent);
+  animation: room-receipt-fade linear both;
+  animation-timeline: scroll(self);
+}
+@keyframes room-receipt-fade { 0%, 88% { --room-receipt-fade: 24px; } 100% { --room-receipt-fade: 0px; } }
+/* A searched list keeps one height, so the field does not move while you type. */
+.room-receipt-others-list.has-search .room-receipt-scroll { height: 206px; align-content: start; }
+.room-receipt-others-list .room-receipt-unread { padding: 10px 8px 12px; }
+.room-receipt-others-list.has-search .room-receipt-unread { box-sizing: border-box; height: 206px; }
+.room-receipt-others-wrap[data-side="above"] .room-receipt-others-list { margin-top: 4px; }
 
 .room-receipt-reading { margin: 0 6px; }
 .room-receipt-no-reads, .room-receipt-readers {
@@ -175,4 +234,5 @@
   .room-receipt-dots i { animation: none; opacity: 0.8; }
   .room-receipt-chevron, .room-receipt-go { transition: none; }
   .room-receipt-mark:active, .room-receipt-ask:active { transform: none; }
+  .room-receipt-reached > .room-receipt-row, .room-receipt-ask-label { transition: none; }
 }

@@ -9,6 +9,7 @@ import { db } from "../client.js";
 import {
   jev_routing_jobs,
   message_agent_receipts,
+  message_reroutes,
   messages,
   room_agent_sessions,
   task_leases,
@@ -194,6 +195,16 @@ export async function getHumanThreadRootRecipientOwners(
       LEFT JOIN ${message_agent_receipts} AS receipt
         ON receipt.message_room_id = root.room_id AND receipt.message_number = root.number
           AND receipt.room_id = root.room_id
+          -- The sender gave the message to another agent. The reroute record
+          -- decides, not the receipt state: a replaced agent that answers all
+          -- the same has a receipt that reads 'replied'.
+          AND receipt.receipt_state <> 'replaced'
+          AND NOT EXISTS (
+            SELECT 1 FROM ${message_reroutes} AS reroute
+             WHERE reroute.room_id = receipt.message_room_id
+               AND reroute.message_number = receipt.message_number
+               AND reroute.replaced_agent_keys @> to_jsonb(receipt.agent_key)
+          )
           AND receipt.agent_key IN (
             SELECT value FROM jsonb_array_elements_text(${JSON.stringify(currentAgentKeys)}::jsonb)
           )
@@ -256,6 +267,17 @@ export async function getRecentHumanConversationRecipient(
           AND captured.session_kind = 'worker'
         LEFT JOIN recent AS answer ON answer.number = receipt.reply_message_number
        WHERE receipt.message_room_id = ${roomId}
+         -- The sender gave that message to another agent: the conversation
+         -- continues with the agent they chose, not the one routing chose.
+         -- The reroute record decides, not the receipt state: a replaced
+         -- agent that answers all the same has a receipt that reads 'replied'.
+         AND receipt.receipt_state <> 'replaced'
+         AND NOT EXISTS (
+           SELECT 1 FROM ${message_reroutes} AS reroute
+            WHERE reroute.room_id = receipt.message_room_id
+              AND reroute.message_number = receipt.message_number
+              AND reroute.replaced_agent_keys @> to_jsonb(receipt.agent_key)
+         )
     )
     SELECT COUNT(*)::integer AS recipient_count,
            MIN(agent_key) AS agent_key, MIN(owner_account_id) AS owner_account_id,
@@ -487,6 +509,7 @@ export async function getMessageAccountAgentRoutings(
        ) AS captured
        WHERE receipt.message_room_id = ${roomId}
          AND receipt.message_number = ANY(${sql.param(snapshotNumbers)}::int[])
+         AND receipt.receipt_state <> 'replaced'
          AND captured.room_id = receipt.room_id
          AND captured.agent_key = receipt.agent_key
          AND captured.session_kind = 'worker'

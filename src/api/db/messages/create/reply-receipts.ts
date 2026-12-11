@@ -40,7 +40,9 @@ export async function markAnsweredReceiptsReplied(
           eq(message_agent_receipts.message_room_id, roomId),
           eq(message_agent_receipts.message_number, targetNumber),
           eq(message_agent_receipts.agent_key, publisherAgentKey),
-          inArray(message_agent_receipts.receipt_state, ["queued", "responding", "retrying", "blocked", "no_reply", "unavailable"]),
+          // `replaced`: the sender gave the message to another agent, and
+          // this one answered all the same. The answer is real, so show it.
+          inArray(message_agent_receipts.receipt_state, ["queued", "responding", "retrying", "blocked", "no_reply", "unavailable", "replaced"]),
         ));
       for (const receipt of unresolved) {
         // Compare-and-set: if a concurrent transition won between the read

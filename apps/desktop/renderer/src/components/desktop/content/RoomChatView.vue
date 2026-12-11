@@ -45,7 +45,7 @@
           @activity-calm-action="runCalmAction"
           @steer="steerComposerDraft"
           @open-event-preview="openEventPreview"
-          :delivery-receipts-by-message="deliveryReceiptsByMessage"
+          :delivery-receipts-by-message="shownDeliveryReceiptsByMessage"
           :delivery-recovery-available="deliveryRecoveryAvailable"
           :continuation-repair-available="continuationRepairAvailable"
           :room-delivery-skip-available="roomDeliverySkipAvailable"
@@ -107,7 +107,7 @@
               :search-query="searchQuery"
               :active-search-message-id="activeSearchMessageId"
               :task-reference-ids="taskReferenceIds"
-              :delivery-receipts-by-message="deliveryReceiptsByMessage"
+              :delivery-receipts-by-message="shownDeliveryReceiptsByMessage"
               :delivery-recovery-available="deliveryRecoveryAvailable"
               :continuation-repair-available="continuationRepairAvailable"
               :room-delivery-skip-available="roomDeliverySkipAvailable"
@@ -209,6 +209,7 @@
       @scroll-to-message="revealMessageFromInfo"
       @inspect-agent="emit('open-agent-detail', $event)"
       @ask="askFromReceipt"
+      @reroute="rerouteFromReceipt"
     />
   </section>
 </template>
@@ -227,8 +228,9 @@ import { provideRoomMessageReactions, useMessageViewer, useRoomMessageReactions 
 import { claudeLimitNotice } from "../../../domain/claude-usage-limit";
 import { savedModelLabel } from "../../../domain/claude-model-labels";
 import { latestFailedAgentMessage } from "../../../domain/room-message-receipts";
+import { replacedTurnsInReceipts, withoutReplacedTurnFailures } from "../../../domain/replaced-agent-turns";
 import { agentScheduledRetry } from "../../../domain/scheduled-retry";
-import { provideRoomMessageReceipts, useRoomMessageReceipts, type RoomMessageModelRecoveryAction } from "../../../composables/useRoomMessageReceipts";
+import { invalidateRoomMessageReceipts, provideRoomMessageReceipts, useRoomMessageReceipts, type RoomMessageModelRecoveryAction } from "../../../composables/useRoomMessageReceipts";
 import { buildLetAgentsMessageUrl, isLocalRoomIdentifier } from "../../../domain/room-urls";
 import type {
   DesktopAgentPresence,
@@ -283,7 +285,7 @@ import { attentionResponseAgentNames, attentionResponseAgentNamesKey } from "../
 import { buildRoomMentionDirectory, roomMentionDirectoryKey } from "../../../domain/room-mention-links";
 import { roomThreadOpenKey, roomThreadReplyKey } from "../../../composables/roomThreadReply";
 import { desktopMessageOutbox, reconcileDesktopMessageOutbox } from "../../../domain/message-outbox";
-import type { DesktopOutgoingMessageAttachment } from "../../../../../electron/ipc-types";
+import type { DesktopMessageRerouteResult, DesktopOutgoingMessageAttachment } from "../../../../../electron/ipc-types";
 
 import { deleteRoomContentKey } from "./room-chat/content-deletion";
 import { safeUserVisibleErrorDetail, errorTextForMatching } from "../../../domain/user-visible-error";
@@ -384,6 +386,8 @@ const emit = defineEmits<{
   "dismiss-event-preview": [messageId: string];
   "thread-read": [threadRootId: string, summary: DesktopRoomMessageThreadSummary];
   "stop-agent-turn": [agentId: string, approvalId: string];
+  /** The sender gave this message to another agent: these agents no longer answer it. */
+  "stop-replaced-agents": [messageId: string, agentKeys: string[]];
   "post-agent-answer-now": [agentId: string, sourceMessageId: string | null];
 }>();
 
@@ -875,6 +879,44 @@ function askFromReceipt(messageId: string, threadRootId: string | null, target: 
     done(sent);
   });
 }
+
+/**
+ * Ask instead: the same message goes to another agent. Nothing is sent again;
+ * the server adds the agent to the message and takes it from `replaces`. The
+ * agents this app runs are then stopped here, since the server cannot.
+ */
+async function rerouteFromReceipt(
+  messageId: string,
+  target: { agentKey: string; displayName: string },
+  replaces: string[],
+  done: (sent: boolean) => void,
+): Promise<void> {
+  const room = props.roomIdentifier;
+  const namespace = props.messageNamespace;
+  const reroute = desktopIpc.room?.rerouteMessage;
+  if (!room || !reroute) return done(false);
+  const result = await reroute(room, messageId, target.agentKey, replaces)
+    .catch((): DesktopMessageRerouteResult => ({ ok: false, code: null, message: "The message could not be given to that agent. Try again." }));
+  if (room !== props.roomIdentifier || namespace !== props.messageNamespace) return;
+  if (!result.ok) {
+    pushActionToast(result.message, "error", 6_000);
+    // The receipt may have changed meanwhile (the agent got the message another way).
+    if (result.code === "already_asked") invalidateRoomMessageReceipts(room);
+    return done(false);
+  }
+  invalidateRoomMessageReceipts(room);
+  if (result.replacedAgentKeys.length) emit("stop-replaced-agents", messageId, result.replacedAgentKeys);
+  done(true);
+}
+// The receipt decides too, not only that answer: the answer can be lost, and the person can ask from another window.
+watch(() => replacedTurnsInReceipts(roomSupervisorEntries.value.map((entry) => ({
+  agentKey: entry.agentKey ?? null, sourceMessageId: entry.roomAgentState?.turn.sourceMessageId ?? null,
+})), messageReceipts.receiptFor), (turns) => {
+  for (const turn of turns) emit("stop-replaced-agents", turn.messageId, [turn.agentKey]);
+});
+// The turn that "Ask instead" stopped is not shown as a fault under the message: its receipt reads "Replaced".
+const shownDeliveryReceiptsByMessage = computed(() => withoutReplacedTurnFailures(props.deliveryReceiptsByMessage,
+  (agentId) => roomSupervisorEntries.value.find((entry) => entry.id === agentId)?.agentKey, messageReceipts.receiptFor));
 
 interface ModelRecovery {
   key: string;

@@ -104,6 +104,11 @@ function createDeps() {
       close() {},
     },
     getMessageStreamCheckpoint: async () => ({ checkpoint: null, cursorExists: true }),
+    // No sender rerouted a message in these rooms; the default reads the database.
+    lateRerouteStore: {
+      claim: async () => ({ messageNumbers: [], retryAfterMs: null }), release: async () => undefined,
+      handedOver: async () => undefined, load: async () => null, activate: async (_room, _identity, page) => page,
+    },
     resolveRequestProjectRepoAccessRoomName: async (_req: unknown, project: { id: string }) => project.id,
     reauthorizeGitRoomParticipant: async () => true,
     resolveCanonicalRoomRequestId: unused,
@@ -362,6 +367,7 @@ test("registerRoomMessageRoutes preserves canonical message route order", () => 
     { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/stream$/" },
     { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/(msg_\\d+)\\/info$/" },
     { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/receipts$/" },
+    { method: "post", path: "/^\\/rooms\\/(.+)\\/messages\\/(msg_\\d+)\\/reroute$/" },
     { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/suggested-reply$/" },
     { method: "put", path: "/^\\/rooms\\/(.+)\\/messages\\/read$/" },
     { method: "get", path: "/^\\/rooms\\/(.+)\\/messages\\/reactions$/" },

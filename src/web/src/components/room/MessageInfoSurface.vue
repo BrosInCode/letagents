@@ -82,6 +82,30 @@
             <span>No agents were asked to respond.</span>
           </div>
 
+          <!-- Section: routing's next choices. Ask gives the same message to the agent; nothing is sent again. -->
+          <div v-if="infoData.routing?.candidates.length || askError" class="info-section">
+            <h4 class="section-title">{{ infoData.agents_asked.length > 0 ? 'Routing also considered' : 'Closest matches' }}</h4>
+            <div v-if="infoData.routing?.candidates.length" class="agent-list">
+              <div v-for="candidate in infoData.routing.candidates" :key="candidate.agent_key" class="agent-row candidate-row">
+                <div class="agent-avatar">{{ candidate.display_name.charAt(0).toUpperCase() }}</div>
+                <div class="agent-info">
+                  <div class="agent-name">{{ candidate.display_name }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="action-btn ask-agent"
+                  :disabled="askingAgentKey !== null"
+                  :aria-label="`Ask ${candidate.display_name} about this message`"
+                  :title="`Gives this message to ${candidate.display_name}. Nothing is sent again.`"
+                  @click="askAgent(candidate)"
+                >
+                  {{ askingAgentKey === candidate.agent_key ? 'Asking…' : 'Ask' }}
+                </button>
+              </div>
+            </div>
+            <p v-if="askError" class="ask-error" role="alert">{{ askError }}</p>
+          </div>
+
           <!-- Section: Seen by People -->
           <div v-if="infoData.seen_by_people.length > 0" class="info-section">
             <h4 class="section-title">Seen by people</h4>
@@ -150,6 +174,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useChatDialog } from './chat-message/useChatDialog'
+import { roomPath } from '../../composables/room/api'
 import {
   invalidationCoversMessage,
   lastMessageInfoInvalidation,
@@ -192,6 +217,11 @@ interface QuietObserved {
   display_name?: string
 }
 
+interface RoutingCandidate {
+  agent_key: string
+  display_name: string
+}
+
 interface MessageInfoResponse {
   message: {
     id: string
@@ -206,6 +236,8 @@ interface MessageInfoResponse {
   seen_by_people: SeenPerson[]
   agents_asked: AgentAsked[]
   also_observed: QuietObserved[]
+  /** For the sender, when conversation routing judged the message: its next choices that can be asked now. */
+  routing?: { candidates: RoutingCandidate[] }
   summary_counts: {
     seen_count: number
     asked_count: number
@@ -241,6 +273,7 @@ function formatReceiptStatus(state: string, observed?: boolean): string {
     case 'blocked': return 'Needs attention'
     case 'cancelled': return 'Cancelled'
     case 'unavailable': return 'Unavailable'
+    case 'replaced': return 'Replaced'
     default: return state
   }
 }
@@ -248,6 +281,47 @@ function formatReceiptStatus(state: string, observed?: boolean): string {
 function formatRelativeTime(timestamp: string): string {
   const date = new Date(timestamp)
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+const askingAgentKey = ref<string | null>(null)
+const askError = ref<string | null>(null)
+
+function askRefusal(code: unknown): string {
+  switch (code) {
+    case 'already_asked': return 'That agent already has this message.'
+    case 'agent_unavailable': return 'That agent is not running in this room now.'
+    case 'not_routed': return 'This message cannot be given to another agent.'
+    case 'not_found': return 'That message is no longer available.'
+    default: return 'The message could not be given to that agent. Try again.'
+  }
+}
+
+/** Ask: the same message goes to one more agent. The agents that already have it keep it. */
+async function askAgent(candidate: RoutingCandidate) {
+  if (askingAgentKey.value || !props.roomId || !props.messageId) return
+  const roomId = props.roomId
+  const messageId = props.messageId
+  askingAgentKey.value = candidate.agent_key
+  askError.value = null
+  try {
+    const res = await fetch(`${roomPath(roomId)}/messages/${encodeURIComponent(messageId)}/reroute`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent_key: candidate.agent_key, replaces: [] }),
+    })
+    if (roomId !== props.roomId || messageId !== props.messageId) return
+    if (!res.ok) {
+      const body = await res.json().catch(() => null) as { code?: unknown } | null
+      askError.value = askRefusal(body?.code)
+    }
+    // The agent moves to "Agents asked"; after a refusal the list shows what is true now.
+    await fetchInfo()
+  } catch {
+    if (roomId === props.roomId && messageId === props.messageId) askError.value = askRefusal(null)
+  } finally {
+    if (askingAgentKey.value === candidate.agent_key) askingAgentKey.value = null
+  }
 }
 
 const copiedMessageId = ref(false)
@@ -276,7 +350,8 @@ async function fetchInfo() {
   if (!infoData.value) loading.value = true
   error.value = null
   try {
-    const res = await fetch(`/api/rooms/${encodeURIComponent(props.roomId)}/messages/${encodeURIComponent(props.messageId)}/info`)
+    // The room routes have no /api prefix: with one, this read answered 404 and the card never loaded.
+    const res = await fetch(`${roomPath(props.roomId)}/messages/${encodeURIComponent(props.messageId)}/info`, { credentials: 'same-origin' })
     if (!res.ok) {
       throw new Error('Failed to load message info')
     }
@@ -324,6 +399,8 @@ onUnmounted(() => {
 watch(
   () => [props.open, props.messageId],
   ([isOpen]) => {
+    askingAgentKey.value = null
+    askError.value = null
     if (isOpen) {
       fetchInfo()
     } else {
@@ -479,6 +556,7 @@ watch(
 .status-badge.replied { color: #4ade80; }
 .status-badge.queued { color: #facc15; }
 .status-badge.failed { color: #f87171; }
+.status-badge.replaced { color: var(--muted, #71717a); }
 
 .action-btn {
   padding: 4px 10px;
@@ -491,6 +569,10 @@ watch(
   cursor: pointer;
 }
 .action-btn:hover { background: #2563eb; }
+.action-btn:disabled { opacity: 0.6; cursor: default; }
+.action-btn:disabled:hover { background: #3b82f6; }
+.ask-agent { flex-shrink: 0; min-width: 52px; }
+.ask-error { margin: 0; font-size: 0.75rem; color: #f87171; }
 
 .empty-section {
   font-size: 0.8rem;
@@ -537,6 +619,9 @@ watch(
   .agent-row { flex-wrap: wrap; }
   .agent-info { flex-basis: calc(100% - 48px); }
   .view-reply { margin-left: 38px; }
+  /* A name and its Ask button stay on one line: the name is short, and the button must stay under the thumb at the row's end. */
+  .candidate-row { flex-wrap: nowrap; }
+  .candidate-row .agent-info { flex-basis: 0; }
 }
 .message-info-surface :is(button, summary):focus-visible { outline: 2px solid var(--blue-text, #60a5fa); outline-offset: 2px; }
 </style>

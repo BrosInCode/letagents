@@ -154,6 +154,8 @@ const api: DesktopApi = {
       ipcRenderer.invoke("desktop:room:get-message-info", roomIdentifier, messageId),
     getMessageReceipts: (roomIdentifier: string, messageIds: string[]) =>
       ipcRenderer.invoke("desktop:room:get-message-receipts", roomIdentifier, messageIds),
+    rerouteMessage: (roomIdentifier: string, messageId: string, agentKey: string, replaces: string[]) =>
+      ipcRenderer.invoke("desktop:room:reroute-message", roomIdentifier, messageId, agentKey, replaces),
     getSuggestedReply: (roomIdentifier: string) =>
       ipcRenderer.invoke("desktop:room:get-suggested-reply", roomIdentifier),
     getMessagesAfter: (roomIdentifier, afterMessageId) => ipcRenderer.invoke("desktop:room:get-messages-after", roomIdentifier, afterMessageId),

@@ -971,6 +971,10 @@ jobs:
         if: matrix.group == 1
         run: node --import tsx --test --test-concurrency=1 src/api/__tests__/message-receipts-db.test.ts
 
+      - name: Test giving a routed message to another agent
+        if: matrix.group == 1
+        run: node --import tsx --test --test-concurrency=1 src/api/__tests__/message-reroute-db.test.ts
+
       - name: Test sequential reply turns
         if: matrix.group == 4
         run: node --import tsx --test --test-concurrency=1 src/api/__tests__/sequential-reply-turns.test.ts src/api/__tests__/sequential-reply-turns-db.test.ts

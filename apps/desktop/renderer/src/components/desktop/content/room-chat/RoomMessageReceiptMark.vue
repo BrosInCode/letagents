@@ -37,7 +37,7 @@ import { BellOff, Bot, Check, CircleAlert, Clock3, Minus } from "@lucide/vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import { injectRoomMessageReceipts } from "../../../../composables/useRoomMessageReceipts";
-import { orderReceiptAgents, summarizeReceipt, visibleReceipt } from "../../../../domain/message-receipt-view";
+import { orderReceiptAgents, REPLACED_STATE, summarizeReceipt, visibleReceipt } from "../../../../domain/message-receipt-view";
 import { providerIconForLabel } from "./provider-icon";
 
 const props = defineProps<{
@@ -60,7 +60,7 @@ onBeforeUnmount(() => untrack?.());
 
 const receipt = computed(() => visibleReceipt(receipts?.receiptFor(props.messageId)));
 const summary = computed(() => receipt.value ? summarizeReceipt(receipt.value) : null);
-const logoAgents = computed(() => orderReceiptAgents(receipt.value?.agents ?? []).slice(0, 3).map((agent) => ({
+const logoAgents = computed(() => orderReceiptAgents(receipt.value?.agents ?? []).filter((agent) => agent.state !== REPLACED_STATE).slice(0, 3).map((agent) => ({
   agentKey: agent.agentKey,
   icon: providerIconForLabel(agent.provider, agent.agentKey),
 })));

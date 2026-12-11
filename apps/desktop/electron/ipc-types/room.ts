@@ -412,7 +412,17 @@ export interface DesktopMessageReceipt {
   /** Null when the room has no member list (a GitHub-managed room). */
   notRead: Array<{ name: string; avatarUrl: string | null }> | null;
   noWake: DesktopMessageNoWake | null;
+  /**
+   * Conversation routing's top agents for this message, best first, the ones it
+   * woke included. Absent when routing never judged the message (an @mention).
+   */
+  routing?: { candidateAgentKeys: string[] } | null;
 }
+
+/** The answer to "give this message to another agent". `message` is ready to show. */
+export type DesktopMessageRerouteResult =
+  | { ok: true; replacedAgentKeys: string[] }
+  | { ok: false; code: string | null; message: string };
 
 export interface DesktopOutgoingMessageAttachment {
   upload_id: string;

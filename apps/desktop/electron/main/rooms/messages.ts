@@ -5,6 +5,7 @@ import type {
   DesktopMessageInfo,
   DesktopMessageNoWake,
   DesktopMessageReceipt,
+  DesktopMessageRerouteResult,
   DesktopRoomMessage,
   DesktopTaskSummary,
   DesktopRoomLatestMessage,
@@ -1294,6 +1295,7 @@ type MessageReceiptsPayload = {
     readers?: Array<{ name?: string; avatar_url?: string | null; read_at?: string }>;
     not_read?: Array<{ name?: string; avatar_url?: string | null }> | null;
     no_wake?: Record<string, unknown> | null;
+    routing?: { candidate_agent_keys?: unknown } | null;
   }>;
 };
 
@@ -1349,8 +1351,76 @@ export function mapDesktopMessageReceiptsPayload(payload: MessageReceiptsPayload
         ? receipt.not_read.flatMap((person) => person.name ? [{ name: person.name, avatarUrl: person.avatar_url ?? null }] : [])
         : null,
       noWake: mapDesktopMessageNoWake(receipt.no_wake),
+      // Present only when conversation routing judged the message. A server
+      // that sends it also takes a reroute of the message.
+      ...(receipt.routing && typeof receipt.routing === "object" ? {
+        routing: {
+          candidateAgentKeys: Array.isArray(receipt.routing.candidate_agent_keys)
+            ? receipt.routing.candidate_agent_keys.filter((key): key is string => typeof key === "string" && Boolean(key))
+            : [],
+        },
+      } : {}),
     }];
   });
+}
+
+/** What the person reads when a message could not be given to another agent. */
+function messageRerouteRefusal(code: string | null): string {
+  switch (code) {
+    case "already_asked": return "That agent already has this message.";
+    case "agent_unavailable": return "That agent is not running in this room now.";
+    case "not_routed": return "This message cannot be given to another agent.";
+    case "not_found": return "That message is no longer available.";
+    default: return "The message could not be given to that agent. Try again.";
+  }
+}
+
+/**
+ * Give one of the person's own messages to another agent, without sending it
+ * again. `replaces` are the agents conversation routing chose that the person
+ * no longer wants an answer from. Cloud rooms only: the server owns routing.
+ */
+export async function rerouteDesktopRoomMessage(input: {
+  roomIdentifier: string;
+  messageId: string;
+  agentKey: string;
+  replaces: readonly unknown[];
+}): Promise<DesktopMessageRerouteResult> {
+  const roomIdentifier = typeof input.roomIdentifier === "string" ? input.roomIdentifier.trim() : "";
+  const messageId = typeof input.messageId === "string" ? input.messageId.trim() : "";
+  const agentKey = typeof input.agentKey === "string" ? input.agentKey.trim() : "";
+  const refused = (code: string | null): DesktopMessageRerouteResult => ({ ok: false, code, message: messageRerouteRefusal(code) });
+  if (!roomIdentifier || !agentKey || !parsePositivePgIntegerScopedId(messageId, "msg")) return refused("not_found");
+  const storage = await resolveLocalAwareRoomStorageMode(roomIdentifier);
+  if (storage.effectiveMode === "local") return refused("not_routed");
+  const cloudRoomIdentifier = cloudRoomIdentifierForStorage(storage, roomIdentifier);
+  try {
+    const payload = await apiFetch<{ replaced_agent_keys?: unknown }>(
+      `/rooms/${encodeURIComponent(cloudRoomIdentifier)}/messages/${encodeURIComponent(messageId)}/reroute`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          agent_key: agentKey,
+          replaces: [...new Set(input.replaces.filter((key): key is string => typeof key === "string" && Boolean(key.trim())))],
+        }),
+      },
+    );
+    return {
+      ok: true,
+      replacedAgentKeys: Array.isArray(payload?.replaced_agent_keys)
+        ? payload.replaced_agent_keys.filter((key): key is string => typeof key === "string")
+        : [],
+    };
+  } catch (error) {
+    if (error instanceof DesktopApiError) {
+      const code = error.payload && typeof error.payload === "object" && typeof (error.payload as { code?: unknown }).code === "string"
+        ? (error.payload as { code: string }).code
+        : null;
+      // An older server has no such route.
+      return refused(error.status === 404 && code === null ? "not_routed" : code);
+    }
+    return refused(null);
+  }
 }
 
 export interface DesktopRoomSuggestedReply {

@@ -55,30 +55,9 @@
 
       <div class="room-receipt-activity">
         <h4 class="room-receipt-eyebrow">Agent activity</h4>
-        <template v-if="!agents.length">
-          <p class="room-receipt-why">{{ noWakeSentence(receipt.noWake) }}</p>
-          <ul v-if="askable.length" class="room-receipt-list" aria-label="Agents you can ask">
-            <li v-for="agent in askable" :key="agent.agentKey" class="room-receipt-row">
-              <span class="room-receipt-tile" aria-hidden="true">
-                <img v-if="agent.icon" :src="agent.icon" alt="" draggable="false" />
-                <Bot v-else :size="16" />
-              </span>
-              <span class="room-receipt-who">
-                <strong>{{ agent.displayName }}</strong>
-                <span>{{ agent.detail }}</span>
-              </span>
-              <button
-                type="button"
-                class="room-receipt-ask"
-                :disabled="asking !== null"
-                :aria-label="`Ask ${agent.displayName} in a reply to this message`"
-                @click="ask(agent)"
-              >{{ asking === agent.agentKey ? "Asking…" : "Ask" }}</button>
-            </li>
-          </ul>
-        </template>
-        <ul v-else class="room-receipt-list" aria-label="Agents this message reached">
-          <li v-for="agent in agents" :key="agent.agentKey" class="room-receipt-row">
+        <p v-if="!agents.length" class="room-receipt-why">{{ noWakeSentence(receipt.noWake) }}</p>
+        <ul v-else class="room-receipt-list room-receipt-reached" aria-label="Agents this message reached">
+          <li v-for="agent in agents" :key="agent.agentKey" class="room-receipt-row" :data-replaced="agent.state === REPLACED_STATE || undefined">
             <button
               v-if="rowAction(agent)"
               type="button"
@@ -105,13 +84,120 @@
             </span>
           </li>
         </ul>
+
+        <!--
+          Routing judged this message: its next choices, then every other agent, and the
+          same message goes to the agent. Without routing, Ask replies with a mention.
+        -->
+        <template v-if="receipt.routing">
+          <template v-if="shortlist.length">
+            <h4 class="room-receipt-eyebrow room-receipt-eyebrow-next">{{ agents.length ? "Routing also considered" : "Closest matches" }}</h4>
+            <ul class="room-receipt-list" :aria-label="agents.length ? 'Agents routing also considered' : 'Closest matches'">
+              <li v-for="agent in shortlist" :key="agent.agentKey" class="room-receipt-row">
+                <span class="room-receipt-tile" aria-hidden="true">
+                  <img v-if="agent.icon" :src="agent.icon" alt="" draggable="false" />
+                  <Bot v-else :size="16" />
+                </span>
+                <span class="room-receipt-who">
+                  <strong>{{ agent.displayName }}</strong>
+                  <span>{{ agent.detail }}</span>
+                </span>
+                <button
+                  type="button"
+                  class="room-receipt-ask"
+                  :data-busy="asking === agent.agentKey || undefined"
+                  :disabled="asking !== null"
+                  :aria-label="rerouteLabel(agent)"
+                  :title="rerouteHint(agent)"
+                  @click="reroute(agent)"
+                >
+                  <span class="room-receipt-ask-label">{{ askWord }}</span>
+                  <span v-if="asking === agent.agentKey" class="room-receipt-dots room-receipt-ask-dots" aria-hidden="true"><i /><i /><i /></span>
+                </button>
+              </li>
+            </ul>
+          </template>
+          <div v-if="others.length" class="room-receipt-others-wrap" :data-side="side">
+            <button
+              type="button"
+              class="room-receipt-readers room-receipt-others"
+              :aria-expanded="othersOpen"
+              aria-controls="room-receipt-others"
+              @click="toggleOthers"
+            >
+              <span class="room-receipt-tile" aria-hidden="true"><Users :size="15" /></span>
+              <span class="room-receipt-readers-label">{{ shortlist.length || agents.length ? "Other agents" : "Agents in this room" }}</span>
+              <span class="room-receipt-count">{{ others.length }}</span>
+              <ChevronDown class="room-receipt-chevron" :size="13" aria-hidden="true" />
+            </button>
+            <div v-show="othersOpen" id="room-receipt-others" class="room-receipt-others-list" :class="{ 'has-search': others.length > SEARCH_FROM }">
+              <label v-if="others.length > SEARCH_FROM" class="room-receipt-search">
+                <Search :size="13" aria-hidden="true" />
+                <input
+                  ref="otherSearch"
+                  v-model="otherQuery"
+                  type="search"
+                  aria-label="Find an agent"
+                  placeholder="Find an agent"
+                  autocomplete="off"
+                  spellcheck="false"
+                  @keydown.esc="clearQuery"
+                />
+              </label>
+              <ul v-if="otherMatches.length" class="room-receipt-list room-receipt-scroll" aria-label="Other agents in this room">
+                <li v-for="agent in otherMatches" :key="agent.agentKey" class="room-receipt-row">
+                  <span class="room-receipt-tile" aria-hidden="true">
+                    <img v-if="agent.icon" :src="agent.icon" alt="" draggable="false" />
+                    <Bot v-else :size="16" />
+                  </span>
+                  <span class="room-receipt-who">
+                    <strong>{{ agent.displayName }}</strong>
+                    <span>{{ agent.detail }}</span>
+                  </span>
+                  <button
+                    type="button"
+                    class="room-receipt-ask is-quiet"
+                    :data-busy="asking === agent.agentKey || undefined"
+                    :disabled="asking !== null"
+                    :aria-label="rerouteLabel(agent)"
+                    :title="rerouteHint(agent)"
+                    @click="reroute(agent)"
+                  >
+                    <span class="room-receipt-ask-label">{{ askWord }}</span>
+                    <span v-if="asking === agent.agentKey" class="room-receipt-dots room-receipt-ask-dots" aria-hidden="true"><i /><i /><i /></span>
+                  </button>
+                </li>
+              </ul>
+              <p v-else class="room-receipt-unread">No agent matches “{{ otherQuery.trim() }}”.</p>
+            </div>
+          </div>
+        </template>
+        <ul v-else-if="!agents.length && askable.length" class="room-receipt-list" aria-label="Agents you can ask">
+          <li v-for="agent in askable" :key="agent.agentKey" class="room-receipt-row">
+            <span class="room-receipt-tile" aria-hidden="true">
+              <img v-if="agent.icon" :src="agent.icon" alt="" draggable="false" />
+              <Bot v-else :size="16" />
+            </span>
+            <span class="room-receipt-who">
+              <strong>{{ agent.displayName }}</strong>
+              <span>{{ agent.detail }}</span>
+            </span>
+            <button
+              type="button"
+              class="room-receipt-ask"
+              :disabled="asking !== null"
+              :aria-label="`Ask ${agent.displayName} in a reply to this message`"
+              @click="ask(agent)"
+            >{{ asking === agent.agentKey ? "Asking…" : "Ask" }}</button>
+          </li>
+        </ul>
       </div>
     </section>
   </Teleport>
 </template>
 
 <script setup lang="ts">
-import { Bot, Check, ChevronDown, ChevronRight, CircleAlert, Clock3, Eye, Link2, Minus } from "@lucide/vue";
+import { Bot, Check, ChevronDown, ChevronRight, CircleAlert, Clock3, Eye, Link2, Minus, Search, Users } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 
 import type { DesktopMessageReceipt, DesktopParticipantSummary, DesktopSupervisorManifestEntry } from "../../../../../../electron/ipc-types";
@@ -120,7 +206,7 @@ import { injectRoomMessageReceipts } from "../../../../composables/useRoomMessag
 import { formatDate } from "../../../../domain/formatters";
 import { messageOutcomeTarget } from "../../../../domain/message-outcome";
 import {
-  noWakeSentence, orderReceiptAgents, readersLabel, receiptRowDetail, receiptRowKind, receiptRowLabel, visibleReceipt,
+  noWakeSentence, orderReceiptAgents, readersLabel, receiptRowDetail, receiptRowKind, receiptRowLabel, REPLACED_STATE, visibleReceipt,
 } from "../../../../domain/message-receipt-view";
 import type { AgentModalTarget } from "../desktop-chat-message/types";
 import ChatPersonAvatar from "./RoomReceiptPersonAvatar.vue";
@@ -128,6 +214,11 @@ import { providerIconForLabel } from "./provider-icon";
 
 type ReceiptAgent = DesktopMessageReceipt["agents"][number];
 export interface ReceiptAskTarget { agentKey: string; displayName: string; mention: string }
+export interface ReceiptRerouteTarget { agentKey: string; displayName: string }
+/** The receipt reason of an agent that conversation routing chose. */
+const ROUTED_REASON = "jev_routed";
+/** A list longer than this gets a search field. */
+const SEARCH_FROM = 6;
 
 const props = defineProps<{
   roomIdentifier: string;
@@ -142,6 +233,8 @@ const emit = defineEmits<{
   "scroll-to-message": [messageId: string];
   "inspect-agent": [target: AgentModalTarget];
   ask: [messageId: string, threadRootId: string | null, target: ReceiptAskTarget, done: (sent: boolean) => void];
+  /** Give the same message to another agent. `replaces` are routing's picks that have not replied: they stop. */
+  reroute: [messageId: string, target: ReceiptRerouteTarget, replaces: string[], done: (sent: boolean) => void];
 }>();
 
 const receipts = injectRoomMessageReceipts();
@@ -154,7 +247,16 @@ const shown = ref(false);
 const readersOpen = ref(false);
 const copied = ref(false);
 const asking = ref<string | null>(null);
+const othersOpen = ref(false);
+const otherQuery = ref("");
+const otherSearch = ref<HTMLInputElement | null>(null);
+let askingTimer: ReturnType<typeof setTimeout> | null = null;
+/** Counts the requests of this popover. An answer that is not the newest one's changes nothing. */
+let askRequest = 0;
 const position = shallowRef<Record<string, string>>({});
+/** The side of the mark the popover opened on. It keeps that side while it is open, so a row never moves away from the pointer. */
+const side = ref<"below" | "above">("below");
+let sideLocked = false;
 const now = ref(Date.now());
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -182,6 +284,43 @@ const askable = computed(() => props.participants
     };
   })
   .sort((a, b) => Number(b.mine) - Number(a.mine) || a.displayName.localeCompare(b.displayName)));
+
+type Askable = (typeof askable.value)[number];
+const reachedKeys = computed(() => new Set(agents.value.map((agent) => agent.agentKey)));
+/**
+ * Routing's own picks that have not replied yet and that this app runs: a new
+ * choice takes the message from them, and this app stops their turn. An agent
+ * that runs somewhere else keeps the message, because nothing here can stop it.
+ */
+const replaceable = computed(() => agents.value.filter((agent) => agent.activationReason === ROUTED_REASON
+  && ["working", "waiting"].includes(receiptRowKind(agent.state)) && mySupervisedKeys.value.has(agent.agentKey)));
+/** Routing's top agents that do not have the message yet, best first. */
+const shortlist = computed<Askable[]>(() => {
+  const byKey = new Map(askable.value.map((agent) => [agent.agentKey, agent]));
+  return (receipt.value?.routing?.candidateAgentKeys ?? [])
+    .filter((key) => !reachedKeys.value.has(key))
+    .flatMap((key) => byKey.get(key) ?? []);
+});
+const others = computed(() => {
+  const listed = new Set(shortlist.value.map((agent) => agent.agentKey));
+  return askable.value.filter((agent) => !reachedKeys.value.has(agent.agentKey) && !listed.has(agent.agentKey));
+});
+const otherMatches = computed(() => {
+  const query = otherQuery.value.trim().toLowerCase();
+  return query ? others.value.filter((agent) => `${agent.displayName} ${agent.detail}`.toLowerCase().includes(query)) : others.value;
+});
+const askWord = computed(() => replaceable.value.length ? "Ask instead" : "Ask");
+const replacedNames = computed(() => replaceable.value.map((agent) => agent.displayName).join(" and "));
+
+function rerouteLabel(agent: Askable): string {
+  return replaceable.value.length ? `Ask ${agent.displayName} instead of ${replacedNames.value}` : `Ask ${agent.displayName} about this message`;
+}
+
+function rerouteHint(agent: Askable): string {
+  return replaceable.value.length
+    ? `Stops ${replacedNames.value} and gives this message to ${agent.displayName}`
+    : `Gives this message to ${agent.displayName}`;
+}
 
 function iconFor(agent: ReceiptAgent): string | null {
   return providerIconForLabel(agent.provider, agent.agentKey);
@@ -217,10 +356,43 @@ function ask(agent: { agentKey: string; displayName: string }): void {
   const request = opened.value;
   if (!request || asking.value) return;
   asking.value = agent.agentKey;
+  const mine = ++askRequest;
   emit("ask", request.messageId, request.threadRootId, { agentKey: agent.agentKey, displayName: agent.displayName, mention: props.mentionFor(agent.agentKey, agent.displayName) }, (sent) => {
+    if (mine !== askRequest) return;
     asking.value = null;
     if (sent) close(false);
   });
+}
+
+function reroute(agent: Askable): void {
+  const request = opened.value;
+  if (!request || asking.value) return;
+  asking.value = agent.agentKey;
+  const mine = ++askRequest;
+  emit("reroute", request.messageId, { agentKey: agent.agentKey, displayName: agent.displayName }, replaceable.value.map((entry) => entry.agentKey), (sent) => {
+    // The popover closed, or moved to another message, while the request ran.
+    if (mine !== askRequest) return;
+    if (askingTimer) clearTimeout(askingTimer);
+    if (!sent) { asking.value = null; return; }
+    // The button stays busy until the receipt shows the agent; this is the limit of that wait.
+    askingTimer = setTimeout(() => { asking.value = null; }, 4000);
+  });
+}
+
+async function toggleOthers(): Promise<void> {
+  othersOpen.value = !othersOpen.value;
+  if (!othersOpen.value) otherQuery.value = "";
+  await nextTick();
+  place();
+  if (othersOpen.value) otherSearch.value?.focus({ preventScroll: true });
+}
+
+/** Escape empties a filled search field first; in an empty one it closes the popover. */
+function clearQuery(event: KeyboardEvent): void {
+  if (!otherQuery.value) return;
+  event.stopPropagation();
+  event.preventDefault();
+  otherQuery.value = "";
 }
 
 async function copyLink(): Promise<void> {
@@ -249,7 +421,7 @@ function anchor(): HTMLElement | null {
     ?? document.querySelector<HTMLElement>(`[data-receipt-mark="${id}"]`);
 }
 
-/** Below the mark when it fits, above it when it does not; it grows out of the mark either way. */
+/** Below the mark when it fits, above it when it does not; it grows out of the mark either way, and away from it. */
 function place(): void {
   const mark = anchor();
   const element = surface.value;
@@ -259,7 +431,9 @@ function place(): void {
   const height = element.offsetHeight;
   const belowSpace = window.innerHeight - rect.bottom - 16;
   const aboveSpace = rect.top - 16;
-  const below = height <= belowSpace || belowSpace >= aboveSpace;
+  const below = sideLocked ? side.value === "below" : height <= belowSpace || belowSpace >= aboveSpace;
+  side.value = below ? "below" : "above";
+  sideLocked = true;
   const left = Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12));
   const desiredTop = below ? rect.bottom + 8 : rect.top - 8 - height;
   const top = Math.max(8, Math.min(desiredTop, window.innerHeight - 8 - height));
@@ -310,8 +484,12 @@ watch(() => opened.value?.messageId, async (messageId, previous) => {
   if (copyTimer) clearTimeout(copyTimer);
   copied.value = false;
   asking.value = null;
+  askRequest += 1;
+  if (askingTimer) clearTimeout(askingTimer);
+  othersOpen.value = false;
+  otherQuery.value = "";
   if (!messageId) { shown.value = false; return; }
-  if (messageId !== previous) shown.value = false;
+  if (messageId !== previous) { shown.value = false; sideLocked = false; }
   await nextTick();
   place();
   requestAnimationFrame(() => {
@@ -323,6 +501,20 @@ watch(() => opened.value?.messageId, async (messageId, previous) => {
 watch(() => receipt.value, (next) => {
   if (opened.value && next === null) receipts?.close();
   else if (next) queuePlace();
+});
+
+// The asked agent is in the receipt now: its row shows above, and the choices fold away.
+watch(reachedKeys, (keys) => {
+  if (!asking.value || !keys.has(asking.value)) return;
+  if (askingTimer) clearTimeout(askingTimer);
+  asking.value = null;
+  othersOpen.value = false;
+  otherQuery.value = "";
+  queuePlace();
+  // The button that was pressed is gone; the keyboard stays in the popover.
+  void nextTick(() => {
+    if (opened.value && !surface.value?.contains(document.activeElement)) surface.value?.focus({ preventScroll: true });
+  });
 });
 
 // The working timer is the only thing that ticks, and only while one shows.
@@ -338,5 +530,6 @@ onBeforeUnmount(() => {
   listen(false);
   if (clockTimer) clearInterval(clockTimer);
   if (copyTimer) clearTimeout(copyTimer);
+  if (askingTimer) clearTimeout(askingTimer);
 });
 </script>

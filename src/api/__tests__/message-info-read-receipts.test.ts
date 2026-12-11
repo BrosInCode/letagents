@@ -23,7 +23,8 @@ function routeSource(relative: string): string {
 test("formatActivationReason maps all AgentMessageActivationReason values to human-friendly labels", () => {
   assert.equal(formatActivationReason("small_room"), "Included in this small room");
   assert.equal(formatActivationReason("recent_conversation"), "Continuing your conversation");
-  assert.equal(formatActivationReason("jev_routed"), "Chosen by conversation routing");
+  assert.equal(formatActivationReason("jev_routed"), "Chosen by routing");
+  assert.equal(formatActivationReason("sender_reroute"), "Asked by the sender");
   assert.equal(formatActivationReason("explicit_mention"), "Mentioned directly");
   assert.equal(formatActivationReason("direct_mention"), "Mentioned directly");
   assert.equal(formatActivationReason("explicit_other_mention"), "Mentioned another agent");
@@ -296,6 +297,18 @@ test("receipt transitions follow the lifecycle graph and unavailable has no self
   assert.equal(canTransitionReceiptState("unavailable", "no_reply"), true, "a successor may recover a completed silent turn");
   assert.equal(canTransitionReceiptState("unavailable", "queued"), false, "recovery does not restart queued work");
   assert.equal(canTransitionReceiptState("queued", "unavailable"), false, "unavailable is server-owned");
+});
+
+test("a replaced receipt takes no state from its agent, and still acknowledges the agent's report", async () => {
+  const { acknowledgesReplacedReceiptReport, canTransitionReceiptState } = await import("../routes/rooms/messages/agent-receipts.js");
+  for (const state of ["queued", "responding", "retrying", "blocked", "no_reply", "cancelled"]) {
+    assert.equal(canTransitionReceiptState("replaced", state), false, `replaced does not move to ${state}`);
+    assert.equal(acknowledgesReplacedReceiptReport("replaced", state), true,
+      `a ${state} report settles the agent's turn on its side`);
+  }
+  assert.equal(canTransitionReceiptState("queued", "replaced"), false, "only the sender's reroute replaces an agent");
+  assert.equal(acknowledgesReplacedReceiptReport("replaced", "replied"), false, "a reply exists only as a message");
+  assert.equal(acknowledgesReplacedReceiptReport("queued", "no_reply"), false);
 });
 
 test("message info invalidations coalesce ids and overflow to room-level", async () => {
