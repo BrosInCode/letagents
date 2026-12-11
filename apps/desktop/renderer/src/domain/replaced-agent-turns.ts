@@ -33,7 +33,12 @@ export const REPLACED_TURN_WAIT_MS = 30 * 60 * 1000;
 /** A stop that did not end the turn is sent again after this long. */
 export const REPLACED_TURN_STOP_RETRY_MS = 10_000;
 
-/** After this many stops the turn is left alone: this app cannot stop it. */
+/**
+ * After this many stops no more are sent: this app cannot stop that turn. The
+ * watch stays until the turn is no longer on the message, so nothing that asks
+ * again for the same agent and message (the message's receipt does) can start
+ * the count anew.
+ */
 export const REPLACED_TURN_MAX_STOPS = 5;
 
 /**
@@ -41,10 +46,11 @@ export const REPLACED_TURN_MAX_STOPS = 5;
  *
  * A watch does not end when a stop is sent: the stop can fail on its way, or
  * the provider can refuse it. It ends when the agent's turn is no longer on
- * the message. Until then a stop is sent again after a wait, a few times. A
- * turn that cannot be stopped yet stays watched; the next change of the
- * agents asks again. An unchanged watch keeps its object, so the caller can
- * tell whether anything moved.
+ * the message. Until then a stop is sent again after a wait, a few times, and
+ * after the last one the watch stays and sends nothing. A turn that cannot be
+ * stopped yet stays watched; the next change of the agents asks again. An
+ * unchanged watch keeps its object, so the caller can tell whether anything
+ * moved.
  */
 export function replacedTurnsToStop<Turn extends ReplacedAgentTurn>(
   pending: readonly Turn[],
@@ -54,7 +60,8 @@ export function replacedTurnsToStop<Turn extends ReplacedAgentTurn>(
   const stops: Array<{ entryId: string; messageId: string }> = [];
   const remaining: Turn[] = [];
   for (const turn of pending) {
-    if (now - turn.at > REPLACED_TURN_WAIT_MS) continue;
+    // Only a turn that never started is given up after the wait. One that runs is watched to its end.
+    if (!turn.seen && now - turn.at > REPLACED_TURN_WAIT_MS) continue;
     const running = agents.filter((agent) => agent.agentKey === turn.agentKey && agent.sourceMessageId === turn.messageId);
     if (running.length === 0) {
       // Not started yet: wait for it. Seen before: its turn on the message is over.
@@ -62,7 +69,7 @@ export function replacedTurnsToStop<Turn extends ReplacedAgentTurn>(
       continue;
     }
     const sent = turn.stops ?? 0;
-    if (sent >= REPLACED_TURN_MAX_STOPS) continue;
+    if (sent >= REPLACED_TURN_MAX_STOPS) { remaining.push(turn); continue; }
     const due = turn.stopSentAt === undefined || now - turn.stopSentAt >= REPLACED_TURN_STOP_RETRY_MS;
     const stoppable = due ? running.filter((agent) => agent.canStop) : [];
     for (const agent of stoppable) {
@@ -97,4 +104,31 @@ export function replacedTurnsInReceipts(
     }
   }
   return turns;
+}
+
+/**
+ * What the chat shows under a message for the agents this app runs, without
+ * the stopped turn of a replaced agent. The stop ends that turn as a failure
+ * ("The provider turn was interrupted…"), but the person asked for it, and the
+ * message's receipt reads "Replaced". Any other state of the agent stays: a
+ * turn that could not be stopped, or that waits for its owner, still needs
+ * its owner. The same map comes back when nothing is hidden.
+ */
+export function withoutReplacedTurnFailures<Outcome extends { agentId: string; state: string }>(
+  byMessage: Record<string, Outcome[]>,
+  agentKeyOf: (agentId: string) => string | null | undefined,
+  receiptFor: (messageId: string) => ReceiptAgents | null | undefined,
+): Record<string, Outcome[]> {
+  let shown: Record<string, Outcome[]> | null = null;
+  for (const [messageId, outcomes] of Object.entries(byMessage)) {
+    if (!outcomes.some((outcome) => outcome.state === "acknowledged_failed")) continue;
+    const replaced = new Set(receiptFor(messageId)?.agents.filter((agent) => agent.state === "replaced").map((agent) => agent.agentKey));
+    if (replaced.size === 0) continue;
+    const kept = outcomes.filter((outcome) => outcome.state !== "acknowledged_failed" || !replaced.has(agentKeyOf(outcome.agentId) ?? ""));
+    if (kept.length === outcomes.length) continue;
+    shown ??= { ...byMessage };
+    if (kept.length > 0) shown[messageId] = kept;
+    else delete shown[messageId];
+  }
+  return shown ?? byMessage;
 }

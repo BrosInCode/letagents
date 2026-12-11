@@ -13,6 +13,7 @@ import {
   REPLACED_TURN_WAIT_MS,
   replacedTurnsInReceipts,
   replacedTurnsToStop,
+  withoutReplacedTurnFailures,
   type ReplacedAgentTurn,
   type StoppableAgentTurn,
 } from "../src/domain/replaced-agent-turns";
@@ -50,8 +51,15 @@ test("a stop that did not end the turn is sent again after the wait, a few times
     assert.deepEqual(result.stops, STOP_ASTRA, `stop ${attempt}`);
     turns = result.remaining;
   }
-  assert.deepEqual(replacedTurnsToStop(turns, [running({})], now + REPLACED_TURN_STOP_RETRY_MS), { stops: [], remaining: [] },
-    "this app cannot stop that turn: it is left alone");
+  // This app cannot stop that turn. It sends no more, and it still watches: a watch that went away could be
+  // added again by the message's receipt, and the count of stops would start anew.
+  const after = replacedTurnsToStop(turns, [running({})], now + REPLACED_TURN_STOP_RETRY_MS);
+  assert.deepEqual(after.stops, []);
+  assert.equal(after.remaining[0], turns[0], "the watch stays as it is");
+  assert.deepEqual(replacedTurnsToStop(turns, [running({})], now + REPLACED_TURN_WAIT_MS * 2).stops, [], "also long after");
+  assert.equal(replacedTurnsToStop(turns, [running({})], now + REPLACED_TURN_WAIT_MS * 2).remaining[0], turns[0]);
+  // The turn is over: the watch ends.
+  assert.deepEqual(replacedTurnsToStop(turns, [running({ sourceMessageId: null })], now + 1), { stops: [], remaining: [] });
 });
 
 test("a replaced agent that works on another message keeps that turn, and stays watched", () => {
@@ -106,6 +114,38 @@ test("the receipts name the turns of replaced agents that this app runs now", ()
     "Nova has the message now; a receipt that is not loaded stops nothing");
 });
 
+test("the stopped turn of a replaced agent is not shown as a fault under the message", () => {
+  const interrupted = { agentId: "entry-astra", state: "acknowledged_failed", error: "The provider turn was interrupted before completing this room request." };
+  const novaWorks = { agentId: "entry-nova", state: "awaiting_result", error: null };
+  const byMessage = { msg_40: [interrupted, novaWorks], msg_38: [{ agentId: "entry-astra", state: "acknowledged_failed", error: "The provider turn failed." }] };
+  const keys: Record<string, string> = { "entry-astra": "emmymay/astra", "entry-nova": "emmymay/nova" };
+  const receipts: Record<string, { agents: Array<{ agentKey: string; state: string }> }> = {
+    msg_40: { agents: [{ agentKey: "emmymay/astra", state: "replaced" }, { agentKey: "emmymay/nova", state: "queued" }] },
+    msg_38: { agents: [{ agentKey: "emmymay/astra", state: "failed" }] },
+  };
+  const shown = withoutReplacedTurnFailures(byMessage, (agentId) => keys[agentId], (messageId) => receipts[messageId]);
+  assert.deepEqual(shown.msg_40, [novaWorks], "Astra was replaced on msg_40: its stopped turn is no fault to show");
+  assert.equal(shown.msg_38, byMessage.msg_38, "a failure on a message where the agent was not replaced stays");
+  assert.deepEqual(byMessage.msg_40, [interrupted, novaWorks], "the input is not changed");
+
+  // A replaced agent whose turn could not be stopped, or that waits for its owner, still shows.
+  const blocked = { msg_40: [{ agentId: "entry-astra", state: "blocked", error: "Needs approval" }] };
+  assert.equal(withoutReplacedTurnFailures(blocked, (agentId) => keys[agentId], (messageId) => receipts[messageId]), blocked);
+  // No receipt loaded, no replaced agent, or an agent this app cannot name: the same map comes back.
+  assert.equal(withoutReplacedTurnFailures(byMessage, (agentId) => keys[agentId], () => undefined), byMessage);
+  assert.equal(withoutReplacedTurnFailures(byMessage, () => null, (messageId) => receipts[messageId]), byMessage);
+  // The only entry of a message goes with its key, so no empty row is drawn.
+  const alone = withoutReplacedTurnFailures({ msg_40: [interrupted] }, (agentId) => keys[agentId], (messageId) => receipts[messageId]);
+  assert.deepEqual(alone, {});
+});
+
+test("the chat reads the delivery states under a message through that filter", () => {
+  const view = readFileSync(new URL("../src/components/desktop/content/RoomChatView.vue", import.meta.url), "utf8");
+  assert.match(view, /const shownDeliveryReceiptsByMessage = computed\(\(\) => withoutReplacedTurnFailures\(props\.deliveryReceiptsByMessage,/);
+  assert.equal(view.match(/:delivery-receipts-by-message="shownDeliveryReceiptsByMessage"/g)?.length, 2, "the main list and the thread list");
+  assert.doesNotMatch(view, /:delivery-receipts-by-message="deliveryReceiptsByMessage"/);
+});
+
 // The room wiring: what "Ask instead" stops in the app that runs the agents.
 type Entry = DesktopSupervisorManifestEntry;
 
@@ -157,10 +197,34 @@ test("a stop that fails is sent again while the turn is still on the message, an
   await nextTick();
   t.mock.timers.tick(REPLACED_TURN_STOP_RETRY_MS * 3);
   assert.equal(view.stopped.length, 2);
-  // The watch is over: a later turn on the same message id is a new decision.
+  // The watch is over. A later turn on the same message starts no stop by itself: the message's receipt decides.
   view.entries.value = [entry("entry-astra", "emmymay/astra", "msg_40")];
   await nextTick();
   assert.equal(view.stopped.length, 2);
+  view.dispose();
+});
+
+test("a turn that will not stop gets the limit of stops and no more, also when the receipt asks again each time", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: AT });
+  const view = room({ entries: [entry("entry-astra", "emmymay/astra", "msg_40")], canStop: { "entry-astra": true }, sent: true });
+  view.stop("msg_40", ["emmymay/astra"]);
+  for (let look = 0; look < REPLACED_TURN_MAX_STOPS * 4; look += 1) {
+    t.mock.timers.tick(REPLACED_TURN_STOP_RETRY_MS + 500);
+    // The chat view asks again whenever an agent or a receipt changes, as long as the receipt reads "replaced".
+    view.stop("msg_40", ["emmymay/astra"]);
+    // The agent reports progress on the same turn, and its stop control goes away and comes back.
+    view.entries.value = [entry("entry-astra", "emmymay/astra", "msg_40")];
+    view.canStop.value = { "entry-astra": false };
+    await nextTick();
+    view.canStop.value = { "entry-astra": true };
+    await nextTick();
+  }
+  assert.equal(view.stopped.length, REPLACED_TURN_MAX_STOPS);
+  // The turn ends at last. The next turn on another message is not touched, and nothing is left to watch.
+  view.entries.value = [entry("entry-astra", "emmymay/astra", "msg_41")];
+  await nextTick();
+  t.mock.timers.tick(REPLACED_TURN_STOP_RETRY_MS * 3);
+  assert.equal(view.stopped.length, REPLACED_TURN_MAX_STOPS);
   view.dispose();
 });
 

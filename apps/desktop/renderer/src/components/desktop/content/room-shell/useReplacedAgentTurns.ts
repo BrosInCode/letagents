@@ -2,6 +2,7 @@ import { getCurrentScope, onScopeDispose, shallowRef, watch } from "vue";
 import type { DesktopSupervisorManifestEntry } from "../../../../../../electron/ipc-types";
 import type { AgentInspectorProjection } from "../../../../domain/agent-inspector";
 import {
+  REPLACED_TURN_MAX_STOPS,
   REPLACED_TURN_STOP_RETRY_MS,
   replacedTurnsToStop,
   type ReplacedAgentTurn,
@@ -112,8 +113,8 @@ export function useReplacedAgentTurns(options: ReplacedAgentTurnsOptions) {
       replacedTurns.value = remaining;
     }
     for (const stop of stops) void options.stopTurn(stop.entryId, roomId, stop.messageId).catch(() => false);
-    // A turn that is still on its message is looked at again: a stop can fail, or be refused.
-    if (remaining.some((turn) => turn.seen)) recheck = setTimeout(stopReplacedTurns, RECHECK_MS);
+    // A turn that is still on its message is looked at again: a stop can fail, or be refused. Not after the last stop.
+    if (remaining.some((turn) => turn.seen && (turn.stops ?? 0) < REPLACED_TURN_MAX_STOPS)) recheck = setTimeout(stopReplacedTurns, RECHECK_MS);
   }
 
   /** Safe to call again for the same message and agent: a watch that exists is kept as it is. */

@@ -45,7 +45,7 @@
           @activity-calm-action="runCalmAction"
           @steer="steerComposerDraft"
           @open-event-preview="openEventPreview"
-          :delivery-receipts-by-message="deliveryReceiptsByMessage"
+          :delivery-receipts-by-message="shownDeliveryReceiptsByMessage"
           :delivery-recovery-available="deliveryRecoveryAvailable"
           :continuation-repair-available="continuationRepairAvailable"
           :room-delivery-skip-available="roomDeliverySkipAvailable"
@@ -107,7 +107,7 @@
               :search-query="searchQuery"
               :active-search-message-id="activeSearchMessageId"
               :task-reference-ids="taskReferenceIds"
-              :delivery-receipts-by-message="deliveryReceiptsByMessage"
+              :delivery-receipts-by-message="shownDeliveryReceiptsByMessage"
               :delivery-recovery-available="deliveryRecoveryAvailable"
               :continuation-repair-available="continuationRepairAvailable"
               :room-delivery-skip-available="roomDeliverySkipAvailable"
@@ -228,7 +228,7 @@ import { provideRoomMessageReactions, useMessageViewer, useRoomMessageReactions 
 import { claudeLimitNotice } from "../../../domain/claude-usage-limit";
 import { savedModelLabel } from "../../../domain/claude-model-labels";
 import { latestFailedAgentMessage } from "../../../domain/room-message-receipts";
-import { replacedTurnsInReceipts } from "../../../domain/replaced-agent-turns";
+import { replacedTurnsInReceipts, withoutReplacedTurnFailures } from "../../../domain/replaced-agent-turns";
 import { agentScheduledRetry } from "../../../domain/scheduled-retry";
 import { invalidateRoomMessageReceipts, provideRoomMessageReceipts, useRoomMessageReceipts, type RoomMessageModelRecoveryAction } from "../../../composables/useRoomMessageReceipts";
 import { buildLetAgentsMessageUrl, isLocalRoomIdentifier } from "../../../domain/room-urls";
@@ -914,6 +914,9 @@ watch(() => replacedTurnsInReceipts(roomSupervisorEntries.value.map((entry) => (
 })), messageReceipts.receiptFor), (turns) => {
   for (const turn of turns) emit("stop-replaced-agents", turn.messageId, [turn.agentKey]);
 });
+// The turn that "Ask instead" stopped is not shown as a fault under the message: its receipt reads "Replaced".
+const shownDeliveryReceiptsByMessage = computed(() => withoutReplacedTurnFailures(props.deliveryReceiptsByMessage,
+  (agentId) => roomSupervisorEntries.value.find((entry) => entry.id === agentId)?.agentKey, messageReceipts.receiptFor));
 
 interface ModelRecovery {
   key: string;

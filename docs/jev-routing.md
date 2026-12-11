@@ -114,10 +114,15 @@ The server cannot stop a turn that already runs. The desktop app stops the
 replaced agents it supervises, at once or when they start on the message, while
 the room is open. It needs no open agent panel for this. It watches the agent
 until its turn is no longer on the message, and sends the stop again (after 10
-seconds, 5 times at most) when the turn goes on. The receipt of the message
-starts the same stop, so a lost answer to the request does not leave the agent
-running. So the desktop offers "Ask instead" only when routing's agent runs in
-that app, and "Ask" otherwise. The web offers "Ask" and replaces nothing.
+seconds, 5 times at most) when the turn goes on. After the fifth stop it sends
+no more and keeps the watch, so nothing starts the count again for that turn.
+The receipt of the message starts the same stop, so a lost answer to the
+request does not leave the agent running; this needs the message on screen,
+because the app loads receipts for the person's own messages that are shown.
+The stop ends the replaced agent's turn as "interrupted". The chat does not
+show that as a fault under the message: the receipt reads "Replaced". So the
+desktop offers "Ask instead" only when routing's agent runs in that app, and
+"Ask" otherwise. The web offers "Ask" and replaces nothing.
 Older desktop apps ignore the `routing` field and keep the reply with a mention.
 
 Verification:
