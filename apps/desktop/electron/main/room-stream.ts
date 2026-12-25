@@ -40,75 +40,16 @@ import {
 import { invalidateInFlightRoomReads } from "./rooms/in-flight-reads.js";
 import { emitToMainWindow } from "./window.js";
 import {
-  createManagedMessageDeliveryTracker,
-  type ManagedMessageDeliveryTracker,
-} from "./room-stream-dedupe.js";
+  activeRoomStream,
+  clearCatchUpRetry,
+  getActiveRoomIdentifier,
+  isCurrentRoomStream,
+  replaceActiveRoomStream,
+  stopActiveRoomStream,
+  type RoomStream,
+} from "./room-stream/active-stream.js";
 
-let activeRoomStream: {
-  roomIdentifier: string;
-  canonicalRoomIdentifier: string | null;
-  abortController: AbortController;
-  reconnectTimer: NodeJS.Timeout | null;
-  pollAbortController: AbortController | null;
-  retryMs: number;
-  /** The wait the server asked for (Retry-After) before the next connect, or 0. */
-  retryLaterMs: number;
-  lastMessageId: string | null;
-  lastEventCursor: string | null;
-  localRoomIdentifier: string | null;
-  localUiMessageTracker: ManagedMessageDeliveryTracker;
-  messageRepairRequestedGeneration: number;
-  messageRepairCompletedGeneration: number;
-  messageRepairPromise: Promise<void> | null;
-  // Large catch-up suppresses intermediate renderer pages and finishes with
-  // one authoritative latest window. Keep this durable for the stream
-  // generation so a failed final window cannot be forgotten after the
-  // stream cursor has already advanced.
-  rendererWindowRefreshNeeded: boolean;
-  gapRepairGeneration: number;
-  pendingGapRepair: {
-    token: number;
-    cursorPresent: boolean;
-    cursor: string | null;
-    messagesRepaired: boolean;
-    snapshotRepaired: boolean;
-  } | null;
-  stopped: boolean;
-  // Cloud rooms deliver live messages over SSE. The HTTP long-poll is a
-  // *fallback* transport that only runs while SSE is disconnected; `pollActive`
-  // is the single flag that keeps that loop alive and lets the SSE-open path
-  // retire it. See `openDesktopRoomStream` for the full lifecycle.
-  pollActive: boolean;
-  // One-shot timer that re-runs a failed SSE-open catch-up while SSE is healthy
-  // but the fallback poll is still up, so a single failed catch-up cannot pin
-  // the duplicated-transport state for the rest of the room session.
-  catchUpRetryTimer: NodeJS.Timeout | null;
-  handshakeTimer: NodeJS.Timeout | null;
-  handshakeReceived: boolean;
-  readyPromise: Promise<void>;
-  resolveReady: (() => void) | null;
-  readyTimer: NodeJS.Timeout | null;
-  deferSseFrames: boolean;
-  bufferedSseFrames: Array<{
-    eventName: string;
-    data: string;
-    eventCursor: string | null;
-    bytes: number;
-  }>;
-  bufferedSseFrameBytes: number;
-  bufferedSseFrameOverflow: boolean;
-  /** The next check of the open room's join (see `checkOpenRoomJoin`). */
-  roomJoinTimer: NodeJS.Timeout | null;
-  /** Whether a connection of this stream delivered its handshake before. */
-  syncedOnce: boolean;
-  /**
-   * A connection opened that could not continue from this stream's own event
-   * cursor, and no handshake has come since. See `repairUnprovenConnectionStart`.
-   */
-  connectGapPending: boolean;
-  /** The durable message catch-up of the current connection ended without an error. */
-  connectCatchUpDone: boolean;
-} | null = null;
+export { getActiveRoomIdentifier };
 
 const roomEventCursors = new Map<string, string>();
 const MAX_NATIVE_SSE_FRAME_BYTES = 1024 * 1024;
@@ -171,16 +112,6 @@ const roomSyncHandshakeTimeoutMs =
   Number(process.env.LETAGENTS_ROOM_SYNC_HANDSHAKE_TIMEOUT_MS) > 0
     ? Number(process.env.LETAGENTS_ROOM_SYNC_HANDSHAKE_TIMEOUT_MS)
     : 4_000;
-
-export function getActiveRoomIdentifier(): string | null {
-  return activeRoomStream?.roomIdentifier ?? null;
-}
-
-function isCurrentRoomStream(
-  stream: NonNullable<typeof activeRoomStream>,
-): boolean {
-  return activeRoomStream === stream && !stream.stopped;
-}
 
 /**
  * A 403 that a retry cannot fix: the account is not a member, has no role on
@@ -255,7 +186,7 @@ async function readRoomStreamRefusal(
 
 /** Stop for good and tell the app, which checks the room again; it starts a new stream when access returns. */
 function refuseRoomStream(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   refusal: RoomStreamAccessRefusedError,
 ): void {
   if (!isCurrentRoomStream(stream)) return;
@@ -342,7 +273,7 @@ export function acknowledgeDesktopRoomStreamGapRepair(
   }
 }
 
-function commitCompletedGapRepair(stream: NonNullable<typeof activeRoomStream>): void {
+function commitCompletedGapRepair(stream: RoomStream): void {
   const repair = stream.pendingGapRepair;
   if (!repair?.messagesRepaired || !repair.snapshotRepaired) return;
   if (repair.cursorPresent) {
@@ -482,7 +413,7 @@ function startRoomStreamGapRepair(
  * failed leaves the messages to the usual repair.
  */
 function repairUnprovenConnectionStart(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   serverReportsGap: boolean,
 ): void {
   stream.syncedOnce = true;
@@ -868,7 +799,7 @@ function isValidStreamRoomIdentifier(value: unknown): value is string {
 }
 
 function queueOrHandleRoomStreamFrame(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   eventName: string,
   data: string,
   eventCursor: string | null,
@@ -896,7 +827,7 @@ function queueOrHandleRoomStreamFrame(
 }
 
 function finishDeferredSseFrames(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
 ): void {
   stream.deferSseFrames = false;
   const overflowed = stream.bufferedSseFrameOverflow;
@@ -932,7 +863,7 @@ function finishDeferredSseFrames(
 // dedupe decision are identical in both callers so the two transports stay
 // interchangeable.
 async function fetchRoomMessagePollPage(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   after: string | null,
   timeoutMs: number,
   signal: AbortSignal,
@@ -1025,7 +956,7 @@ async function fetchRoomMessagePollPage(
 // while `pollActive` is set (i.e. while SSE is disconnected). SSE recovery
 // clears `pollActive` and aborts the in-flight request via `stopFallbackPoll`.
 async function pollDesktopRoomMessages(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
 ): Promise<void> {
   while (isCurrentRoomStream(stream) && stream.pollActive) {
     const after = stream.lastMessageId;
@@ -1068,7 +999,7 @@ async function pollDesktopRoomMessages(
 }
 
 async function fetchLatestRoomMessagePage(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   signal: AbortSignal,
 ): Promise<void> {
   const storedAuth = await readStoredAuth();
@@ -1095,7 +1026,7 @@ async function fetchLatestRoomMessagePage(
 // connect or drops, so live messages keep flowing via `after={lastMessageId}`
 // while the SSE reader reconnects on its existing backoff.
 function startFallbackPoll(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
 ): void {
   if (stream.pollActive || !isCurrentRoomStream(stream)) return;
   stream.pollActive = true;
@@ -1105,7 +1036,7 @@ function startFallbackPoll(
 // Retire the fallback long-poll and abort any in-flight request. Called once
 // the SSE catch-up has closed the gap, so the room holds a single transport.
 function stopFallbackPoll(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
 ): void {
   stream.pollActive = false;
   stream.pollAbortController?.abort();
@@ -1116,7 +1047,7 @@ function stopFallbackPoll(
 // (re)connects. Broker replay covers its bounded in-memory window; this closes
 // older gaps and remains the durable fallback for process restarts.
 async function catchUpAfterSseOpen(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
 ): Promise<void> {
   let after = stream.lastMessageId;
   if (!after) return;
@@ -1166,7 +1097,7 @@ async function catchUpAfterSseOpen(
 }
 
 async function emitLatestRoomMessageWindow(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
 ): Promise<void> {
   const storedAuth = await readStoredAuth();
   const headers = new Headers({ Accept: "application/json", "User-Agent": DESKTOP_USER_AGENT });
@@ -1192,7 +1123,7 @@ async function emitLatestRoomMessageWindow(
 }
 
 function requestDurableMessageRepair(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
 ): Promise<void> {
   stream.messageRepairRequestedGeneration += 1;
   if (stream.messageRepairPromise) return stream.messageRepairPromise;
@@ -1214,7 +1145,7 @@ function requestDurableMessageRepair(
 }
 
 function repairDurableMessagesAfterBrokerGap(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   gapRepairToken: number,
 ): void {
   // Keep one durable fallback alive until the bounded catch-up closes the
@@ -1236,15 +1167,6 @@ function repairDurableMessagesAfterBrokerGap(
   });
 }
 
-function clearCatchUpRetry(
-  stream: NonNullable<typeof activeRoomStream>,
-): void {
-  if (stream.catchUpRetryTimer) {
-    clearTimeout(stream.catchUpRetryTimer);
-    stream.catchUpRetryTimer = null;
-  }
-}
-
 // A catch-up failed while SSE (re)connected fine, so the fallback poll was left
 // up as the gap-filler. Without a retry, that degraded duplicated-transport
 // state would persist until the next SSE drop — which may never come. Retry on
@@ -1253,7 +1175,7 @@ function clearCatchUpRetry(
 // its own catch-up) and on stopDesktopRoomStream; the guards below make a stale
 // firing a no-op even if clearing raced the timer.
 function scheduleCatchUpRetry(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
 ): void {
   if (stream.catchUpRetryTimer || !isCurrentRoomStream(stream)) return;
   stream.catchUpRetryTimer = setTimeout(() => {
@@ -1286,7 +1208,7 @@ function scheduleCatchUpRetry(
 const localPollFallbackQueryMs = 10_000;
 
 async function pollLocalDesktopRoomMessages(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   localRoomIdentifier: string,
 ): Promise<void> {
   emitRoomStreamEvent({
@@ -1352,7 +1274,7 @@ async function pollLocalDesktopRoomMessages(
 }
 
 function parseRoomStreamChunk(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   chunk: string,
 ): string {
   const frames = chunk.split(/\n\n/);
@@ -1395,7 +1317,7 @@ function parseRoomStreamChunk(
 }
 
 async function readDesktopRoomStreamBody(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   body: ReadableStream<Uint8Array>,
 ): Promise<void> {
   const reader = body.getReader();
@@ -1442,7 +1364,7 @@ async function readDesktopRoomStreamBody(
 }
 
 async function openDesktopRoomStream(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
 ): Promise<void> {
   const storedAuth = await readStoredAuth();
   const requestHeaders = new Headers({
@@ -1626,7 +1548,7 @@ const OPEN_ROOM_JOIN_RETRY_MS =
     : 60_000;
 
 function scheduleOpenRoomJoinCheck(
-  stream: NonNullable<typeof activeRoomStream>,
+  stream: RoomStream,
   delayMs: number,
 ): void {
   if (!isCurrentRoomStream(stream) || stream.roomJoinTimer) return;
@@ -1651,7 +1573,7 @@ function scheduleOpenRoomJoinCheck(
  * (see `repairUnprovenConnectionStart`), also while the window was hidden.
  * This check runs in the main process for the same reason.
  */
-async function checkOpenRoomJoin(stream: NonNullable<typeof activeRoomStream>): Promise<void> {
+async function checkOpenRoomJoin(stream: RoomStream): Promise<void> {
   if (!isCurrentRoomStream(stream)) return;
   let nextCheckMs = OPEN_ROOM_JOIN_RETRY_MS;
   try {
@@ -1704,46 +1626,11 @@ export async function startDesktopRoomStream(
     return;
   }
 
-  // Stop and replace synchronously so another start cannot claim the gap.
-  stopActiveRoomStream();
-  let resolveReady: (() => void) | null = null;
-  const readyPromise = new Promise<void>((resolve) => { resolveReady = resolve; });
-  activeRoomStream = {
-    roomIdentifier: trimmedRoomIdentifier,
-    canonicalRoomIdentifier: null,
-    abortController: new AbortController(),
-    reconnectTimer: null,
-    pollAbortController: null,
-    retryMs: 1000,
-    retryLaterMs: 0,
-    lastMessageId: afterMessageId || null,
-    lastEventCursor: roomEventCursors.get(trimmedRoomIdentifier) ?? null,
-    localRoomIdentifier: null,
-    localUiMessageTracker: createManagedMessageDeliveryTracker(),
-    messageRepairRequestedGeneration: 0,
-    messageRepairCompletedGeneration: 0,
-    messageRepairPromise: null,
-    rendererWindowRefreshNeeded: false,
-    gapRepairGeneration: 0,
-    pendingGapRepair: null,
-    stopped: false,
-    pollActive: false,
-    catchUpRetryTimer: null,
-    handshakeTimer: null,
-    handshakeReceived: false,
-    readyPromise,
-    resolveReady,
-    readyTimer: null,
-    deferSseFrames: false,
-    bufferedSseFrames: [],
-    bufferedSseFrameBytes: 0,
-    bufferedSseFrameOverflow: false,
-    roomJoinTimer: null,
-    syncedOnce: false,
-    connectGapPending: false,
-    connectCatchUpDone: false,
-  };
-  const startingStream = activeRoomStream;
+  const startingStream = replaceActiveRoomStream(
+    trimmedRoomIdentifier,
+    afterMessageId || null,
+    roomEventCursors.get(trimmedRoomIdentifier) ?? null,
+  );
   startingStream.readyTimer = setTimeout(() => {
     startingStream.readyTimer = null;
     if (!isCurrentRoomStream(startingStream) || !startingStream.resolveReady) return;
@@ -1823,35 +1710,3 @@ export async function stopDesktopRoomStream(
   stopActiveRoomStream(roomIdentifier);
 }
 
-function stopActiveRoomStream(roomIdentifier?: string | null): void {
-  if (!activeRoomStream) return;
-  if (
-    roomIdentifier &&
-    activeRoomStream.roomIdentifier !== roomIdentifier.trim()
-  )
-    return;
-
-  activeRoomStream.stopped = true;
-  activeRoomStream.resolveReady?.();
-  activeRoomStream.resolveReady = null;
-  if (activeRoomStream.readyTimer) {
-    clearTimeout(activeRoomStream.readyTimer);
-    activeRoomStream.readyTimer = null;
-  }
-  activeRoomStream.pollActive = false;
-  activeRoomStream.abortController.abort();
-  if (activeRoomStream.handshakeTimer) {
-    clearTimeout(activeRoomStream.handshakeTimer);
-    activeRoomStream.handshakeTimer = null;
-  }
-  activeRoomStream.pollAbortController?.abort();
-  if (activeRoomStream.reconnectTimer) {
-    clearTimeout(activeRoomStream.reconnectTimer);
-  }
-  clearCatchUpRetry(activeRoomStream);
-  if (activeRoomStream.roomJoinTimer) {
-    clearTimeout(activeRoomStream.roomJoinTimer);
-    activeRoomStream.roomJoinTimer = null;
-  }
-  activeRoomStream = null;
-}
