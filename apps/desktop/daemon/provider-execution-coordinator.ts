@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { providerAcquisitionIdentity, providerAcquisitionEvidence } from "../../../shared/provider-acquisition-evidence.mjs";
 
 import { supervisedProviderLabel } from "./cloud-http.js";
-import { sanitizeDaemonActivityEvent } from "./credential-redaction.js";
 import { devMcpServerEntryFromEnv } from "./dev-spawn-options.js";
 import { isEphemeralWorkspaceMarker } from "./ephemeral-workspace-provisioner.js";
 import { ExecutionProtocolError } from "./execution-protocol.js";
@@ -25,7 +24,6 @@ import {
   assertSupervisedRentalPermissionProfileAvailable,
 } from "./supervised-permission-profiles.js";
 import type {
-  DaemonActivityEvent,
   DaemonManifestEntry,
   TaskWorkAttempt,
 } from "./types.js";
@@ -36,8 +34,6 @@ import {
 import type { BoundWorkerAuthorization } from "./worker-runtime-custody.js";
 
 import { ProviderStopError } from "./daemon-error-policy.js";
-import { ACTIVITY_RECORD_CONTINUED_NOTICE, ACTIVITY_RECORD_STOPPED_NOTICE } from "./runtime-recovery-journal.js";
-import { EXIT_UNSETTLED_NOTICE } from "./provider-terminal-coordinator.js";
 import {
   CONVERGENCE_CONFLICT_RETRY_LIMIT,
   RETIREMENT_SETTLEMENT_WAIT_MS,
@@ -59,6 +55,7 @@ import {
   loadVersionedEntry,
 } from "./provider-execution/current-entry.js";
 import { DispatchReservations } from "./provider-execution/dispatch-reservations.js";
+import { LaunchNotices } from "./provider-execution/launch-notices.js";
 import type {
   ConvergenceRequestKind,
   ProviderExecutionConfiguration,
@@ -122,8 +119,10 @@ export class ProviderExecutionCoordinator {
   private readonly workspaceRepositoryRetries = new Map<string, number>();
   private readonly conflictRetryAttempts = new Map<string, number>();
   private readonly dispatches: DispatchReservations;
+  private readonly notices: LaunchNotices;
 
   constructor(private readonly options: ProviderExecutionCoordinatorOptions) {
+    this.notices = new LaunchNotices(options);
     this.dispatches = new DispatchReservations(options);
     this.recoveryTimers = new RecoveryTimers(options, (entryId) => this.request(entryId));
   }
@@ -168,7 +167,7 @@ export class ProviderExecutionCoordinator {
             // The agent is still to be replaced. It is tried again from here, so
             // a turn held back for the replacement never waits on another event.
             this.scheduleRecovery(entryId, pending.retryAfterMs);
-            if (pending.notice) await this.recordLaunchNotices(entryId, [pending.notice]);
+            if (pending.notice) await this.notices.record(entryId, [pending.notice]);
           }
         }
         this.conflictRetryAttempts.delete(entryId);
@@ -262,82 +261,22 @@ export class ProviderExecutionCoordinator {
     this.conflictRetryAttempts.clear();
   }
 
-  /**
-   * Puts a provider's launch warnings in the agent's activity, which the
-   * agent inspector shows, instead of only in the daemon's discarded output.
-   */
-  /**
-   * An agent's execution record stopped under a runtime that keeps working.
-   * Nothing is wrong with the agent, and nothing asks for its owner: they are
-   * told once, in the agent's activity, and not again until a new record has
-   * been started.
-   */
   noteRecordStopped(entryId: string): void {
-    if (!this.options.streams.currentInstallation(entryId)) return;
-    void this.recordLaunchNotices(entryId, [ACTIVITY_RECORD_STOPPED_NOTICE], true).catch(() => undefined);
+    this.notices.noteRecordStopped(entryId);
   }
 
-  /** For delivery, before a new turn: see `archiveExitedRuntimes`. */
-  archiveEndedRuntimes(entryId: string): Promise<void> {
-    return this.archiveExitedRuntimes(entryId);
-  }
-
-  /**
-   * The daemon stopped waiting for an exit of this entry to be recorded in
-   * full. One line in the agent's activity says so, once for each exit: a
-   * later exit that cannot be recorded either is told again.
-   */
   noteExitUnsettled(entryId: string, exitId: string): void {
-    void this.recordLaunchNotices(entryId, [EXIT_UNSETTLED_NOTICE], false, exitId).catch(() => undefined);
+    this.notices.noteExitUnsettled(entryId, exitId);
   }
 
   /** The owner-visible lines of a conversation repair: recorded in the agent's activity as a launch's are. */
   noteRepairNotices(entryId: string, notices: readonly string[]): Promise<void> {
-    return this.recordLaunchNotices(entryId, notices);
+    return this.notices.record(entryId, notices);
   }
 
-  private async recordLaunchNotices(entryId: string, notices: readonly string[], unlessLatest = false, exit?: string): Promise<void> {
-    await this.options.updateManifestEntry(entryId, (current) => {
-      if (unlessLatest && current.activity?.filter((event) => event.kind === "launch_notice").at(-1)?.summary === notices.at(-1)) return current;
-      if (exit && current.activity?.some((event) => event.kind === "launch_notice" && (event.payload as { exit?: unknown } | null)?.exit === exit)) return current;
-      let sequence = current.activity?.at(-1)?.sequence ?? 0;
-      const observedAt = new Date(this.options.nowMs()).toISOString();
-      const events = notices.map((notice): DaemonActivityEvent => sanitizeDaemonActivityEvent({
-        observed_at: observedAt,
-        sequence: ++sequence,
-        provider: current.provider,
-        kind: "launch_notice",
-        method: "workspace_boundary",
-        summary: notice.slice(0, 500),
-        status: "idle",
-        payload: exit ? { notice, exit } : { notice },
-        payload_truncated: false,
-        payload_redacted: false,
-        durable_payload_ref: null,
-      }));
-      return { ...current, activity: [...(current.activity ?? []), ...events].slice(-200) };
-    });
-  }
-
-  /**
-   * Every earlier generation of this agent has ended, and nothing can still
-   * complete its execution record. A gap or an open turn left there would
-   * keep the runtime that is about to start from being recorded, and the
-   * agent from taking messages, until a person used "Restart and resume". The
-   * daemon records that same boundary itself and says so once in the agent's
-   * activity. A failure here is not a reason to keep the agent down: the
-   * launch goes ahead, and a runtime that then cannot be recorded is
-   * recovered by the pass that finds it blocked.
-   */
-  private async archiveExitedRuntimes(entryId: string): Promise<void> {
-    let archived: string[] = [];
-    try {
-      archived = await this.options.store.archiveExitedRuntimes?.(entryId, this.options.authority.fenceCommit) ?? [];
-    } catch (error) {
-      if (error instanceof DaemonFenceLostError) throw error;
-      return;
-    }
-    if (archived.length) await this.recordLaunchNotices(entryId, [ACTIVITY_RECORD_CONTINUED_NOTICE]);
+  /** For delivery, before a new turn: see `LaunchNotices.archiveExitedRuntimes`. */
+  archiveEndedRuntimes(entryId: string): Promise<void> {
+    return this.notices.archiveExitedRuntimes(entryId);
   }
 
   async ensureWorkAttempt(entry: DaemonManifestEntry): Promise<DaemonManifestEntry> {
@@ -778,7 +717,7 @@ export class ProviderExecutionCoordinator {
       }
       // The adapter stopped the runtime it found, and says why. The owner reads it in the agent's activity.
       // Telling the owner never keeps the proof of the exit from being recorded.
-      if (attachment.notices?.length) await this.recordLaunchNotices(entry.id, attachment.notices).catch(() => undefined);
+      if (attachment.notices?.length) await this.notices.record(entry.id, attachment.notices).catch(() => undefined);
       await this.options.durability.recordTerminal(
         ref.work_attempt_id,
         execution.execution_generation_id,
@@ -1232,7 +1171,7 @@ export class ProviderExecutionCoordinator {
     if (entry.desired_state === "running" && entry.delivery_mode === "daemon_inbox") {
       // A turn an earlier runtime left open, once its message is settled, would
       // refuse the next turn of this one. It is archived as soon as it is seen.
-      await this.archiveExitedRuntimes(entry.id);
+      await this.notices.archiveExitedRuntimes(entry.id);
       markEnsureDelivery();
     }
   }
@@ -1462,7 +1401,7 @@ export class ProviderExecutionCoordinator {
     if (!currentAfterPredecessor) return;
     entry = currentAfterPredecessor.entry;
     version = currentAfterPredecessor.version;
-    await this.archiveExitedRuntimes(entry.id);
+    await this.notices.archiveExitedRuntimes(entry.id);
     if (!activeExecution && entry.turn_control && entry.turn_control.status !== "completed") {
       entry = await this.options.completeTurnControlForRuntimeRecovery(entry);
     }
@@ -1782,7 +1721,7 @@ export class ProviderExecutionCoordinator {
           // Its successor can reconcile the secondary attempt checkpoint from
           // that durable manifest without extending the handoff boundary.
           if (this.options.authority.isHandoffScheduled()) return;
-          if (handle.launchNotices?.length) await this.recordLaunchNotices(entry.id, handle.launchNotices);
+          if (handle.launchNotices?.length) await this.notices.record(entry.id, handle.launchNotices);
           await this.options.durability.checkpoint(attempt.work_attempt_id, {
             room_cursor: null,
             provider_continuation_id: handle.providerContinuationId,
