@@ -535,10 +535,6 @@ import { isMacPlatform } from "../../../domain/room-switcher-shortcut";
 import { desktopUpdateSidebarPresentation } from "../../../domain/desktop-update-status";
 import { buildLetAgentsFocusRoomUrl, buildLetAgentsRoomCopyValue } from "../../../domain/room-urls";
 import {
-  sidebarProjectRoomSlots,
-  previewSidebarProjectRooms,
-} from "../../../domain/sidebar-project-room-preview";
-import {
   isSidebarRoomReorderEnabled,
   orderedSidebarChildRooms,
   resolveSidebarKeyboardRoomReorder,
@@ -559,9 +555,10 @@ import {
 } from "../../../domain/sidebar-context-menu";
 import DesktopContextMenu, { type DesktopContextMenuItem } from "../controls/DesktopContextMenu.vue";
 import RoomMutedIcon from "./RoomMutedIcon.vue";
-import { roomNotificationPreferences, roomNotificationState, roomNotificationsMuted } from "../../../composables/useRoomNotificationPreferences";
+import { roomNotificationPreferences, roomNotificationState } from "../../../composables/useRoomNotificationPreferences";
 import { roomNotificationMenuItems, roomNotificationMenuChange } from "../../../domain/room-notification-menu";
 import { useSidebarProjectGroups } from "../../../composables/useSidebarProjectGroups";
+import { useSidebarProjectRoomLists } from "../../../composables/useSidebarProjectRoomLists";
 import {
   canOpenRoomSwitcher,
   getRoomSwitcherAriaKeyShortcuts,
@@ -585,7 +582,7 @@ import SidebarRoomActivity from "./SidebarRoomActivity.vue";
 import SidebarActiveRoomDock from "./SidebarActiveRoomDock.vue";
 import { useSidebarActiveRoomDock } from "../../../composables/useSidebarActiveRoomDock";
 import { sidebarRowFullyVisible } from "../../../domain/sidebar-active-dock";
-import { describeSidebarUnreadTotal, sidebarGroupActivity, sidebarGroupUnread, sidebarProjectDetails, sidebarRoomTitle, sidebarUnreadTotal, type SidebarUnreadTotal } from "../../../domain/sidebar-room-display";
+import { sidebarGroupActivity, sidebarProjectDetails, sidebarRoomTitle } from "../../../domain/sidebar-room-display";
 import CompanyScopeMenu from "./CompanyScopeMenu.vue";
 import type { DesktopOrganizationGitHubPage } from "../../../../../electron/ipc-types/organizations.js";
 import type { FirstRunCompanyStepState } from "../setup/types";
@@ -686,10 +683,7 @@ const sidebarElement = ref<HTMLElement | null>(null);
 /** The scrolled list of pinned rooms and rooms. */
 const roomSectionsElement = ref<HTMLElement | null>(null);
 const switcherOpen = ref(false);
-const {
-  zenMode, activeProject, zenProject, displayedProjects, pinnedProjectEntries, roomProjectEntries,
-  projectIsCollapsed, toggleProject, toggleZenMode, allProjectsCollapsed, toggleAllProjects, revealSearchResult,
-} = useSidebarProjectGroups(props, emit, {
+const projectGroups = useSidebarProjectGroups(props, emit, {
   beforeZenToggle: () => {
     cancelSidebarDrag();
     closeRoomContextMenu();
@@ -697,26 +691,13 @@ const {
   },
   onZenProjectGone: () => { switcherOpen.value = false; },
 });
+const {
+  zenMode, activeProject, zenProject, displayedProjects, pinnedProjectEntries, roomProjectEntries,
+  projectIsCollapsed, toggleProject, toggleZenMode, allProjectsCollapsed, toggleAllProjects, revealSearchResult,
+} = projectGroups;
 const switchShortcutLabel = getRoomSwitcherShortcutLabel();
 const switchAriaKeyShortcuts = getRoomSwitcherAriaKeyShortcuts();
 
-/** Collapsed, the parent row totals the group; expanded, it shows only its own room. */
-function projectUnreadBadge(project: ProjectGroup): UnreadBadgeProps {
-  return unreadBadgeProps(sidebarGroupUnread(project, projectIsCollapsed(project.id), roomNotificationsMuted));
-}
-
-/** Rooms behind "Show N more" keep their unread messages visible on that button. */
-function projectOverflowUnreadBadge(project: ProjectGroup): UnreadBadgeProps {
-  const visible = new Set(visibleProjectChildRooms(project).map((room) => room.id));
-  const hidden = projectChildRooms(project).filter((room) => !visible.has(room.id));
-  return unreadBadgeProps(sidebarUnreadTotal(hidden, { isMuted: roomNotificationsMuted }));
-}
-
-type UnreadBadgeProps = { count: number; mentionCount: number; markedUnread: boolean; label: string | undefined };
-
-function unreadBadgeProps(unread: SidebarUnreadTotal): UnreadBadgeProps {
-  return { count: unread.count, mentionCount: unread.mentionCount, markedUnread: unread.markedUnread, label: describeSidebarUnreadTotal(unread) || undefined };
-}
 function openRoomSwitcher(): void {
   if (props.batchActionBusy) return;
   if (props.selectionActive) emit("cancel-selection");
@@ -781,7 +762,11 @@ onBeforeUnmount(() => {
   cancelPendingSwitcherFocus?.();
 });
 
-const expandedProjectRoomLists = ref<Record<string, boolean>>({});
+const {
+  expandedProjectRoomLists, visibleProjectChildRooms, projectRowLayout,
+  hasProjectRoomOverflow, projectRoomListExpanded, toggleProjectRoomOverflow, projectRoomOverflowLabel,
+  projectUnreadBadge, projectOverflowUnreadBadge,
+} = useSidebarProjectRoomLists(props, { groups: projectGroups, focusRoomDraftFor });
 const lastSelectionAnchorId = ref<string | null>(null);
 const dragState = ref<SidebarDragState | null>(null);
 const dropTarget = ref<SidebarDropTarget | null>(null);
@@ -1005,50 +990,6 @@ async function copyText(value: string | null): Promise<void> {
 
 function projectChildRooms(project: ProjectGroup | null | undefined): RoomEntry[] {
   return orderedSidebarChildRooms(project);
-}
-
-function visibleProjectChildRooms(project: ProjectGroup): RoomEntry[] {
-  return previewSidebarProjectRooms({
-    rooms: projectChildRooms(project),
-    activeEntryId: props.activeEntry.id,
-    expanded: projectRoomListExpanded(project.id),
-    // The name field holds the place its room will take, so the swap moves no row.
-    limit: projectRoomSlots(project).limit,
-  });
-}
-
-const projectGroupsById = computed(() => new Map([...pinnedProjectEntries.value, ...roomProjectEntries.value].map((project) => [project.id, project])));
-
-/** What sets a project row's height: its shown child rooms. A change moves the rows below it. */
-function projectRowLayout(projectId: string): string {
-  const project = projectGroupsById.value.get(projectId);
-  if (!project || projectIsCollapsed(projectId)) return "";
-  return `${visibleProjectChildRooms(project).length}${hasProjectRoomOverflow(project) ? "+" : ""}${focusRoomDraftFor(project) ? "d" : ""}`;
-}
-
-function projectRoomSlots(project: ProjectGroup): { limit: number; overflow: boolean } {
-  return sidebarProjectRoomSlots(projectChildRooms(project).length, focusRoomDraftFor(project) ? 1 : 0);
-}
-
-function hasProjectRoomOverflow(project: ProjectGroup): boolean {
-  return projectRoomSlots(project).overflow;
-}
-
-function projectRoomListExpanded(projectId: string): boolean {
-  return Boolean(expandedProjectRoomLists.value[projectId]);
-}
-
-function toggleProjectRoomOverflow(projectId: string): void {
-  expandedProjectRoomLists.value = {
-    ...expandedProjectRoomLists.value,
-    [projectId]: !expandedProjectRoomLists.value[projectId],
-  };
-}
-
-function projectRoomOverflowLabel(project: ProjectGroup): string {
-  if (projectRoomListExpanded(project.id)) return "Show fewer rooms";
-  const hiddenCount = projectChildRooms(project).length - visibleProjectChildRooms(project).length;
-  return `Show ${hiddenCount} more`;
 }
 
 function projectChildListId(projectId: string): string {
