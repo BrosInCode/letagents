@@ -1,6 +1,6 @@
 import { activityUnread } from '../../../../../shared/ui/activity/unread';
 import { SERVER_LIST_PENDING_MESSAGE } from "../../../../../shared/local-room-identity.mjs";
-import { computed, getCurrentScope, onScopeDispose, ref, toRaw, watch } from "vue";
+import { computed, ref, toRaw, watch } from "vue";
 import type {
   DesktopRoomInfo,
   DesktopRoomMessage,
@@ -19,7 +19,6 @@ import {
   messageReferencesMissingThreadContext,
   removeSnapshotLiveActivitySession,
   removeSnapshotReasoningSession,
-  replaceSnapshotRoomArtifacts,
   roomSnapshotsMatch,
   snapshotCoversRoomCopy,
   snapshotMatchesRoom,
@@ -43,6 +42,7 @@ import { createSelectedSnapshotStore } from "./desktop-app-data/selected-snapsho
 import { createHeldStreamEvents } from "./desktop-app-data/held-stream-events";
 import { createFollowedStream } from "./desktop-app-data/followed-stream";
 import { createFullReads } from "./desktop-app-data/full-reads";
+import { createArtifactRefresh } from "./desktop-app-data/artifact-refresh";
 
 const defaultDeliveryRepairRetryMs = 500;
 const maxDeliveryRepairRetryMs = 5_000;
@@ -75,34 +75,11 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     rootRead: boolean;
     promise: Promise<void>;
   } | null = null;
-  let artifactRefreshContext = 0;
-  let artifactRefreshDisposed = false;
-  let artifactRefresh: {
-    context: number;
-    roomIdentifier: string;
-    streamGeneration: number;
-    streamToken: number;
-    invalidated: boolean;
-  } | null = null;
 
-  function invalidateArtifactRefresh(): void {
-    artifactRefreshContext += 1;
-    artifactRefresh = null;
-  }
-
-  watch([
-    () => options.activeEntry.value.id,
-    () => options.sessionGeneration.value,
-    () => options.authStatus.value?.account?.id,
-    () => options.authStatus.value?.apiUrl,
-    () => normalizeRoomIdentifier(options.selectedSnapshot.value?.roomIdentifier),
-  ], invalidateArtifactRefresh, { flush: "sync" });
-
-  if (getCurrentScope()) onScopeDispose(() => {
-    artifactRefreshDisposed = true;
-    invalidateArtifactRefresh();
-  });
-
+  // Made before the store, so that its watcher runs before the store's watchers.
+  const { refreshSelectedRoomArtifacts } = createArtifactRefresh(
+    options, stream, held, (snapshot) => setSelectedSnapshot(snapshot),
+  );
   const {
     cachedSelectedSnapshots, clearSelectedSnapshotCache, dropCachedPaint, mergeFreshSelectedSnapshot,
     paintCachedSelectedSnapshot, rememberFreshSelectedSnapshot, setSelectedSnapshot, showsCachedPaint,
@@ -1025,40 +1002,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     setSelectedSnapshot(appendSnapshotMessage(options.selectedSnapshot.value, message, true));
     if (messageReferencesMissingThreadContext(message, priorMessages)) {
       options.scheduleLiveMetadataRefresh();
-    }
-  }
-
-  async function refreshSelectedRoomArtifacts(roomIdentifier: string): Promise<void> {
-    const isCurrent = (request: NonNullable<typeof artifactRefresh>): boolean => !artifactRefreshDisposed
-      && artifactRefresh === request
-      && request.context === artifactRefreshContext
-      && request.streamGeneration === held.generation
-      && request.streamToken === stream.token
-      && snapshotMatchesRoom(options.selectedSnapshot.value, request.roomIdentifier);
-    if (artifactRefreshDisposed || !snapshotMatchesRoom(options.selectedSnapshot.value, roomIdentifier)) return;
-    if (artifactRefresh && isCurrent(artifactRefresh)) {
-      artifactRefresh.invalidated = true;
-      return;
-    }
-    const request = {
-      context: artifactRefreshContext, roomIdentifier,
-      streamGeneration: held.generation, streamToken: stream.token,
-      invalidated: false,
-    };
-    artifactRefresh = request;
-    const baseline = options.selectedSnapshot.value?.roomArtifacts;
-    try {
-      const artifacts = await desktopIpc.room.getArtifacts?.(roomIdentifier).catch(() => null);
-      // A later event requires a trailing read. A newer snapshot or explicit
-      // artifact mutation already owns the displayed list and must also win.
-      if (!artifacts || !isCurrent(request) || request.invalidated
-        || options.selectedSnapshot.value?.access.status !== "ready"
-        || options.selectedSnapshot.value?.roomArtifacts !== baseline) return;
-      setSelectedSnapshot(replaceSnapshotRoomArtifacts(options.selectedSnapshot.value, artifacts));
-    } finally {
-      const refreshAgain = isCurrent(request) && request.invalidated;
-      if (artifactRefresh === request) artifactRefresh = null;
-      if (refreshAgain) void refreshSelectedRoomArtifacts(roomIdentifier);
     }
   }
 
