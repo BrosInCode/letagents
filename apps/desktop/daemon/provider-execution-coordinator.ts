@@ -58,6 +58,7 @@ import {
   launchVersionedEntryIfCurrent,
   loadVersionedEntry,
 } from "./provider-execution/current-entry.js";
+import { DispatchReservations } from "./provider-execution/dispatch-reservations.js";
 import type {
   ConvergenceRequestKind,
   ProviderExecutionConfiguration,
@@ -106,12 +107,6 @@ const UNATTACHABLE_GENERATION_CAUSE = "durable execution generation remains live
 const INCOMPLETE_PROCESS_REF_ERROR = "The recorded provider process has a process id and no process birth, so its absence cannot be proved.";
 const UNPROVEN_PREDECESSOR_CAUSE = "the earlier provider process is not proven gone after its recorded end; no replacement starts until it is";
 
-type DispatchReservation = {
-  entryId: string;
-  executionGenerationId: string;
-  daemonGeneration: number;
-};
-
 /**
  * Owns provider execution identity from convergence admission through exact
  * dispatch persistence, attach/install, terminal fencing, and recovery retry.
@@ -126,11 +121,10 @@ export class ProviderExecutionCoordinator {
   private readonly unattachableRechecks = new Map<string, number>();
   private readonly workspaceRepositoryRetries = new Map<string, number>();
   private readonly conflictRetryAttempts = new Map<string, number>();
-  private readonly dispatchReservations = new Map<Promise<void>, string>();
-  private readonly activeDispatches = new Map<symbol, DispatchReservation>();
-  private fatalDispatchError: unknown = null;
+  private readonly dispatches: DispatchReservations;
 
   constructor(private readonly options: ProviderExecutionCoordinatorOptions) {
+    this.dispatches = new DispatchReservations(options);
     this.recoveryTimers = new RecoveryTimers(options, (entryId) => this.request(entryId));
   }
 
@@ -250,6 +244,10 @@ export class ProviderExecutionCoordinator {
     this.workspaceRepositoryRetries.clear();
   }
 
+  drainDispatches(entryIds?: readonly string[]): Promise<void> {
+    return this.dispatches.drain(entryIds);
+  }
+
   async drainConvergence(): Promise<void> {
     while (this.convergenceRequests.size > 0) {
       await Promise.all([...this.convergenceRequests.values()]);
@@ -262,46 +260,6 @@ export class ProviderExecutionCoordinator {
     this.pendingReminders.clear();
     this.failedLaunchAdmissions.clear();
     this.conflictRetryAttempts.clear();
-  }
-
-  async drainDispatches(entryIds?: readonly string[]): Promise<void> {
-    if (this.fatalDispatchError) throw this.fatalDispatchError;
-    await Promise.all([...this.dispatchReservations]
-      .filter(([, entryId]) => !entryIds || entryIds.includes(entryId))
-      .map(([reservation]) => reservation));
-    if (this.fatalDispatchError) throw this.fatalDispatchError;
-  }
-
-  private reserveDispatch(
-    entryId: string,
-    executionGenerationId: string,
-  ): { token: symbol; release(error?: unknown): void } {
-    const token = Symbol(`provider-dispatch:${entryId}`);
-    let resolve!: () => void;
-    let reject!: (error: unknown) => void;
-    const reservation = new Promise<void>((resolveReservation, rejectReservation) => {
-      resolve = resolveReservation;
-      reject = rejectReservation;
-    });
-    void reservation.catch(() => undefined);
-    this.dispatchReservations.set(reservation, entryId);
-    this.activeDispatches.set(token, {
-      entryId,
-      executionGenerationId,
-      daemonGeneration: this.options.authority.currentDaemonGeneration(),
-    });
-    return {
-      token,
-      release: (error) => {
-        this.activeDispatches.delete(token);
-        this.dispatchReservations.delete(reservation);
-        if (error === undefined) resolve();
-        else {
-          this.fatalDispatchError ??= error;
-          reject(error);
-        }
-      },
-    };
   }
 
   /**
@@ -676,7 +634,7 @@ export class ProviderExecutionCoordinator {
     if (!handle.providerContinuationId) {
       throw new Error("Provider launch did not return a durable continuation id.");
     }
-    const reservation = this.activeDispatches.get(token);
+    const reservation = this.dispatches.active(token);
     if (!this.options.authority.isHandoffScheduled()
       || !reservation
       || reservation.entryId !== entryId
@@ -686,7 +644,7 @@ export class ProviderExecutionCoordinator {
     }
     for (let attempt = 0; attempt < 8; attempt += 1) {
       await this.options.authority.assertCurrent();
-      const activeBeforeRead = this.activeDispatches.get(token);
+      const activeBeforeRead = this.dispatches.active(token);
       if (!this.options.authority.isHandoffScheduled()
         || activeBeforeRead !== reservation
         || activeBeforeRead.daemonGeneration !== this.options.authority.currentDaemonGeneration()) {
@@ -717,7 +675,7 @@ export class ProviderExecutionCoordinator {
             observedAtMs: this.options.nowMs(),
           },
           (commit) => this.options.authority.serializeManifestCommit(async () => {
-            const active = this.activeDispatches.get(token);
+            const active = this.dispatches.active(token);
             if (!this.options.authority.isHandoffScheduled()
               || active !== reservation
               || active.daemonGeneration !== this.options.authority.currentDaemonGeneration()) {
@@ -751,7 +709,7 @@ export class ProviderExecutionCoordinator {
     if (!this.options.streams.get(entry.id) && this.options.exitSettling?.(entry.id)) return null;
     // Attachment can acquire native channels (or retire an old child). Reserve
     // before the first await so handoff drains direct control/grant callers too.
-    const reservation = this.reserveDispatch(entry.id, ref.execution_generation_id);
+    const reservation = this.dispatches.reserve(entry.id, ref.execution_generation_id);
     try {
       return await this.attachReservedProvider(entry, mayStartDelivery);
     } finally {
@@ -1781,7 +1739,7 @@ export class ProviderExecutionCoordinator {
         }
         return;
       }
-      const dispatchReservation = this.reserveDispatch(
+      const dispatchReservation = this.dispatches.reserve(
         entry.id,
         execution.execution_generation_id,
       );
