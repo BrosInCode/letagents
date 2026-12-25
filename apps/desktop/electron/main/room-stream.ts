@@ -48,39 +48,21 @@ import {
   stopActiveRoomStream,
   type RoomStream,
 } from "./room-stream/active-stream.js";
+import {
+  clearRoomEventCursor,
+  rememberedRoomEventCursor,
+  rememberRoomEventCursor,
+} from "./room-stream/event-cursors.js";
 
 export { getActiveRoomIdentifier };
 
-const roomEventCursors = new Map<string, string>();
 const MAX_NATIVE_SSE_FRAME_BYTES = 1024 * 1024;
-const MAX_REMEMBERED_ROOM_EVENT_CURSORS = 32;
 const MAX_DEFERRED_SSE_FRAMES = 256;
 const MAX_DEFERRED_SSE_FRAME_BYTES = 1024 * 1024;
 const MAX_CATCH_UP_PAGES_PER_PASS = 4;
 const MAX_CATCH_UP_MESSAGES_PER_PASS = 400;
 const MAX_CATCH_UP_BYTES_PER_PASS = 2 * 1024 * 1024;
 const MAX_CATCH_UP_WORK_MS_PER_PASS = 100;
-
-function rememberRoomEventCursor(roomIdentifier: string, cursor: string | null): void {
-  if (!cursor) return;
-  roomEventCursors.delete(roomIdentifier);
-  roomEventCursors.set(roomIdentifier, cursor);
-  while (roomEventCursors.size > MAX_REMEMBERED_ROOM_EVENT_CURSORS) {
-    const oldest = roomEventCursors.keys().next().value as string | undefined;
-    if (!oldest) break;
-    roomEventCursors.delete(oldest);
-  }
-  if (activeRoomStream?.roomIdentifier === roomIdentifier) {
-    activeRoomStream.lastEventCursor = cursor;
-  }
-}
-
-function clearRoomEventCursor(roomIdentifier: string): void {
-  roomEventCursors.delete(roomIdentifier);
-  if (activeRoomStream?.roomIdentifier === roomIdentifier) {
-    activeRoomStream.lastEventCursor = null;
-  }
-}
 
 function stageOrApplyRoomEventCursor(
   roomIdentifier: string,
@@ -1629,7 +1611,7 @@ export async function startDesktopRoomStream(
   const startingStream = replaceActiveRoomStream(
     trimmedRoomIdentifier,
     afterMessageId || null,
-    roomEventCursors.get(trimmedRoomIdentifier) ?? null,
+    rememberedRoomEventCursor(trimmedRoomIdentifier),
   );
   startingStream.readyTimer = setTimeout(() => {
     startingStream.readyTimer = null;
