@@ -537,15 +537,7 @@ import { useSidebarRoomReorder } from "../../../composables/useSidebarRoomReorde
 import { useSidebarContextMenus } from "../../../composables/useSidebarContextMenus";
 import { useSidebarRoomReveal } from "../../../composables/useSidebarRoomReveal";
 import { useSidebarFocusRoomDraftRow } from "../../../composables/useSidebarFocusRoomDraftRow";
-import {
-  canOpenRoomSwitcher,
-  getRoomSwitcherAriaKeyShortcuts,
-  getRoomSwitcherShortcutLabel,
-} from "../../../domain/room-switcher-shortcut";
-import {
-  coordinateRoomSwitcherFocus,
-  focusSwitchedRoomOnceRendered,
-} from "../../../domain/room-switcher-focus";
+import { useSidebarRoomSwitcher } from "../../../composables/useSidebarRoomSwitcher";
 import SidebarRoomSwitcher from "./SidebarRoomSwitcher.vue";
 import SidebarChildRoom from "./SidebarChildRoom.vue";
 import { SidebarRoomOrderList } from "./SidebarRoomOrderList";
@@ -636,7 +628,6 @@ const reorderModifierLabel = isMacPlatform() ? "Option" : "Alt";
 const sidebarElement = ref<HTMLElement | null>(null);
 /** The scrolled list of pinned rooms and rooms. */
 const roomSectionsElement = ref<HTMLElement | null>(null);
-const switcherOpen = ref(false);
 const projectGroups = useSidebarProjectGroups(props, emit, {
   beforeZenToggle: () => {
     cancelSidebarDrag();
@@ -649,45 +640,6 @@ const {
   zenMode, activeProject, zenProject, pinnedProjectEntries, roomProjectEntries,
   projectIsCollapsed, toggleProject, toggleZenMode, revealSearchResult,
 } = projectGroups;
-const switchShortcutLabel = getRoomSwitcherShortcutLabel();
-const switchAriaKeyShortcuts = getRoomSwitcherAriaKeyShortcuts();
-
-function openRoomSwitcher(): void {
-  if (props.batchActionBusy) return;
-  if (props.selectionActive) emit("cancel-selection");
-  cancelPendingSwitcherFocus?.();
-  cancelPendingSwitcherFocus = null;
-  closeRoomContextMenu();
-  closeBackgroundContextMenu();
-  switcherOpen.value = true;
-}
-let cancelPendingSwitcherFocus: (() => void) | null = null;
-
-function selectSwitchedRoom(entry: RoomEntry): void {
-  switcherOpen.value = false;
-  cancelPendingSwitcherFocus?.();
-  emit("select-entry", entry);
-  cancelPendingSwitcherFocus = coordinateRoomSwitcherFocus({
-    currentRoomId: () => props.activeEntry.id,
-    chosenRoomId: entry.id,
-    startFocus: (isCurrent, onComplete) => focusSwitchedRoomOnceRendered({ isCurrent, onComplete }),
-    watchRoomId: (onChange) => watch(
-      () => props.activeEntry.id,
-      (newId) => { onChange(newId); },
-      { flush: "sync" },
-    ),
-    nextTick,
-  });
-}
-function handleRoomSwitcherShortcut(event: KeyboardEvent): void {
-  if (!canOpenRoomSwitcher({
-    event,
-    hasOpenModal: () => Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
-    isSwitcherOpen: switcherOpen.value,
-  })) return;
-  event.preventDefault();
-  openRoomSwitcher();
-}
 let navigationHeightQuery: MediaQueryList | null = null;
 let navigationFocusFrame = 0;
 function revealFocusedNavigationItem(): void {
@@ -704,15 +656,12 @@ function revealFocusedNavigationItem(): void {
   });
 }
 onMounted(() => {
-  window.addEventListener("keydown", handleRoomSwitcherShortcut);
   navigationHeightQuery = window.matchMedia("(max-height: 640px)");
   navigationHeightQuery.addEventListener("change", revealFocusedNavigationItem);
 });
 onBeforeUnmount(() => {
-  window.removeEventListener("keydown", handleRoomSwitcherShortcut);
   navigationHeightQuery?.removeEventListener("change", revealFocusedNavigationItem);
   cancelAnimationFrame(navigationFocusFrame);
-  cancelPendingSwitcherFocus?.();
 });
 
 const { sidebarRow, endStartupReveal } = useSidebarRoomReveal(props, { sidebarElement, roomSectionsElement, revealSearchResult });
@@ -745,6 +694,9 @@ const {
   roomContextMenu, roomContextMenuItemGroups, openRoomContextMenu, closeRoomContextMenu, handleRoomContextMenuSelect,
   backgroundContextMenu, backgroundContextMenuItemGroups, openBackgroundContextMenu, closeBackgroundContextMenu, handleBackgroundContextMenuSelect,
 } = useSidebarContextMenus(props, emit, { groups: projectGroups, startSelection, startFocusRoomDraft });
+const { switcherOpen, switchShortcutLabel, switchAriaKeyShortcuts, openRoomSwitcher, selectSwitchedRoom } = useSidebarRoomSwitcher(props, emit, {
+  closeRoomContextMenu, closeBackgroundContextMenu,
+});
 const updatePresentation = computed(() => desktopUpdateSidebarPresentation(props.updateStatus));
 
 function handleSettingsRowClick(): void {
