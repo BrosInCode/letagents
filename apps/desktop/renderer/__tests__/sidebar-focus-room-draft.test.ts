@@ -275,6 +275,7 @@ describe("sidebar focus room draft", () => {
 
 describe("sidebar focus room draft rendering contract", () => {
   const sidebar = source("components/desktop/sidebar/DesktopSidebar.vue");
+  const orderList = source("components/desktop/sidebar/SidebarRoomOrderList.ts");
   const row = source("components/desktop/sidebar/SidebarFocusRoomDraft.vue");
 
   it("puts the name field first in both the pinned and the room lists, and opens a group that has no rooms yet", () => {
@@ -283,7 +284,7 @@ describe("sidebar focus room draft rendering contract", () => {
   });
 
   it("swaps the field for the real row in one render, with no frame where both show", () => {
-    assert.match(sidebar, /dataset\?\.instantLeave\s*\?\s*done\(\)/);
+    assert.match(orderList, /dataset\?\.instantLeave\s*\?\s*done\(\)/);
     assert.match(sidebar, /data-instant-leave="true"/);
     assert.match(sidebar, /draft\.createdRoomIdentifier && projectListsRoom\(project, draft\.createdRoomIdentifier\) \? null : draft/);
   });
