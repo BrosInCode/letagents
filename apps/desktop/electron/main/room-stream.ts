@@ -53,12 +53,10 @@ import { startFallbackPoll, stopFallbackPoll } from "./room-stream/fallback-poll
 import { rememberedRoomEventCursor } from "./room-stream/event-cursors.js";
 import {
   acknowledgeDesktopRoomStreamGapRepair,
-  beginGapRepair,
   markGapMessagesRepaired,
   stageOrApplyRoomEventCursor,
 } from "./room-stream/pending-gap-repair.js";
 import {
-  repairDurableMessagesAfterBrokerGap,
   requestDurableMessageRepair,
   scheduleCatchUpRetry,
 } from "./room-stream/message-catch-up.js";
@@ -67,17 +65,17 @@ import {
   repairOversizedRoomStreamFrame,
   startRoomStreamGapRepair,
 } from "./room-stream/gap-repair.js";
+import {
+  beginRoomStreamHandshake,
+  handleRoomSyncFrame,
+  roomSyncHandshakeTimeoutMs,
+} from "./room-stream/handshake.js";
 
 export { acknowledgeDesktopRoomStreamGapRepair, emitRoomStreamEvent, getActiveRoomIdentifier };
 
 const MAX_NATIVE_SSE_FRAME_BYTES = 1024 * 1024;
 const MAX_DEFERRED_SSE_FRAMES = 256;
 const MAX_DEFERRED_SSE_FRAME_BYTES = 1024 * 1024;
-
-const roomSyncHandshakeTimeoutMs =
-  Number(process.env.LETAGENTS_ROOM_SYNC_HANDSHAKE_TIMEOUT_MS) > 0
-    ? Number(process.env.LETAGENTS_ROOM_SYNC_HANDSHAKE_TIMEOUT_MS)
-    : 4_000;
 
 /** The wait before an SSE reconnect: the usual backoff (at most 30 s), or the server's Retry-After when longer. */
 export function roomStreamReconnectDelayMs(backoffMs: number, retryLaterMs: number): number {
@@ -169,43 +167,6 @@ function readPatchIdFromActivityPayload(payload: unknown): string | null {
       : null;
 }
 
-/**
- * The first handshake of a connection that could not continue from this
- * stream's own event cursor.
- *
- * Such a connection delivers events from now on. What the room shows was read
- * earlier (a copy kept while another room was open, a read that raced the
- * connect, or nothing after a failed read), and the server holds no proof of
- * what this client saw: it answers `gap: false` to a request without a cursor.
- * So the start of the connection is a gap of its own: one room read after it,
- * with a repair token, so a failed read is tried again until it lands.
- *
- * A reconnect of the same stream that sent its cursor is different: the
- * server replays what came after the cursor, or reports the gap itself.
- *
- * Until 2026-11 the server's ": connected" comment had this effect by
- * accident (it was read as a damaged frame), and the room's first read, its
- * retry and the return to a room all came to depend on it. The 15-second
- * ": heartbeat" had the same effect and must not: see `parseRoomStreamChunk`.
- *
- * The connection's own catch-up has just brought the durable messages up to
- * date (frames wait for it), so only the room read is owed. A catch-up that
- * failed leaves the messages to the usual repair.
- */
-function repairUnprovenConnectionStart(
-  stream: RoomStream,
-  serverReportsGap: boolean,
-): void {
-  stream.syncedOnce = true;
-  if (!stream.connectGapPending) return;
-  stream.connectGapPending = false;
-  // A gap in this same handshake starts the same repair, with its cursor.
-  if (serverReportsGap) return;
-  // A room read that is on its way for an earlier repair began before this
-  // connection: it cannot say what happened while no connection was up.
-  startRoomStreamGapRepair(stream.roomIdentifier, { messagesRepaired: stream.connectCatchUpDone, supersede: true });
-}
-
 function handleRoomStreamFrame(
   roomIdentifier: string,
   eventName: string,
@@ -265,51 +226,7 @@ function handleRoomStreamFrame(
   }
 
   if (eventName === "room_sync") {
-    if (activeRoomStream?.roomIdentifier === roomIdentifier) {
-      // The room's canonical id first, so the repair below names both ids.
-      if (isValidStreamRoomIdentifier(payload.room_id)) {
-        activeRoomStream.canonicalRoomIdentifier = payload.room_id;
-      }
-      // Before the cursor of this handshake: it then waits for the room read.
-      repairUnprovenConnectionStart(activeRoomStream, payload.gap === true);
-    }
-    const cursorPresent = Object.prototype.hasOwnProperty.call(payload, "event_cursor")
-      || eventCursor !== null;
-    const syncCursor = typeof payload.event_cursor === "string"
-      ? payload.event_cursor
-      : payload.event_cursor === null
-        ? null
-        : eventCursor;
-    const gapRepairToken = payload.gap === true && activeRoomStream?.roomIdentifier === roomIdentifier
-      ? beginGapRepair(activeRoomStream, { cursorPresent, cursor: syncCursor, messagesRepaired: false })
-      : null;
-    if (gapRepairToken === null && cursorPresent) {
-      stageOrApplyRoomEventCursor(roomIdentifier, true, syncCursor);
-    }
-    if (activeRoomStream?.roomIdentifier === roomIdentifier) {
-      activeRoomStream.handshakeReceived = true;
-      if (activeRoomStream.handshakeTimer) clearTimeout(activeRoomStream.handshakeTimer);
-      activeRoomStream.handshakeTimer = null;
-      activeRoomStream.resolveReady?.();
-      activeRoomStream.resolveReady = null;
-      if (activeRoomStream.readyTimer) clearTimeout(activeRoomStream.readyTimer);
-      activeRoomStream.readyTimer = null;
-    }
-    const gapRepairStream = gapRepairToken !== null
-      && activeRoomStream?.roomIdentifier === roomIdentifier
-      ? activeRoomStream
-      : null;
-    emitRoomStreamEvent({
-      type: "open",
-      roomIdentifier: eventRoomIdentifier,
-      checkpoint: typeof payload.checkpoint === "string" ? payload.checkpoint : null,
-      gap: payload.gap === true,
-      verified: true,
-      deliveryRepairToken: gapRepairToken ?? undefined,
-    });
-    if (gapRepairStream) {
-      repairDurableMessagesAfterBrokerGap(gapRepairStream, gapRepairToken as number);
-    }
+    handleRoomSyncFrame(roomIdentifier, eventRoomIdentifier, payload, eventCursor);
     return;
   }
 
@@ -794,32 +711,7 @@ async function openDesktopRoomStream(
     }
 
     stream.retryMs = 1000;
-    // Kept until a handshake comes: a connection that ended before its
-    // handshake leaves the start of the next one unproven too.
-    if (!continuesFromOwnCursor) stream.connectGapPending = true;
-    stream.connectCatchUpDone = false;
-    emitRoomStreamEvent({
-      type: "open",
-      roomIdentifier: stream.roomIdentifier,
-      checkpoint: stream.lastMessageId,
-      gap: false,
-      verified: false,
-    });
-    stream.handshakeReceived = false;
-    if (stream.handshakeTimer) clearTimeout(stream.handshakeTimer);
-    stream.handshakeTimer = setTimeout(() => {
-      stream.handshakeTimer = null;
-      if (!isCurrentRoomStream(stream) || stream.handshakeReceived) return;
-      emitRoomStreamEvent({
-        type: "open",
-        roomIdentifier: stream.roomIdentifier,
-        checkpoint: stream.lastMessageId,
-        gap: true,
-        verified: false,
-      });
-      stream.resolveReady?.();
-      stream.resolveReady = null;
-    }, roomSyncHandshakeTimeoutMs);
+    beginRoomStreamHandshake(stream, continuesFromOwnCursor);
 
     // Begin draining the socket immediately. Durable catch-up may span
     // multiple pages, so leaving the body unread can overflow transport/server
