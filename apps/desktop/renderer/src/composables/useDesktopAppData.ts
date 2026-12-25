@@ -2,7 +2,6 @@ import { activityUnread } from '../../../../../shared/ui/activity/unread';
 import { SERVER_LIST_PENDING_MESSAGE } from "../../../../../shared/local-room-identity.mjs";
 import { computed, getCurrentScope, onScopeDispose, ref, toRaw, watch } from "vue";
 import type {
-  DesktopAccountRoomEntry,
   DesktopRoomInfo,
   DesktopRoomMessage,
   DesktopRoomSnapshot,
@@ -35,26 +34,15 @@ import {
 import { defaultMcpTargetSelection } from "../domain/mcp-install";
 import { applySupervisedAgentsSupport } from "../domain/supervised-agents-support";
 import { preserveRoomRepoStatistics } from "../domain/repo-status";
-import {
-  SelectedRoomSnapshotCache,
-  clearCachedPaint,
-  isTransientSnapshotFailure,
-  showCachedPaint,
-  withoutCachedPaint,
-} from "./selected-room-snapshot-cache";
+import { clearCachedPaint } from "./selected-room-snapshot-cache";
 import { desktopIpc } from "../ipc/index.js";
 import { normalizeRoomIdentifier } from "../domain/sidebar-rooms";
 import { sessionIsCurrent, type DesktopAppDataOptions } from "./desktop-app-data/options";
 import { createOptimisticSelectedSnapshot } from "./desktop-app-data/optimistic-snapshot";
 import { createSnapshotReads } from "./desktop-app-data/snapshot-reads";
 import { createRootRoomContext, recoveredRootRoomAlias } from "./desktop-app-data/root-room-context";
+import { createSelectedSnapshotStore } from "./desktop-app-data/selected-snapshot-store";
 
-// One snapshot is about 90-190 KB; 8 rooms stay under about 1.5 MB and cover
-// the set of rooms a person moves between in one session.
-const selectedSnapshotCacheLimit = 8;
-// A snapshot read returns the newest 150 messages plus thread ancestors, and
-// live messages are appended to it. Keep only the newest page of a room.
-const selectedSnapshotCacheMaxMessages = 200;
 const defaultDeliveryRepairRetryMs = 500;
 const maxDeliveryRepairRetryMs = 5_000;
 const defaultStreamBufferMaxEvents = 256;
@@ -80,24 +68,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   } = createRootRoomContext(options, { getRoomSnapshot });
   let selectedSnapshotRequestId = 0;
   const selectedSnapshotLoading = ref(false);
-  const cachedSelectedSnapshots = new SelectedRoomSnapshotCache(
-    selectedSnapshotCacheLimit,
-    selectedSnapshotCacheMaxMessages,
-  );
-  /**
-   * The cached snapshot painted for the selected room while its fresh read
-   * runs, and the placeholder the uncached path shows instead. The first
-   * fresh snapshot of the room replaces what came from the cache (see
-   * mergeFreshSelectedSnapshot); changes made after the paint (stream
-   * events, own sends) are kept exactly as without the cache.
-   */
-  let cachedPaint: {
-    roomIdentifier: string;
-    snapshot: DesktopRoomSnapshot;
-    placeholder: DesktopRoomSnapshot;
-  } | null = null;
-  let nextSelectedSnapshotCacheAlias: string | null | undefined;
-  let skipNextSelectedSnapshotCache = false;
   let streamReconcileGeneration = 0;
   let streamReconcileRoom: string | null = null;
   let activeStreamRoom: string | null = null;
@@ -149,25 +119,15 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     () => normalizeRoomIdentifier(options.selectedSnapshot.value?.roomIdentifier),
   ], invalidateArtifactRefresh, { flush: "sync" });
 
-  // Another account or server never sees this account's cached rooms.
-  watch([
-    () => options.authStatus.value?.authenticated ? options.authStatus.value.account?.id ?? null : null,
-    () => options.authStatus.value?.apiUrl ?? null,
-  ], () => clearSelectedSnapshotCache(), { flush: "sync" });
-
-  // A room that left the account's room list (left, removed, archived or
-  // deleted) is not painted from the cache again.
-  watch(() => accountRoomKeys(options.accountRooms.value), (next, previous) => {
-    if (!previous) return;
-    const kept = new Set(next);
-    // Kept out until a fresh ready read: a queued stream update cannot store it again.
-    cachedSelectedSnapshots.drop(previous.filter((key) => !kept.has(key)));
-  }, { flush: "sync" });
-
   if (getCurrentScope()) onScopeDispose(() => {
     artifactRefreshDisposed = true;
     invalidateArtifactRefresh();
   });
+
+  const {
+    cachedSelectedSnapshots, clearSelectedSnapshotCache, dropCachedPaint, mergeFreshSelectedSnapshot,
+    paintCachedSelectedSnapshot, rememberFreshSelectedSnapshot, setSelectedSnapshot, showsCachedPaint,
+  } = createSelectedSnapshotStore(options);
 
   function invalidateSession(): void {
     options.sessionGeneration.value += 1;
@@ -291,16 +251,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       return false;
     }
   }
-
-  watch(options.selectedSnapshot, (snapshot) => {
-    if (skipNextSelectedSnapshotCache) {
-      skipNextSelectedSnapshotCache = false;
-      nextSelectedSnapshotCacheAlias = undefined;
-      return;
-    }
-    rememberCachedSelectedSnapshot(snapshot, nextSelectedSnapshotCacheAlias);
-    nextSelectedSnapshotCacheAlias = undefined;
-  }, { flush: "sync" });
 
   async function refresh(): Promise<void> {
     if (options.mcpInstallState.value && !options.mcpInstallState.value.completed) {
@@ -510,7 +460,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     if (
       !rootRead
       && snapshotCoversRoomCopy(shown, root)
-      && !(cachedPaint && snapshotMatchesRoom(shown, cachedPaint.roomIdentifier))
+      && !showsCachedPaint()
     ) return shown;
     return mergeFreshSelectedSnapshot(root);
   }
@@ -538,7 +488,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     const shown = options.selectedSnapshot.value;
     if (fullReadStreamToken === null || fullReadStreamToken !== activeStreamToken) return null;
     if (!snapshotCoversRoomCopy(shown, earlier) || !snapshotMatchesRoom(shown, activeStreamRoom)) return null;
-    if (cachedPaint && snapshotMatchesRoom(shown, cachedPaint.roomIdentifier)) return null;
+    if (showsCachedPaint()) return null;
     return shown;
   }
 
@@ -608,7 +558,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       // A return to a room shown earlier in this session paints its last
       // known snapshot at once; the read below replaces it. Loading stays on
       // until then, so nothing that waits for a loaded room acts on it.
-      if (!paintCachedSelectedSnapshot(requestId, selectedRoomEntry, roomIdentifier, baseRootSnapshot, { loading: true })) {
+      if (!paintSelectedSnapshot(requestId, selectedRoomEntry, roomIdentifier, baseRootSnapshot, { loading: true })) {
         publishOptimisticSelectedSnapshot(requestId, selectedRoomEntry, roomIdentifier, baseRootSnapshot);
       }
       try {
@@ -667,7 +617,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
 
     // A focus room keeps its earlier behaviour: the cached snapshot shows
     // without the loading state.
-    if (!paintCachedSelectedSnapshot(requestId, selectedRoomEntry, roomIdentifier, baseRootSnapshot, { loading: false })) {
+    if (!paintSelectedSnapshot(requestId, selectedRoomEntry, roomIdentifier, baseRootSnapshot, { loading: false })) {
       publishOptimisticSelectedSnapshot(requestId, selectedRoomEntry, roomIdentifier, baseRootSnapshot);
     }
     let barrierToken: number | null = null;
@@ -844,9 +794,24 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   function gapReadOptions(roomIdentifier: string): DesktopRoomSnapshotOptions | undefined {
     const shown = options.selectedSnapshot.value;
     if (!isCompleteRoomSnapshot(shown) || !snapshotMatchesRoom(shown, roomIdentifier)) return undefined;
-    if (cachedPaint && snapshotMatchesRoom(shown, cachedPaint.roomIdentifier)) return undefined;
+    if (showsCachedPaint()) return undefined;
     if (fullReadStreamToken !== activeStreamToken) return undefined;
     return { sources: "stream_fed" };
+  }
+
+  /** Shows the kept copy of a room while its fresh read runs. False when there is none. */
+  function paintSelectedSnapshot(
+    requestId: number,
+    entry: RoomEntry,
+    roomIdentifier: string,
+    baseRootSnapshot: DesktopRoomSnapshot,
+    { loading }: { loading: boolean },
+  ): boolean {
+    if (requestId !== selectedSnapshotRequestId) return false;
+    const placeholder = () => createOptimisticSelectedSnapshot(entry, roomIdentifier, baseRootSnapshot);
+    if (!paintCachedSelectedSnapshot(roomIdentifier, placeholder, { loading })) return false;
+    selectedSnapshotLoading.value = loading;
+    return true;
   }
 
   function publishOptimisticSelectedSnapshot(
@@ -1053,7 +1018,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       if (snapshot.unloadedSources?.length) options.scheduleLiveMetadataRefresh(0);
       if (["ROOM_DELETED", "ROOM_NOT_FOUND"].includes(snapshot.access.code ?? "")) {
         cachedSelectedSnapshots.noteFreshAccess(snapshot, [roomIdentifier]);
-        cachedPaint = null;
+        dropCachedPaint();
         setSelectedSnapshot(snapshot);
         if (snapshotMatchesRoom(options.rootRoomSnapshot.value, roomIdentifier)) options.rootRoomSnapshot.value = snapshot;
         await syncSelectedRoomStream(null);
@@ -1072,7 +1037,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       cachedSelectedSnapshots.noteFreshAccess(snapshot, [roomIdentifier]);
       const authoritativeMessages = (replaceMessages || deliveryRepairToken !== null) && snapshot.access.status === "ready"
         && (!snapshot.sourceStates || snapshot.sourceStates.messages?.status === "ready");
-      if (authoritativeMessages) cachedPaint = null;
+      if (authoritativeMessages) dropCachedPaint();
       setSelectedSnapshot(authoritativeMessages ? snapshot : mergeFreshSelectedSnapshot(snapshot), { activitySnapshot: true });
       rememberFreshSelectedSnapshot(snapshot, [roomIdentifier]);
       // Only a read that asked for every source counts: `read`, not the completed `snapshot`.
@@ -1146,7 +1111,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   function handleRefreshRoom(snapshot?: DesktopRoomSnapshot): void {
     if (snapshot) {
       options.rootRoomSnapshot.value = snapshot;
-      cachedPaint = null;
+      dropCachedPaint();
       cachedSelectedSnapshots.noteFreshAccess(snapshot);
       setSelectedSnapshot(snapshot, { activitySnapshot: true });
       options.selectedRootRoomIdentifier.value = snapshot.roomIdentifier;
@@ -1247,120 +1212,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     }
   }
 
-  function setSelectedSnapshot(
-    snapshot: DesktopRoomSnapshot | null,
-    input: { cache?: boolean; cacheAlias?: string | null; activitySnapshot?: boolean } = {},
-  ): void {
-    if (input.activitySnapshot && snapshot?.roomIdentifier && snapshot.githubEvents && snapshot.sourceStates?.githubEvents?.status !== "error") {
-      activityUnread.observeLatest(normalizeRoomIdentifier(snapshot.room?.identifier || snapshot.roomIdentifier) || "", snapshot.githubEvents.events.map(event => event.id));
-    }
-    const previousSnapshot = options.selectedSnapshot.value;
-    if (cachedPaint && !snapshotMatchesRoom(snapshot, cachedPaint.roomIdentifier)) {
-      cachedPaint = null;
-      clearCachedPaint();
-    }
-    if (input.cache === false) {
-      skipNextSelectedSnapshotCache = true;
-      nextSelectedSnapshotCacheAlias = undefined;
-    } else {
-      nextSelectedSnapshotCacheAlias = input.cacheAlias;
-    }
-    options.selectedSnapshot.value = snapshot;
-    if (previousSnapshot !== snapshot) return;
-    if (skipNextSelectedSnapshotCache) {
-      skipNextSelectedSnapshotCache = false;
-      return;
-    }
-    rememberCachedSelectedSnapshot(snapshot, nextSelectedSnapshotCacheAlias);
-    nextSelectedSnapshotCacheAlias = undefined;
-  }
-
-  function clearSelectedSnapshotCache(): void {
-    cachedSelectedSnapshots.clear();
-    cachedPaint = null;
-    clearCachedPaint();
-  }
-
-  /** Any change to the selected snapshot: updates the room's entry if one exists, never adds one. */
-  function rememberCachedSelectedSnapshot(
-    snapshot: DesktopRoomSnapshot | null,
-    roomIdentifierAlias?: string | null,
-  ): void {
-    cachedSelectedSnapshots.remember(snapshot, [roomIdentifierAlias]);
-  }
-
-  /**
-   * After a fresh read of the selected room ended ready and was applied, the
-   * room may be added to the cache with what it shows now.
-   */
-  function rememberFreshSelectedSnapshot(
-    fresh: DesktopRoomSnapshot,
-    aliases: readonly (string | null | undefined)[],
-  ): void {
-    const shown = options.selectedSnapshot.value;
-    if (fresh.access.status !== "ready" || !shown || !roomSnapshotsMatch(shown, fresh)) return;
-    // Only a complete snapshot may be painted from the cache later.
-    if (!isCompleteRoomSnapshot(fresh) || !isCompleteRoomSnapshot(shown)) return;
-    cachedSelectedSnapshots.remember(shown, aliases, { create: true });
-  }
-
-  /**
-   * Shows the room's last known snapshot while its fresh read runs. Returns
-   * false (and shows nothing) when the room has no usable cache entry.
-   */
-  function paintCachedSelectedSnapshot(
-    requestId: number,
-    entry: RoomEntry,
-    roomIdentifier: string,
-    baseRootSnapshot: DesktopRoomSnapshot,
-    { loading }: { loading: boolean },
-  ): boolean {
-    if (requestId !== selectedSnapshotRequestId) return false;
-    const cachedSnapshot = cachedSelectedSnapshots.read(roomIdentifier);
-    if (!cachedSnapshot || cachedSnapshot.access.status !== "ready") return false;
-    setSelectedSnapshot(cachedSnapshot, { cache: false });
-    cachedPaint = {
-      roomIdentifier,
-      snapshot: cachedSnapshot,
-      placeholder: createOptimisticSelectedSnapshot(entry, roomIdentifier, baseRootSnapshot),
-    };
-    // Only a paint shown with the loading state tells the message viewport
-    // that its rows are cached; a focus room keeps its earlier path.
-    if (loading) {
-      showCachedPaint([roomIdentifier, cachedSnapshot.roomIdentifier, cachedSnapshot.room?.identifier]);
-    } else {
-      clearCachedPaint();
-    }
-    selectedSnapshotLoading.value = loading;
-    return true;
-  }
-
-  /**
-   * The selected snapshot as the uncached path would hold it now: the
-   * placeholder plus what changed after a cached paint. Unchanged without one.
-   */
-  function selectedSnapshotWithoutCachedPaint(): DesktopRoomSnapshot | null {
-    const current = options.selectedSnapshot.value;
-    if (!cachedPaint || !current || !snapshotMatchesRoom(current, cachedPaint.roomIdentifier)) return current;
-    return withoutCachedPaint(current, cachedPaint.snapshot, cachedPaint.placeholder);
-  }
-
-  /**
-   * Applies a fresh snapshot through the usual merge; it replaces a cached
-   * paint. A read that failed for a passing reason (no answer, 5xx) keeps the
-   * rows on screen, as before the cache; the next fresh read replaces them.
-   * An access refusal is not a passing failure: the merge shows the refusal.
-   */
-  function mergeFreshSelectedSnapshot(fresh: DesktopRoomSnapshot): DesktopRoomSnapshot {
-    const replacesPaint = Boolean(cachedPaint && snapshotMatchesRoom(fresh, cachedPaint.roomIdentifier));
-    if (replacesPaint && isTransientSnapshotFailure(fresh)) {
-      return mergeRoomSnapshotMessages(options.selectedSnapshot.value, fresh);
-    }
-    const current = selectedSnapshotWithoutCachedPaint();
-    if (replacesPaint) cachedPaint = null;
-    return mergeRoomSnapshotMessages(current, fresh);
-  }
-
   const repoStatusValue = computed<RepoStatus>(() => options.repoStatus.value || {
     rootPath: options.appInfo.value?.workspaceRoot || "",
     isGitRepo: false,
@@ -1402,11 +1253,4 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     syncSelectedRoomStream,
     upsertSelectedTask,
   };
-}
-
-function accountRoomKeys(rooms: readonly DesktopAccountRoomEntry[]): string[] {
-  return rooms.flatMap((room) => [
-    room.roomIdentifier,
-    ...(room.focusRooms || []).map((focusRoom) => focusRoom.roomIdentifier),
-  ]).map(normalizeRoomIdentifier).filter((key): key is string => Boolean(key));
 }
