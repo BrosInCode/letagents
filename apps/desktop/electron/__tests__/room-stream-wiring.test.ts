@@ -691,6 +691,31 @@ test("frames that outgrow the queue, by number or by size, become one gap", asyn
   });
 });
 
+test("a queue that overflows keeps the room's canonical id, so later pointers are not damaged frames", async (t) => {
+  for (const [name, count, size] of [["number", 257, 0], ["size", 3, 400_000]] as const) await t.test(name, async () => {
+    const code = `CODE-${name}`;
+    void startDesktopRoomStream(code, "msg_1");
+    await settle();
+    const sse = await newest("stream").sse();
+    await sse.sync({ room_id: "room_canonical", event_cursor: "c1" });
+    for (let index = 0; index < count; index += 1) await sse.frame("task_remove", { task_id: `t${index}`, filler: "x".repeat(size) });
+    emitted.length = 0;
+    await newest("catch-up").page([]);
+    const gap = emitted.find((event): event is OpenEvent => event.type === "open");
+    assert.equal(gap?.roomIdentifier, code, "the renderer knows this room by the id it opened");
+    await newest("catch-up").page([]);
+    acknowledge(code);
+    const repairs = repairTokens().length;
+    await sse.frame("resource_invalidation_v1", { room_id: "room_canonical", resource: "message_pins" }, "c_pin");
+    assert.equal(types().at(-1), "resource_invalidation");
+    assert.equal(repairTokens().length, repairs, "no room read for a sound pointer");
+    await sse.drop();
+    await clock.advance(1_000);
+    assert.equal(newest("stream").headers.get("Last-Event-ID"), "c_pin");
+    await stopDesktopRoomStream();
+  });
+});
+
 test("the 32 rooms used last keep their event cursor", async () => {
   for (let index = 0; index < 33; index += 1) {
     await connect(`lru_${index}`, null, { event_cursor: `cursor_${index}` });

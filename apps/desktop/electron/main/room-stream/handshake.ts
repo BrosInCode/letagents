@@ -80,6 +80,18 @@ function repairUnprovenConnectionStart(
   startRoomStreamGapRepair(stream.roomIdentifier, { messagesRepaired: stream.connectCatchUpDone, supersede: true });
 }
 
+/**
+ * A handshake that is dropped before it was handled (see deferred-frames.ts)
+ * still names the room. The gap that takes its place does not, and without the
+ * id every later pointer of a room opened by another name looks damaged.
+ */
+export function keepRoomIdOfDroppedHandshake(stream: RoomStream, data: string): void {
+  try {
+    const roomId = (JSON.parse(data) as { room_id?: unknown } | null)?.room_id;
+    if (isValidStreamRoomIdentifier(roomId)) stream.canonicalRoomIdentifier = roomId;
+  } catch { /* A damaged handshake names nothing; the gap repairs the rest. */ }
+}
+
 /** A `room_sync` frame: the first of a connection is its handshake, a later one may report a gap. */
 export function handleRoomSyncFrame(
   roomIdentifier: string,
