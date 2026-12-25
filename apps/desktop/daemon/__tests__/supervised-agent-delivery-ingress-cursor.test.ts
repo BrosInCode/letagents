@@ -837,7 +837,7 @@ test("first and sequential Cursor turns cross one atomic prepared boundary witho
     await waitForAsync(async () => {
       const receipts = await internals.supervisedInbox.receipts("cursor-atomic");
       return receipts.length === 2 && receipts.every((receipt) => receipt.state === "acknowledged");
-    }, 2_000);
+    });
     assert.equal(turns, 2);
     assert.deepEqual(published, ["reply 1", "reply 2"]);
     assert.deepEqual(order, [
@@ -971,7 +971,7 @@ test(`a Cursor turn that finished without proof its authority ended is settled a
     await waitForAsync(async () => {
       const receipts = await internals().supervisedInbox.receipts(agentId);
       return receipts.length === 2 && receipts.every((receipt) => ["acknowledged", "acknowledged_failed"].includes(receipt.state));
-    }, 5_000);
+    });
     const receipts = await internals().supervisedInbox.receipts(agentId);
     assert.deepEqual(receipts.map((receipt) => receipt.state), ["acknowledged_failed", "acknowledged"],
       "the unproven turn is settled, not blocked, and the next message runs");
