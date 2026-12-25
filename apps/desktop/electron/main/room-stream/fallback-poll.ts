@@ -30,7 +30,7 @@ async function pollDesktopRoomMessages(
     try {
       if (!after) {
         await fetchLatestRoomMessagePage(stream, pollAbortController.signal);
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await waitUnlessAborted(1500, pollAbortController.signal);
       } else {
         await fetchRoomMessagePollPage(stream, after, 25_000, pollAbortController.signal);
       }
@@ -51,15 +51,15 @@ async function pollDesktopRoomMessages(
         message:
           error instanceof Error ? error.message : "Room polling disconnected.",
       });
-      // A poll that was stopped during its wait ends here, so a restarted poll
-      // never runs beside it.
       await waitUnlessAborted(error instanceof RoomStreamRetryLaterError ? error.retryMs : 2500, pollAbortController.signal);
-      if (pollAbortController.signal.aborted) return;
     } finally {
       if (stream.pollAbortController === pollAbortController) {
         stream.pollAbortController = null;
       }
     }
+    // A poll that was stopped, also during a wait, ends here, so a restarted
+    // poll never runs beside it. `pollActive` cannot tell: it belongs to that one.
+    if (pollAbortController.signal.aborted) return;
   }
 }
 

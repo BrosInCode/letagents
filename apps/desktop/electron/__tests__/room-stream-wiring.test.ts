@@ -281,6 +281,11 @@ test("a stop releases every timer and request in each state of the stream", asyn
       assert.deepEqual(clock.pending(), [20_000, 30_000]);
       assert.deepEqual(held(), ["long-poll", "catch-up"], "the handshake repairs the messages that the catch-up did not");
     },
+    "waiting between two reads of an empty room": async (room) => {
+      void startDesktopRoomStream(room); await settle(); await newest("stream").json({}, 500);
+      await newest("latest").page([]);
+      assert.deepEqual(clock.pending(), [1_000, 1_500, 4_000, 30_000]);
+    },
     "waiting after a failed poll": async (room) => {
       void startDesktopRoomStream(room, "msg_1"); await settle(); await newest("stream").json({}, 500);
       await newest("long-poll").json({}, 500);
@@ -483,6 +488,26 @@ test("a room without messages polls its latest page every 1.5 s until one comes"
   await newest("latest").page(["msg_1"]);
   await clock.advance(1_500);
   assert.equal(newest("long-poll").after, "msg_1");
+});
+
+test("a poll that was stopped during its 1.5 s wait never runs beside the next one", async () => {
+  void startDesktopRoomStream("empty-flapping-room");
+  await settle();
+  await newest("stream").json({}, 500);
+  await newest("latest").page([]);
+  // The stream comes back during that wait, brings the first message, and drops again before the wait ends.
+  await clock.advance(1_000);
+  const sse = await newest("stream").sse();
+  await sse.sync();
+  await sse.message("msg_1");
+  await sse.drop();
+  await clock.advance(500);
+  assert.deepEqual(held().filter((kind) => kind === "long-poll"), ["long-poll"], "one poll");
+  for (const poll of sent("long-poll")) await poll.page(["msg_2"]);
+  assert.deepEqual(messageIds(), ["msg_1", "msg_2"], "each message comes once");
+  await stopDesktopRoomStream();
+  await settle();
+  assert.deepEqual(held(), [], "no poll outlives the room");
 });
 
 test("a drop during the catch-up keeps that catch-up: the next connection waits for the same one", async () => {
