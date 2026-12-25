@@ -112,7 +112,7 @@ export type ProviderExecutionCoordinatorOptions = {
   runtimeVerifyWaitMs?: number;
   store: ProviderExecutionStore;
   durability: ProviderExecutionDurability;
-  bindings: Pick<WorkerBindingStore, "get" | "credentialFor" | "supervisedWorkerSession">;
+  bindings: Pick<WorkerBindingStore, "get" | "credentialFor" | "supervisedWorkerSession" | "openExecutionWithoutBinding">;
   streams: ProviderExecutionStreams;
   authority: {
     isHandoffScheduled(): boolean;

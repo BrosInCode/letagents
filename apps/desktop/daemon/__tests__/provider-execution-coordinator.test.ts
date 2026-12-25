@@ -257,7 +257,7 @@ function harness(input: {
     bindings: {
       get: async () => null,
       credentialFor: async () => null,
-      supervisedWorkerSession: async () => null,
+      supervisedWorkerSession: async () => null, openExecutionWithoutBinding: async () => null,
     },
     streams: {
       liveHandles,
@@ -1395,7 +1395,7 @@ function boundTypedLaneHarness(handle: ProviderActionHandle, authorityMode: "typ
   runtime.options.bindings = {
     get: async () => binding,
     credentialFor: async () => "bearer-secret",
-    supervisedWorkerSession: async () => null,
+    supervisedWorkerSession: async () => null, openExecutionWithoutBinding: async () => null,
   };
   runtime.options.host = {
     ...runtime.options.host,
@@ -1864,7 +1864,7 @@ function ownedRecoveryHarness() {
   runtime.options.bindings = {
     get: async () => binding,
     credentialFor: async () => credential,
-    supervisedWorkerSession: async () => null,
+    supervisedWorkerSession: async () => null, openExecutionWithoutBinding: async () => null,
   };
   runtime.options.host = {
     ...runtime.options.host,
@@ -3619,7 +3619,7 @@ async function realSqliteSchedulerHarness(input: {
     bindings: {
       get: async () => null,
       credentialFor: async () => null,
-      supervisedWorkerSession: async () => null,
+      supervisedWorkerSession: async () => null, openExecutionWithoutBinding: async () => null,
     },
     streams: {
       liveHandles,

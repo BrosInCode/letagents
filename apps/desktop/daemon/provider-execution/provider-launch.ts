@@ -355,7 +355,28 @@ export class ProviderLaunch {
         "Process-less Cursor recovery found a worker binding for a different execution generation.",
       );
     }
-    if (!await launchEntryIfCurrent(this.options, entry.id, launchControlEpoch) || this.options.authority.isDispatchPaused?.()) {
+    let currentAfterGeneration: DaemonManifestEntry | null;
+    try {
+      currentAfterGeneration = await launchEntryIfCurrent(this.options, entry.id, launchControlEpoch);
+    } catch (error) {
+      // No provider was asked to start. A generation left open here would be
+      // taken for a live process by every later pass.
+      if (!reusesActiveCursorExecution) {
+        await this.parts.returnedProviders.terminalizeUnlaunchedGeneration(
+          attempt,
+          execution.execution_generation_id,
+          generationNumber,
+        ).catch((cleanupError: unknown) => {
+          // The launch's own error is the one to report; the next pass closes the generation.
+          console.warn("[provider_execution] unlaunched_generation_not_closed", JSON.stringify({
+            entryId: entry.id, executionGenerationId: execution.execution_generation_id,
+            error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+          }));
+        });
+      }
+      throw error;
+    }
+    if (!currentAfterGeneration || this.options.authority.isDispatchPaused?.()) {
       if (!reusesActiveCursorExecution) {
         await this.parts.returnedProviders.terminalizeUnlaunchedGeneration(
           attempt,

@@ -252,6 +252,17 @@ export class WorkerBindingStore {
     }));
   }
 
+  /** The attempt's open execution, only when no worker custody was ever committed for it. */
+  async openExecutionWithoutBinding(workAttemptId: string): Promise<{ execution_generation_id: string; generation: number } | null> {
+    return this.withMutation(async database => {
+      const row = database.prepare(`SELECT execution_generation_id,generation FROM work_attempt_executions e
+        WHERE work_attempt_id=? AND terminal_json IS NULL
+          AND NOT EXISTS(SELECT 1 FROM worker_execution_bindings b WHERE b.work_attempt_id=e.work_attempt_id
+            AND b.execution_generation_id=e.execution_generation_id)`).get(workAttemptId) as Row | undefined;
+      return row ? { execution_generation_id: String(row.execution_generation_id), generation: Number(row.generation) } : null;
+    });
+  }
+
   async executionPredecessors(entryId: string, workAttemptId: string, roomId: string): Promise<WorkerExecutionPredecessor[]> {
     return this.withMutation(async database => {
       const exact = database.prepare("SELECT * FROM worker_execution_bindings WHERE entry_id=? AND work_attempt_id=?")

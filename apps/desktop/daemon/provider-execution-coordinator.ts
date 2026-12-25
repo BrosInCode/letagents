@@ -52,6 +52,7 @@ export class ProviderExecutionCoordinator {
   private readonly notices: LaunchNotices;
   private readonly births: ProviderBirthJournal;
   private readonly attachments: ProviderAttach;
+  private readonly returnedProviders: ReturnedProviderFence;
 
   constructor(private readonly options: ProviderExecutionCoordinatorOptions) {
     this.admissions = new LaunchAdmissions(options);
@@ -64,13 +65,14 @@ export class ProviderExecutionCoordinator {
       options, this.recoveryTimers, this.notices, (entryId, kind) => this.convergeLocked(entryId, kind),
     );
     this.attached = new AttachedProviderConvergence(options, this.recoveryTimers, this.notices);
+    this.returnedProviders = new ReturnedProviderFence(options);
     this.launches = new ProviderLaunch(options, {
       recovery: this.recoveryTimers,
       notices: this.notices,
       admissions: this.admissions,
       dispatches: this.dispatches,
       births: this.births,
-      returnedProviders: new ReturnedProviderFence(options),
+      returnedProviders: this.returnedProviders,
       attached: this.attached,
     });
     this.stops = new StopConvergence(options, (entry) => this.attachLiveProvider(entry));
@@ -201,11 +203,16 @@ export class ProviderExecutionCoordinator {
       }
     }
 
+    const closeUndispatched = async () => {
+      if (!this.options.streams.get(entryId)) await this.returnedProviders.closeUndispatchedGeneration(entry);
+    };
     if (entry.desired_state === "running") {
+      await closeUndispatched();
       await this.convergeRunning(entry, version, launchControlEpoch, kind, markEnsureDelivery);
       return { ensureDelivery };
     }
     try {
+      await closeUndispatched();
       await this.stops.converge(entry, version);
       this.admissions.forget(entryId);
       // A stopped agent starts its next attempt at the shortest wait.

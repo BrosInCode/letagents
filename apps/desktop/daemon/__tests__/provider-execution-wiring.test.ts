@@ -133,7 +133,7 @@ function daemon(port: Partial<ProviderActionPort> = {}, entries: Array<Partial<D
       recoverExecutionFence: async () => { calls.push("recover-fence"); },
       checkpoint: async () => { calls.push("checkpoint"); return {} as never; },
     },
-    bindings: { get: async () => null, credentialFor: async () => null, supervisedWorkerSession: async () => null },
+    bindings: { get: async () => null, credentialFor: async () => null, supervisedWorkerSession: async () => null, openExecutionWithoutBinding: async () => null },
     streams: {
       liveHandles: live,
       get: (id) => live.get(id),
