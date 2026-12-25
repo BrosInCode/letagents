@@ -7,11 +7,19 @@
       {
         "sha256": "e86964be18eed4796211e529c689a55c99b32e23c0523b8d79c660a1471f6ad4",
         "vcToolsVersion": "14.51.36231",
+        "compilerVersion": "19.51.36260",
         "windowsSdkVersion": "10.0.26100.0"
       },
       {
         "sha256": "b671be930255f0dfb2c0afd77beaadb782448229bc7adc9a7f020c02035bbb0d",
         "vcToolsVersion": "14.52.37025",
+        "compilerVersion": "19.52.37029",
+        "windowsSdkVersion": "10.0.26100.0"
+      },
+      {
+        "sha256": "4de0163bfbac7dccf4153a79ff5ce70a1cc160b2cc11432283cdefed8487f3d7",
+        "vcToolsVersion": "14.52.37025",
+        "compilerVersion": "19.52.37032",
         "windowsSdkVersion": "10.0.26100.0"
       }
     ]
