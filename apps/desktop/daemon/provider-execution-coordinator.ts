@@ -55,6 +55,11 @@ import {
 } from "./convergence-policy.js";
 import { launchProgress } from "./launch-progress.js";
 import { turnStartLatency } from "./turn-start-latency.js";
+import {
+  launchEntryIfCurrent,
+  launchVersionedEntryIfCurrent,
+  loadVersionedEntry,
+} from "./provider-execution/current-entry.js";
 import type {
   ConvergenceRequestKind,
   ProviderExecutionConfiguration,
@@ -353,32 +358,6 @@ export class ProviderExecutionCoordinator {
         }
       },
     };
-  }
-
-  private async loadVersionedEntry(
-    entryId: string,
-  ): Promise<{ entry: DaemonManifestEntry; version: number } | null> {
-    return (await this.options.store.getEntryWithVersion(entryId, "summary")) ?? null;
-  }
-
-  private async launchVersionedEntryIfCurrent(
-    entryId: string,
-    expectedEpoch: number,
-  ): Promise<{ entry: DaemonManifestEntry; version: number } | null> {
-    if (this.options.authority.isHandoffScheduled()
-      || this.options.concurrency.currentControlEpoch(entryId) !== expectedEpoch) return null;
-    const loaded = await this.loadVersionedEntry(entryId);
-    if (this.options.authority.isHandoffScheduled()
-      || this.options.concurrency.currentControlEpoch(entryId) !== expectedEpoch
-      || loaded?.entry.desired_state !== "running") return null;
-    return loaded;
-  }
-
-  private async launchEntryIfCurrent(
-    entryId: string,
-    expectedEpoch: number,
-  ): Promise<DaemonManifestEntry | null> {
-    return (await this.launchVersionedEntryIfCurrent(entryId, expectedEpoch))?.entry ?? null;
   }
 
   /**
@@ -1028,7 +1007,7 @@ export class ProviderExecutionCoordinator {
     if (kind === "owned") this.failedLaunchAdmissions.delete(entryId);
     await this.options.settleRuntimeApprovals(entryId);
     if (await this.options.store.pendingRuntimeRecovery(entryId)) return { ensureDelivery };
-    const loaded = await this.loadVersionedEntry(entryId);
+    const loaded = await loadVersionedEntry(this.options, entryId);
     if (!loaded) {
       this.failedLaunchAdmissions.delete(entryId);
       this.workspaceRepositoryRetries.delete(entryId);
@@ -1048,7 +1027,7 @@ export class ProviderExecutionCoordinator {
       );
       if (controlledExecution?.terminal) {
         await this.options.completeTurnControlForRuntimeRecovery(entry);
-        const refreshed = await this.loadVersionedEntry(entryId);
+        const refreshed = await loadVersionedEntry(this.options, entryId);
         if (!refreshed) return { ensureDelivery };
         entry = refreshed.entry;
         version = refreshed.version;
@@ -1112,7 +1091,7 @@ export class ProviderExecutionCoordinator {
       if (!cursor || cursor.agent_id !== entry.id || cursor.room_id !== entry.room_id) return;
     }
     if (await this.options.host.requiresGrant(entry) && !await this.options.host.ensureGrantFresh(entry)) return;
-    const currentAfterGrant = await this.launchVersionedEntryIfCurrent(entry.id, launchControlEpoch);
+    const currentAfterGrant = await launchVersionedEntryIfCurrent(this.options, entry.id, launchControlEpoch);
     if (!currentAfterGrant) return;
     entry = currentAfterGrant.entry;
     version = currentAfterGrant.version;
@@ -1139,7 +1118,7 @@ export class ProviderExecutionCoordinator {
       }
     }
     entry = await this.ensureWorkAttempt(entry);
-    const currentAfterAttempt = await this.launchVersionedEntryIfCurrent(entry.id, launchControlEpoch);
+    const currentAfterAttempt = await launchVersionedEntryIfCurrent(this.options, entry.id, launchControlEpoch);
     if (!currentAfterAttempt) return;
     entry = currentAfterAttempt.entry;
     version = currentAfterAttempt.version;
@@ -1169,7 +1148,7 @@ export class ProviderExecutionCoordinator {
         this.scheduleRecovery(entry.id, 250);
         return;
       }
-      const afterAttach = await this.loadVersionedEntry(entry.id);
+      const afterAttach = await loadVersionedEntry(this.options, entry.id);
       if (!afterAttach || afterAttach.entry.desired_state !== "running") return;
       entry = afterAttach.entry;
       version = afterAttach.version;
@@ -1251,7 +1230,7 @@ export class ProviderExecutionCoordinator {
           minted = await this.options.host.mintSession(entry, executionGenerationId);
           if (minted) {
             await this.options.host.bindMintedSession(entry.id, minted);
-            const refreshed = await this.loadVersionedEntry(entry.id);
+            const refreshed = await loadVersionedEntry(this.options, entry.id);
             if (!refreshed) return;
             entry = refreshed.entry;
             version = refreshed.version;
@@ -1288,7 +1267,7 @@ export class ProviderExecutionCoordinator {
         try {
           await this.options.host.confirmExactBinding(entry.id, () => !this.options.authority.isHandoffScheduled()
             && this.options.concurrency.currentControlEpoch(entry.id) === controlEpoch);
-          const refreshed = await this.loadVersionedEntry(entry.id);
+          const refreshed = await loadVersionedEntry(this.options, entry.id);
           if (!refreshed) return;
           entry = refreshed.entry;
           version = refreshed.version;
@@ -1491,7 +1470,7 @@ export class ProviderExecutionCoordinator {
       }));
       // Re-read after `stopRef` so any write caused during predecessor stop
       // cannot trigger a self-conflict on the subsequent coordination transition.
-      const latest = await this.loadVersionedEntry(entry.id);
+      const latest = await loadVersionedEntry(this.options, entry.id);
       if (!latest || latest.entry.desired_state !== "running") return false;
       if (latest.entry.observed_state !== "recovering" || latest.entry.condition !== "coordination_blocked"
         || latest.entry.last_error !== UNPROVEN_PREDECESSOR_CAUSE) {
@@ -1577,7 +1556,7 @@ export class ProviderExecutionCoordinator {
     }
     if (!await this.retireUnprovenPredecessor(entry)) return;
     this.unattachableRechecks.delete(entry.id);
-    const currentAfterPredecessor = await this.launchVersionedEntryIfCurrent(entry.id, launchControlEpoch);
+    const currentAfterPredecessor = await launchVersionedEntryIfCurrent(this.options, entry.id, launchControlEpoch);
     if (!currentAfterPredecessor) return;
     entry = currentAfterPredecessor.entry;
     version = currentAfterPredecessor.version;
@@ -1603,7 +1582,7 @@ export class ProviderExecutionCoordinator {
       ? await this.options.host.mintAuthorization(entry)
       : null;
     if (requiresGrant && !mintedAuthorization) return;
-    const currentAfterMint = await this.launchVersionedEntryIfCurrent(entry.id, launchControlEpoch);
+    const currentAfterMint = await launchVersionedEntryIfCurrent(this.options, entry.id, launchControlEpoch);
     if (!currentAfterMint) return;
     entry = currentAfterMint.entry;
     version = currentAfterMint.version;
@@ -1611,7 +1590,8 @@ export class ProviderExecutionCoordinator {
       attempt.work_attempt_id,
       entry.provider,
     );
-    const currentAfterCapabilities = await this.launchVersionedEntryIfCurrent(
+    const currentAfterCapabilities = await launchVersionedEntryIfCurrent(
+      this.options,
       entry.id,
       launchControlEpoch,
     );
@@ -1677,7 +1657,8 @@ export class ProviderExecutionCoordinator {
       undefined,
       version,
     );
-    const currentAfterTransition = await this.launchEntryIfCurrent(
+    const currentAfterTransition = await launchEntryIfCurrent(
+      this.options,
       entry.id,
       launchControlEpoch,
     );
@@ -1743,7 +1724,7 @@ export class ProviderExecutionCoordinator {
         "Process-less Cursor recovery found a worker binding for a different execution generation.",
       );
     }
-    if (!await this.launchEntryIfCurrent(entry.id, launchControlEpoch) || this.options.authority.isDispatchPaused?.()) {
+    if (!await launchEntryIfCurrent(this.options, entry.id, launchControlEpoch) || this.options.authority.isDispatchPaused?.()) {
       if (!reusesActiveCursorExecution) {
         await this.terminalizeUnlaunchedGeneration(
           attempt,
@@ -1846,7 +1827,7 @@ export class ProviderExecutionCoordinator {
       // new await is inserted between that check and native dispatch.
       const admission = await this.launchAdmission(initialEntry, launchControlEpoch, launchConfiguration,
         mintedAuthorization?.authority.grant ?? this.options.host.currentGrant(entry), openModelCredential);
-      if (!await this.launchEntryIfCurrent(entry.id, launchControlEpoch) || this.options.authority.isDispatchPaused?.()) {
+      if (!await launchEntryIfCurrent(this.options, entry.id, launchControlEpoch) || this.options.authority.isDispatchPaused?.()) {
         if (!reusesActiveCursorExecution) {
           await this.terminalizeUnlaunchedGeneration(
             attempt,
@@ -2078,11 +2059,11 @@ export class ProviderExecutionCoordinator {
     // failure.
     this.options.host.clearSuccessfulRecovery(entry.id);
     if (requiresGrant) {
-      const current = await this.loadVersionedEntry(entry.id);
+      const current = await loadVersionedEntry(this.options, entry.id);
       if (current) await this.convergeAttachedHandle(current.entry, current.version, handle, markEnsureDelivery);
       return;
     }
-    const currentAfterLaunch = await this.loadVersionedEntry(entry.id);
+    const currentAfterLaunch = await loadVersionedEntry(this.options, entry.id);
     if (!currentAfterLaunch || currentAfterLaunch.entry.desired_state !== "running") return;
     await this.options.transition(
       entry.id,
@@ -2125,14 +2106,14 @@ export class ProviderExecutionCoordinator {
         handle = await this.attachLiveProvider(entry);
       } catch (error) {
         if (error instanceof ExecutionProtocolError && error.code === "identity_mismatch") {
-          const latest = await this.loadVersionedEntry(entry.id);
+          const latest = await loadVersionedEntry(this.options, entry.id);
           if (!latest || latest.entry.desired_state === "running") return;
           await this.stopRetiredPreTypedRuntime(latest.entry, latest.version);
           return;
         }
         throw error;
       }
-      const afterAttach = await this.loadVersionedEntry(entry.id);
+      const afterAttach = await loadVersionedEntry(this.options, entry.id);
       if (!afterAttach || afterAttach.entry.desired_state === "running") return;
       entry = afterAttach.entry;
       version = afterAttach.version;
@@ -2350,7 +2331,7 @@ export class ProviderExecutionCoordinator {
     if (this.isAttachTerminal(attachment)) {
       terminal = attachment.terminal;
     } else {
-      const latest = await this.loadVersionedEntry(entry.id);
+      const latest = await loadVersionedEntry(this.options, entry.id);
       if (!latest || latest.entry.desired_state === "running") return;
       await this.options.transition(
         entry.id,
