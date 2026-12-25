@@ -1,6 +1,7 @@
 /** Holds the frames of a new connection, within bounds, until its catch-up closed the older gap. */
 import { ROOM_TYPING } from "../../../../../shared/room-typing.mjs";
 import { isCurrentRoomStream, type RoomStream } from "./active-stream.js";
+import { keepRoomIdOfDroppedHandshake } from "./handshake.js";
 import { handleRoomStreamFrame } from "./stream-frames.js";
 
 const MAX_DEFERRED_SSE_FRAMES = 256;
@@ -30,6 +31,8 @@ export function queueOrHandleRoomStreamFrame(
     stream.bufferedSseFrames.length >= MAX_DEFERRED_SSE_FRAMES
     || stream.bufferedSseFrameBytes + bytes > MAX_DEFERRED_SSE_FRAME_BYTES
   ) {
+    const handshake = stream.bufferedSseFrames.find((frame) => frame.eventName === "room_sync");
+    if (handshake) keepRoomIdOfDroppedHandshake(stream, handshake.data);
     // Release potentially large payload strings immediately. The durable
     // message cursor plus the renderer snapshot are the authoritative repair.
     stream.bufferedSseFrames = [];

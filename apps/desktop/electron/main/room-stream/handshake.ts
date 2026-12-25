@@ -80,6 +80,18 @@ function repairUnprovenConnectionStart(
   startRoomStreamGapRepair(stream.roomIdentifier, { messagesRepaired: stream.connectCatchUpDone, supersede: true });
 }
 
+/**
+ * A handshake that is dropped before it was handled (see deferred-frames.ts)
+ * still names the room. The gap that takes its place does not, and without the
+ * id every later pointer of a room opened by another name looks damaged.
+ */
+export function keepRoomIdOfDroppedHandshake(stream: RoomStream, data: string): void {
+  try {
+    const roomId = (JSON.parse(data) as { room_id?: unknown } | null)?.room_id;
+    if (isValidStreamRoomIdentifier(roomId)) stream.canonicalRoomIdentifier = roomId;
+  } catch { /* A damaged handshake names nothing; the gap repairs the rest. */ }
+}
+
 /** A `room_sync` frame: the first of a connection is its handshake, a later one may report a gap. */
 export function handleRoomSyncFrame(
   roomIdentifier: string,
@@ -120,13 +132,21 @@ export function handleRoomSyncFrame(
     && activeRoomStream?.roomIdentifier === roomIdentifier
     ? activeRoomStream
     : null;
+  const checkpoint = typeof payload.checkpoint === "string" ? payload.checkpoint : null;
+  // The server names the room by its canonical id. The renderer repairs a gap,
+  // and closes its token, only under the id the stream was opened with. Its pins,
+  // reactions and receipts go by the canonical id, so that one is told as well.
+  const repairUnderOpenedId = gapRepairToken !== null && eventRoomIdentifier !== roomIdentifier;
+  if (repairUnderOpenedId) {
+    emitRoomStreamEvent({ type: "open", roomIdentifier, checkpoint, gap: true, verified: true, deliveryRepairToken: gapRepairToken });
+  }
   emitRoomStreamEvent({
     type: "open",
     roomIdentifier: eventRoomIdentifier,
-    checkpoint: typeof payload.checkpoint === "string" ? payload.checkpoint : null,
-    gap: payload.gap === true,
+    checkpoint,
+    gap: payload.gap === true && !repairUnderOpenedId,
     verified: true,
-    deliveryRepairToken: gapRepairToken ?? undefined,
+    deliveryRepairToken: repairUnderOpenedId ? undefined : gapRepairToken ?? undefined,
   });
   if (gapRepairStream) {
     repairDurableMessagesAfterBrokerGap(gapRepairStream, gapRepairToken as number);
