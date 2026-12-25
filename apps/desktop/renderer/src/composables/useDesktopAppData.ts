@@ -5,7 +5,6 @@ import type {
   DesktopRoomInfo,
   DesktopRoomMessage,
   DesktopRoomSnapshot,
-  DesktopRoomSnapshotOptions,
   DesktopRoomStreamEvent,
   DesktopTaskSummary,
   RepoStatus,
@@ -15,7 +14,6 @@ import { reuseUnchanged } from "../domain/reuse-unchanged";
 import {
   appendSnapshotMessage,
   completeRoomSnapshot,
-  isCompleteRoomSnapshot,
   mergeDesktopRoomMessages,
   mergeRoomSnapshotMessages,
   messageReferencesMissingThreadContext,
@@ -44,6 +42,7 @@ import { createRootRoomContext, recoveredRootRoomAlias } from "./desktop-app-dat
 import { createSelectedSnapshotStore } from "./desktop-app-data/selected-snapshot-store";
 import { createHeldStreamEvents } from "./desktop-app-data/held-stream-events";
 import { createFollowedStream } from "./desktop-app-data/followed-stream";
+import { createFullReads } from "./desktop-app-data/full-reads";
 
 const defaultDeliveryRepairRetryMs = 500;
 const maxDeliveryRepairRetryMs = 5_000;
@@ -69,12 +68,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   const held = createHeldStreamEvents(options);
   let selectedSnapshotRequestId = 0;
   const selectedSnapshotLoading = ref(false);
-  // The stream token under which a full read of the stream's room last landed
-  // on screen. A read after a gap may leave sections out only then.
-  let fullReadStreamToken: number | null = null;
-  // A full read that was asked for while another read of the room held the
-  // stream's events back. That read began earlier, so one more follows it.
-  let queuedFullRead: { roomKey: string; streamToken: number } | null = null;
   const pendingDeliveryRepairs = new Map<string, PendingDeliveryRepairState>();
   let sameTaskSelectionRefresh: {
     key: string;
@@ -114,6 +107,9 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     cachedSelectedSnapshots, clearSelectedSnapshotCache, dropCachedPaint, mergeFreshSelectedSnapshot,
     paintCachedSelectedSnapshot, rememberFreshSelectedSnapshot, setSelectedSnapshot, showsCachedPaint,
   } = createSelectedSnapshotStore(options);
+  const {
+    dropQueuedFullRead, fullReadIsQueued, gapReadOptions, noteFullReadOnScreen, queueFullRead, roomReadUnderCurrentStream,
+  } = createFullReads(options, stream, { showsCachedPaint });
 
   function invalidateSession(): void {
     options.sessionGeneration.value += 1;
@@ -422,41 +418,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   }
 
   /**
-   * A full read of the stream's room landed on screen under `streamToken`.
-   * From now on a read after a gap of this stream may leave the poll-only
-   * sections out: they were read with the room and the periodic read keeps
-   * them. A token that is no longer the stream's (another room, a newer
-   * barrier) notes nothing.
-   */
-  function noteFullReadOnScreen(read: DesktopRoomSnapshot, streamToken: number | null): void {
-    if (streamToken === null || streamToken !== stream.token) return;
-    if (!isCompleteRoomSnapshot(read) || !snapshotMatchesRoom(read, stream.room)) return;
-    if (!snapshotMatchesRoom(options.selectedSnapshot.value, stream.room)) return;
-    fullReadStreamToken = streamToken;
-  }
-
-  /**
-   * The room on screen, when a full read under the current stream put it
-   * there: it is newer than `earlier`, a read of the same room that began
-   * before that stream. Null when the screen holds anything else.
-   */
-  function roomReadUnderCurrentStream(earlier: DesktopRoomSnapshot): DesktopRoomSnapshot | null {
-    const shown = options.selectedSnapshot.value;
-    if (fullReadStreamToken === null || fullReadStreamToken !== stream.token) return null;
-    if (!snapshotCoversRoomCopy(shown, earlier) || !snapshotMatchesRoom(shown, stream.room)) return null;
-    if (showsCachedPaint()) return null;
-    return shown;
-  }
-
-  /** Whether a full read waits for this room under the current stream; a wait for anything else is dropped. */
-  function fullReadIsQueued(roomKey: string | null): boolean {
-    if (!queuedFullRead) return false;
-    if (queuedFullRead.roomKey === roomKey && queuedFullRead.streamToken === stream.token) return true;
-    queuedFullRead = null;
-    return false;
-  }
-
-  /**
    * A full read of the selected room for the explicit refresh (a board
    * action, a tab that asks for fresh data, a missing thread). It goes
    * through the stream's read barrier: the events that arrive while the read
@@ -475,7 +436,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       if (!held.holdsRoom(roomKey)) return false;
       // A read of this room holds the events back now, and it began before
       // this request: one full read follows it.
-      queuedFullRead = { roomKey, streamToken: stream.token };
+      queueFullRead(roomKey);
       return true;
     }
     await reconcileRoomStreamSnapshot(roomIdentifier, false, true).catch(() => undefined);
@@ -714,26 +675,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     }
   }
 
-  /**
-   * What a read after a stream gap asks for. A gap can leave only the
-   * stream-fed sections behind (messages, tasks, reasoning, live activity,
-   * artifacts, GitHub events); the periodic metadata read keeps the others
-   * fresh. So when the room on screen is a complete snapshot of this room,
-   * only the stream-fed sources are read and its other sections stay. A
-   * placeholder, a cached paint or another room gets the full read.
-   *
-   * The first read after the stream turned to this room is a full one too.
-   * The room may show a copy kept while another room was open, and nothing
-   * read the poll-only sections of that copy in the meantime.
-   */
-  function gapReadOptions(roomIdentifier: string): DesktopRoomSnapshotOptions | undefined {
-    const shown = options.selectedSnapshot.value;
-    if (!isCompleteRoomSnapshot(shown) || !snapshotMatchesRoom(shown, roomIdentifier)) return undefined;
-    if (showsCachedPaint()) return undefined;
-    if (fullReadStreamToken !== stream.token) return undefined;
-    return { sources: "stream_fed" };
-  }
-
   /** Shows the kept copy of a room while its fresh read runs. False when there is none. */
   function paintSelectedSnapshot(
     requestId: number,
@@ -932,7 +873,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     const streamToken = stream.token;
     // A full read that waited for an earlier read is this read: it begins now.
     const refresh = fullRead || fullReadIsQueued(roomKey);
-    if (refresh) queuedFullRead = null;
+    if (refresh) dropQueuedFullRead();
     try {
       // Content deletion replaces the room's messages and keeps the full read; so does an explicit refresh.
       const read = await getRoomSnapshot(
