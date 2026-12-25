@@ -46,12 +46,16 @@ export function createFullLoad(
   const { cachedSelectedSnapshots, rememberFreshSelectedSnapshot } = store;
   const { refreshSelectedSnapshot } = selection;
 
+  // Loads can overlap: a sign-in starts one while the load of the session before still ends.
+  let newestLoad = 0;
+
   async function refresh(): Promise<void> {
     if (options.mcpInstallState.value && !options.mcpInstallState.value.completed) {
       return;
     }
 
     const sessionGeneration = options.sessionGeneration.value;
+    const load = ++newestLoad;
     options.loading.value = true;
     let rootBarrierToken: number | null = null;
     try {
@@ -151,7 +155,7 @@ export function createFullLoad(
     } finally {
       queueSkippedRecoveryAfterFailedRead(held.room, rootBarrierToken);
       if (held.room) finishRoomSnapshotBarrier(held.room, rootBarrierToken);
-      options.loading.value = false;
+      if (load === newestLoad) options.loading.value = false;
     }
   }
 

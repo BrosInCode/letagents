@@ -235,6 +235,10 @@ function showRooms(desk: Desk, rooms: DesktopAccountRoomEntry[]): void {
   desk.accountRooms.value = rooms.filter((entry) => !entry.archived);
 }
 
+/** Answers for the reads of a full load that a test resolves by hand; any other read gets `{}`. */
+const loadAnswers: Record<string, unknown> = {
+  read: room("main"), auth: signedIn("ana"), setup: { completed: true, targets: [] }, rooms: [],
+};
 const roomIds = (rooms: DesktopAccountRoomEntry[]) => rooms.map(({ roomIdentifier }) => roomIdentifier);
 const messageIds = (snapshot: DesktopRoomSnapshot | null) => snapshot?.messages.map(({ id }) => id) ?? [];
 const taskIds = (snapshot: DesktopRoomSnapshot | null) => snapshot?.tasks.map(({ id }) => id) ?? [];
@@ -418,6 +422,34 @@ describe("desktop app data: sign-out and account change during a load", () => {
     await desk.answer("repair");
     assert.equal(load.value, "done");
     assert.deepEqual(desk.log, ["loading=false"]);
+  });
+
+  it("keeps the loading state of the newest load when an older one ends, with or without a sign-out", async () => {
+    for (const signOut of [true, false]) {
+      for (const fails of [true, false]) {
+        const desk = createDesk();
+        const first = outcome(desk.state.refresh());
+        await desk.answer("stream");
+        if (signOut) desk.state.invalidateSession();
+        const second = outcome(desk.state.refresh());
+        await desk.answer("stream");
+        if (fails) await desk.refuse("auth", "offline");
+        else for (const name of ["read", "git", "appInfo", "workers", "diagnostics", "auth", "setup", "rooms"]) {
+          // The oldest open request of a name is the first load's; the two loads share one Git read.
+          await desk.answer(name, loadAnswers[name] ?? {});
+        }
+        assert.equal(first.value, fails ? "failed: offline" : "done");
+        assert.equal(second.value, "open");
+        assert.equal(desk.loading.value, true, "the newest load still runs");
+        for (const call of desk.waiting()) {
+          call.resolve(loadAnswers[call.name] ?? {});
+        }
+        await settle();
+        assert.equal(second.value, "done");
+        assert.equal(desk.loading.value, false);
+        desk.close();
+      }
+    }
   });
 
   it("does not show a room that was read for the account that signed out", async () => {
