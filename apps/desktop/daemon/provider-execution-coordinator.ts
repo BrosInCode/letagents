@@ -49,7 +49,6 @@ import {
   evaluateFailedRestartGate,
   evaluateRetirementHold,
   recordedProcessState,
-  shouldReplaceRecoveryDeadline,
   shouldScheduleConflictRetry,
 } from "./convergence-policy.js";
 import { launchProgress } from "./launch-progress.js";
@@ -65,6 +64,7 @@ import type {
   ProviderExecutionCoordinatorOptions,
 } from "./provider-execution/ports.js";
 import { frozenLifecycleAuthority, isAttachTerminal, providerRef } from "./provider-execution/provider-refs.js";
+import { RecoveryTimers } from "./provider-execution/recovery-timers.js";
 
 export { CONVERGENCE_CONFLICT_RETRY_LIMIT, RETIREMENT_SETTLEMENT_WAIT_MS };
 export type {
@@ -120,22 +120,18 @@ export class ProviderExecutionCoordinator {
   private readonly convergenceRequests = new Map<string, Promise<void>>();
   private readonly pendingReminders = new Map<string, symbol>();
   private readonly failedLaunchAdmissions = new Map<string, string>();
-  private readonly recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly recoveryTimers: RecoveryTimers;
   /** When the wait for an ended runtime's last turn runs out, per runtime. */
   private readonly retirementDeadlines = new WeakMap<ProviderActionHandle, number>();
-  private readonly recoveryDueAtMs = new Map<string, number>();
   private readonly unattachableRechecks = new Map<string, number>();
   private readonly workspaceRepositoryRetries = new Map<string, number>();
   private readonly conflictRetryAttempts = new Map<string, number>();
   private readonly dispatchReservations = new Map<Promise<void>, string>();
   private readonly activeDispatches = new Map<symbol, DispatchReservation>();
   private fatalDispatchError: unknown = null;
-  private readonly setRecoveryTimeout: typeof setTimeout;
-  private readonly clearRecoveryTimeout: typeof clearTimeout;
 
   constructor(private readonly options: ProviderExecutionCoordinatorOptions) {
-    this.setRecoveryTimeout = options.setTimeout ?? setTimeout;
-    this.clearRecoveryTimeout = options.clearTimeout ?? clearTimeout;
+    this.recoveryTimers = new RecoveryTimers(options, (entryId) => this.request(entryId));
   }
 
   /** See `provider-execution/provider-refs.ts`. */
@@ -240,28 +236,18 @@ export class ProviderExecutionCoordinator {
   }
 
   scheduleRecovery(entryId: string, delayMs: number): void {
-    const dueAtMs = this.options.nowMs() + Math.max(1, delayMs);
-    // Keep whichever wake-up is sooner so a slow re-check never delays a
-    // restart that another path scheduled for earlier.
-    const existingDueAtMs = this.recoveryDueAtMs.get(entryId);
-    if (!shouldReplaceRecoveryDeadline(this.recoveryTimers.has(entryId), existingDueAtMs, dueAtMs)) return;
-    this.clearRecovery(entryId);
-    const timer = this.setRecoveryTimeout(() => {
-      this.recoveryTimers.delete(entryId);
-      this.recoveryDueAtMs.delete(entryId);
-      this.request(entryId);
-    }, Math.max(1, delayMs));
-    timer.unref?.();
-    this.recoveryTimers.set(entryId, timer);
-    this.recoveryDueAtMs.set(entryId, dueAtMs);
+    this.recoveryTimers.schedule(entryId, delayMs);
   }
 
   clearRecovery(entryId: string): void {
-    const timer = this.recoveryTimers.get(entryId);
-    this.recoveryDueAtMs.delete(entryId);
-    if (!timer) return;
-    this.clearRecoveryTimeout(timer);
-    this.recoveryTimers.delete(entryId);
+    this.recoveryTimers.clear(entryId);
+  }
+
+  /** Every pending wake-up ends, and each wait starts at its shortest again. */
+  clearRecoveryTimers(): void {
+    this.recoveryTimers.clearAll();
+    this.unattachableRechecks.clear();
+    this.workspaceRepositoryRetries.clear();
   }
 
   async drainConvergence(): Promise<void> {
@@ -276,14 +262,6 @@ export class ProviderExecutionCoordinator {
     this.pendingReminders.clear();
     this.failedLaunchAdmissions.clear();
     this.conflictRetryAttempts.clear();
-  }
-
-  clearRecoveryTimers(): void {
-    for (const timer of this.recoveryTimers.values()) this.clearRecoveryTimeout(timer);
-    this.recoveryTimers.clear();
-    this.recoveryDueAtMs.clear();
-    this.unattachableRechecks.clear();
-    this.workspaceRepositoryRetries.clear();
   }
 
   async drainDispatches(entryIds?: readonly string[]): Promise<void> {

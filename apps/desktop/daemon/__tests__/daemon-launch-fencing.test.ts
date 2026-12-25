@@ -1128,7 +1128,7 @@ for (const [rotationFailures, rotationStatus, providerName] of [[0, 500, "codex"
       providerExecution: {
         request(entryId: string): void;
         drainConvergence(): Promise<void>;
-        recoveryTimers: Map<string, ReturnType<typeof setTimeout>>;
+        recoveryTimers: { timers: Map<string, ReturnType<typeof setTimeout>> };
       };
       publishNativeActivity: () => Promise<boolean>;
     };
@@ -1178,7 +1178,7 @@ for (const [rotationFailures, rotationStatus, providerName] of [[0, 500, "codex"
         if (rotationStatus === 403 && mintCalls === 4) {
           assert.equal(await internals.workerBindings.get("host_grant_expiry_rotation"), null);
           assert.equal(await internals.workerBindings.credentialFor(firstBinding), null);
-          assert.equal(internals.providerExecution.recoveryTimers.has("host_grant_expiry_rotation"), false);
+          assert.equal(internals.providerExecution.recoveryTimers.timers.has("host_grant_expiry_rotation"), false);
           clock += 120_000;
           const views = (await daemonRequest(paths.socketPath, "manifest.list")).result as Parameters<typeof mapEntry>[0][];
           const desktopEntry = mapEntry(views.find(view => view.id === "host_grant_expiry_rotation")!);
@@ -1200,7 +1200,7 @@ for (const [rotationFailures, rotationStatus, providerName] of [[0, 500, "codex"
             "expired authority cannot keep delivering room work");
           assert.equal(await internals.workerBindings.credentialFor(firstBinding), null);
         }
-        const timer = internals.providerExecution.recoveryTimers.get("host_grant_expiry_rotation");
+        const timer = internals.providerExecution.recoveryTimers.timers.get("host_grant_expiry_rotation");
         assert.ok(timer, "a transient outage must not exhaust automatic recovery");
         const pending = pendingTimers.get(timer);
         assert.ok(pending);
