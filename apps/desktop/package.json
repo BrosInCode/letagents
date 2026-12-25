@@ -120,7 +120,7 @@
     "postcss": "8.5.23",
     "@hono/node-server": "2.1.6",
     "fast-uri": "3.1.9",
-    "hono": "4.13.16",
+    "hono": "4.13.26",
     "ip-address": "10.7.4",
     "builder-util-runtime": "9.7.0",
     "joi": "18.3.1",
@@ -130,6 +130,9 @@
     "concurrently": {
       "shell-quote": "1.11.0"
     },
-    "@modelcontextprotocol/sdk": "1.32.1"
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "electron-updater": {
+      "semver": "7.8.6"
+    }
   }
 }
