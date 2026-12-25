@@ -133,7 +133,7 @@ function daemon(port: Partial<ProviderActionPort> = {}, entries: Array<Partial<D
       recoverExecutionFence: async () => { calls.push("recover-fence"); },
       checkpoint: async () => { calls.push("checkpoint"); return {} as never; },
     },
-    bindings: { get: async () => null, credentialFor: async () => null, supervisedWorkerSession: async () => null },
+    bindings: { get: async () => null, credentialFor: async () => null, supervisedWorkerSession: async () => null, openExecutionWithoutBinding: async () => null },
     streams: {
       liveHandles: live,
       get: (id) => live.get(id),
@@ -354,6 +354,15 @@ test("a launch that ends before its provider is called still gives back its slot
   assert.equal(paused.calls.includes("spawn"), false);
   assert.equal(paused.generations()[0]!.terminal?.terminal_cause, "stopped", "an unlaunched generation is closed as stopped");
   assert.deepEqual(paused.slots, { acquired: 1, returned: 1 });
+});
+
+test("a start request that cannot be built closes its generation and throws its own error", async () => {
+  const failure = new Error("request failed");
+  const runtime = daemon();
+  Object.defineProperty(runtime.options, "socketPath", { get: () => { throw failure; } });
+  await assert.rejects(runtime.coordinator.converge("agent-1"), (error) => error === failure);
+  assert.equal(runtime.calls.includes("spawn"), false);
+  assert.equal(runtime.generations()[0]!.terminal?.terminal_cause, "stopped");
 });
 
 test("a returned process that cannot be journaled is stopped and closed; one that cannot be stopped either blocks every later drain", async () => {

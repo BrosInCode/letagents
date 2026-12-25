@@ -355,39 +355,73 @@ export class ProviderLaunch {
         "Process-less Cursor recovery found a worker binding for a different execution generation.",
       );
     }
-    if (!await launchEntryIfCurrent(this.options, entry.id, launchControlEpoch) || this.options.authority.isDispatchPaused?.()) {
+    // No provider was asked to start yet. A generation left open by a failure
+    // here would be taken for a live process by every later pass.
+    const closeAfterFailure = async (): Promise<void> => {
+      if (reusesActiveCursorExecution) return;
+      try {
+        await this.parts.returnedProviders.terminalizeUnlaunchedGeneration(
+          attempt,
+          execution.execution_generation_id,
+          generationNumber,
+          execution.started_at,
+        );
+      } catch (cleanupError) {
+        // The launch's own error is the one to report; the next pass closes the generation.
+        console.warn("[provider_execution] unlaunched_generation_not_closed", JSON.stringify({
+          entryId: entry.id, executionGenerationId: execution.execution_generation_id,
+          error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+        }));
+      }
+    };
+    let currentAfterGeneration: DaemonManifestEntry | null;
+    try {
+      currentAfterGeneration = await launchEntryIfCurrent(this.options, entry.id, launchControlEpoch);
+    } catch (error) {
+      await closeAfterFailure();
+      throw error;
+    }
+    if (!currentAfterGeneration || this.options.authority.isDispatchPaused?.()) {
       if (!reusesActiveCursorExecution) {
         await this.parts.returnedProviders.terminalizeUnlaunchedGeneration(
           attempt,
           execution.execution_generation_id,
           generationNumber,
+          execution.started_at,
         );
       }
       return;
     }
     let mintedHostSession: BoundWorkerAuthorization | null = null;
     let releaseLaunchSlot: () => void = () => {};
-    const spawn = launchRequest({
-      entry,
-      attempt,
-      executionGenerationId: execution.execution_generation_id,
-      generationNumber,
-      launchSnapshot,
-      launchConfiguration,
-      requestedAuthorityMode,
-      resumeWorker,
-      openModelCredential,
-      socketPath: this.options.socketPath,
-      onProgress: () => this.options.notifyProgressChanged?.(),
-      // A provider whose remaining startup is a remote model turn (Claude's
-      // bootstrap) returns its launch slot as soon as its process is up.
-      onNativeStarted: () => {
-        launchTiming?.mark("process");
-        launchProgress.mark(entry.id, "process");
-        releaseLaunchSlot();
-      },
-    });
-    const acquisition = providerAcquisitionIdentity(launchSnapshot.provider, spawn, resumed ? ref!.providerContinuationId : null);
+    let spawn: ReturnType<typeof launchRequest>;
+    let acquisition: ReturnType<typeof providerAcquisitionIdentity>;
+    try {
+      spawn = launchRequest({
+        entry,
+        attempt,
+        executionGenerationId: execution.execution_generation_id,
+        generationNumber,
+        launchSnapshot,
+        launchConfiguration,
+        requestedAuthorityMode,
+        resumeWorker,
+        openModelCredential,
+        socketPath: this.options.socketPath,
+        onProgress: () => this.options.notifyProgressChanged?.(),
+        // A provider whose remaining startup is a remote model turn (Claude's
+        // bootstrap) returns its launch slot as soon as its process is up.
+        onNativeStarted: () => {
+          launchTiming?.mark("process");
+          launchProgress.mark(entry.id, "process");
+          releaseLaunchSlot();
+        },
+      });
+      acquisition = providerAcquisitionIdentity(launchSnapshot.provider, spawn, resumed ? ref!.providerContinuationId : null);
+    } catch (error) {
+      await closeAfterFailure();
+      throw error;
+    }
     let handle: ProviderActionHandle | null = null;
     let providerPersisted = false;
     let providerDispatched = false;
@@ -436,6 +470,7 @@ export class ProviderLaunch {
             attempt,
             execution.execution_generation_id,
             generationNumber,
+            execution.started_at,
           );
         }
         return;

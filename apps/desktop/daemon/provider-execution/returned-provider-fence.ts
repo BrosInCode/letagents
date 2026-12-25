@@ -1,5 +1,5 @@
 import type { ProviderActionHandle } from "../provider-action-port.js";
-import type { TaskWorkAttempt } from "../types.js";
+import type { DaemonManifestEntry, TaskWorkAttempt } from "../types.js";
 import type {
   ProviderExecutionCoordinatorOptions,
   ProviderExecutionDurability,
@@ -14,6 +14,8 @@ export type ReturnedProviderFenceOptions = Pick<
   provider: Pick<ProviderExecutionCoordinatorOptions["provider"], "stop">;
   store: Pick<ProviderExecutionStore, "getEntry">;
   durability: Pick<ProviderExecutionDurability, "getAttempt" | "recordTerminal" | "releaseTerminalExecutionFence">;
+  bindings: Pick<ProviderExecutionCoordinatorOptions["bindings"], "openExecutionWithoutBinding">;
+  host: Pick<ProviderExecutionCoordinatorOptions["host"], "requiresGrant">;
   streams: Pick<ProviderExecutionStreams, "currentInstallation" | "remove">;
   authority: Pick<ProviderExecutionCoordinatorOptions["authority"], "isHandoffScheduled" | "serializeManifestMutation">;
   concurrency: Pick<ProviderExecutionCoordinatorOptions["concurrency"], "currentControlEpoch">;
@@ -24,13 +26,37 @@ export type ReturnedProviderFenceOptions = Pick<
 export class ReturnedProviderFence {
   constructor(private readonly options: ReturnedProviderFenceOptions) {}
 
+  /**
+   * Closes a generation that an earlier launch left open before it reached its
+   * provider: the daemon ended, or its closing write failed too. The proof is
+   * the worker receipt. A launch under a host grant commits that receipt before
+   * it asks a provider to start, so an open generation without one never had a
+   * process. With a receipt nothing is proven, and the generation stays open.
+   * The caller holds the entry's lane, so no launch of this daemon is between
+   * the two writes; a replaced daemon cannot commit a receipt any more.
+   */
+  async closeUndispatchedGeneration(entry: DaemonManifestEntry): Promise<void> {
+    if (!entry.work_attempt_id || !await this.options.host.requiresGrant(entry)) return;
+    const open = await this.options.bindings.openExecutionWithoutBinding(entry.work_attempt_id);
+    if (!open || open.execution_generation_id === entry.provider_ref?.execution_generation_id) return;
+    await this.terminalizeUnlaunchedGeneration(
+      { work_attempt_id: entry.work_attempt_id },
+      open.execution_generation_id,
+      open.generation,
+      open.started_at,
+    );
+  }
+
   async terminalizeUnlaunchedGeneration(
-    attempt: TaskWorkAttempt,
+    attempt: Pick<TaskWorkAttempt, "work_attempt_id">,
     executionGenerationId: string,
     generation: number,
+    startedAt: string,
   ): Promise<void> {
+    const now = new Date().toISOString();
     const terminal = this.options.terminalPayload({
-      endedAt: new Date().toISOString(),
+      // The clock can move back after the start; an end before the start is refused.
+      endedAt: Date.parse(startedAt) > Date.parse(now) ? startedAt : now,
       exitCode: 0,
       signal: null,
       terminalCause: "stopped",
