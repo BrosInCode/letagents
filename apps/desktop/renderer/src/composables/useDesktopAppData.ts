@@ -43,6 +43,7 @@ import { createSnapshotReads } from "./desktop-app-data/snapshot-reads";
 import { createRootRoomContext, recoveredRootRoomAlias } from "./desktop-app-data/root-room-context";
 import { createSelectedSnapshotStore } from "./desktop-app-data/selected-snapshot-store";
 import { createHeldStreamEvents } from "./desktop-app-data/held-stream-events";
+import { createFollowedStream } from "./desktop-app-data/followed-stream";
 
 const defaultDeliveryRepairRetryMs = 500;
 const maxDeliveryRepairRetryMs = 5_000;
@@ -64,22 +65,16 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   const {
     loadRootRoomContext, recoverRootRoomSnapshot, rootPathForRoomIdentifier, selectedRootPath,
   } = createRootRoomContext(options, { getRoomSnapshot });
+  const stream = createFollowedStream();
   const held = createHeldStreamEvents(options);
   let selectedSnapshotRequestId = 0;
   const selectedSnapshotLoading = ref(false);
-  let activeStreamRoom: string | null = null;
-  let activeActivityScope: string | null = null;
-  let activeStreamToken = 0;
   // The stream token under which a full read of the stream's room last landed
   // on screen. A read after a gap may leave sections out only then.
   let fullReadStreamToken: number | null = null;
   // A full read that was asked for while another read of the room held the
   // stream's events back. That read began earlier, so one more follows it.
   let queuedFullRead: { roomKey: string; streamToken: number } | null = null;
-  const degradedStreamRooms = new Map<string, number>();
-  const pendingVerifiedRecoveries = new Map<string, number>();
-  // Recoveries not queued because the barrier read had not started yet.
-  const skippedVerifiedRecoveries = new Map<string, number>();
   const pendingDeliveryRepairs = new Map<string, PendingDeliveryRepairState>();
   let sameTaskSelectionRefresh: {
     key: string;
@@ -158,14 +153,14 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       || !pending
       || pending.token !== token
       || pending.retryTimer
-      || normalizeRoomIdentifier(activeStreamRoom) !== roomKey
+      || !stream.isRoom(roomKey)
     ) return;
     const delayMs = pending.retryDelayMs;
     pending.retryTimer = setTimeout(() => {
       pending.retryTimer = null;
       if (
         pendingDeliveryRepairs.get(roomKey) === pending
-        && normalizeRoomIdentifier(activeStreamRoom) === roomKey
+        && stream.isRoom(roomKey)
       ) scheduleRoomStreamReconciliation(roomIdentifier);
     }, delayMs);
     pending.retryDelayMs = Math.min(delayMs * 2, maxDeliveryRepairRetryMs);
@@ -233,7 +228,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
         rootBarrierToken = await beginRoomSnapshotBarrier(barrierRoomIdentifier);
       }
       const rootRepairToken = pendingRepairTokenFor(barrierRoomIdentifier);
-      const rootStreamToken = rootBarrierToken === null ? null : activeStreamToken;
+      const rootStreamToken = rootBarrierToken === null ? null : stream.token;
       if (!sessionIsCurrent(options, sessionGeneration)) return;
       const [
         nextAppInfo,
@@ -434,9 +429,9 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
    * barrier) notes nothing.
    */
   function noteFullReadOnScreen(read: DesktopRoomSnapshot, streamToken: number | null): void {
-    if (streamToken === null || streamToken !== activeStreamToken) return;
-    if (!isCompleteRoomSnapshot(read) || !snapshotMatchesRoom(read, activeStreamRoom)) return;
-    if (!snapshotMatchesRoom(options.selectedSnapshot.value, activeStreamRoom)) return;
+    if (streamToken === null || streamToken !== stream.token) return;
+    if (!isCompleteRoomSnapshot(read) || !snapshotMatchesRoom(read, stream.room)) return;
+    if (!snapshotMatchesRoom(options.selectedSnapshot.value, stream.room)) return;
     fullReadStreamToken = streamToken;
   }
 
@@ -447,8 +442,8 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
    */
   function roomReadUnderCurrentStream(earlier: DesktopRoomSnapshot): DesktopRoomSnapshot | null {
     const shown = options.selectedSnapshot.value;
-    if (fullReadStreamToken === null || fullReadStreamToken !== activeStreamToken) return null;
-    if (!snapshotCoversRoomCopy(shown, earlier) || !snapshotMatchesRoom(shown, activeStreamRoom)) return null;
+    if (fullReadStreamToken === null || fullReadStreamToken !== stream.token) return null;
+    if (!snapshotCoversRoomCopy(shown, earlier) || !snapshotMatchesRoom(shown, stream.room)) return null;
     if (showsCachedPaint()) return null;
     return shown;
   }
@@ -456,7 +451,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   /** Whether a full read waits for this room under the current stream; a wait for anything else is dropped. */
   function fullReadIsQueued(roomKey: string | null): boolean {
     if (!queuedFullRead) return false;
-    if (queuedFullRead.roomKey === roomKey && queuedFullRead.streamToken === activeStreamToken) return true;
+    if (queuedFullRead.roomKey === roomKey && queuedFullRead.streamToken === stream.token) return true;
     queuedFullRead = null;
     return false;
   }
@@ -474,13 +469,13 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
    */
   async function readSelectedRoomThroughStream(roomIdentifier: string): Promise<boolean> {
     const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    if (!roomKey || normalizeRoomIdentifier(activeStreamRoom) !== roomKey) return false;
+    if (!roomKey || !stream.isRoom(roomKey)) return false;
     if (!snapshotMatchesRoom(options.selectedSnapshot.value, roomIdentifier)) return false;
     if (held.room) {
       if (!held.holdsRoom(roomKey)) return false;
       // A read of this room holds the events back now, and it began before
       // this request: one full read follows it.
-      queuedFullRead = { roomKey, streamToken: activeStreamToken };
+      queuedFullRead = { roomKey, streamToken: stream.token };
       return true;
     }
     await reconcileRoomStreamSnapshot(roomIdentifier, false, true).catch(() => undefined);
@@ -585,7 +580,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     try {
       barrierToken = await beginRoomSnapshotBarrier(roomIdentifier);
       const repairToken = pendingRepairTokenFor(roomIdentifier);
-      const streamToken = activeStreamToken;
+      const streamToken = stream.token;
       const nextSnapshot = await getRoomSnapshot(roomIdentifier);
       if (requestId !== selectedSnapshotRequestId || options.activeEntry.value.id !== selectedRoomEntry.id) return;
       await acknowledgeStreamGapRepairFromSnapshot(roomIdentifier, nextSnapshot, repairToken);
@@ -611,19 +606,15 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     const roomKey = normalizeRoomIdentifier(roomIdentifier);
     const preserveDegradedStream = Boolean(
       roomKey
-      && normalizeRoomIdentifier(activeStreamRoom) === roomKey
-      && degradedStreamRooms.get(roomKey) === activeStreamToken,
+      && stream.isRoom(roomKey)
+      && stream.isDegraded(roomKey),
     );
     if (!preserveDegradedStream) {
-      pendingVerifiedRecoveries.clear();
-      skippedVerifiedRecoveries.clear();
+      stream.clearRecoveries();
       clearPendingDeliveryRepairs();
-      degradedStreamRooms.clear();
     }
     const token = held.hold(roomIdentifier);
-    activeStreamRoom = roomIdentifier;
-    activeActivityScope = activityUnread.scope;
-    if (!preserveDegradedStream) activeStreamToken = token;
+    stream.follow(roomIdentifier, preserveDegradedStream ? stream.token : token);
     held.awaitStream(token);
     try {
       await options.syncRoomStream(roomIdentifier, null);
@@ -649,12 +640,12 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
    */
   function queueRepairReadIfGapChanged(roomIdentifier: string, tokenAtReadStart: number | null): void {
     const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    if (!roomKey || normalizeRoomIdentifier(activeStreamRoom) !== roomKey) return;
+    if (!roomKey || !stream.isRoom(roomKey)) return;
     // This read completed after the boundary whose recovery was skipped.
-    skippedVerifiedRecoveries.delete(roomKey);
+    stream.forgetSkippedRecovery(roomKey);
     const pendingToken = pendingDeliveryRepairs.get(roomKey)?.token;
     if (pendingToken === undefined || pendingToken === tokenAtReadStart) return;
-    pendingVerifiedRecoveries.set(roomKey, activeStreamToken);
+    stream.queueRecovery(roomKey);
   }
 
   /**
@@ -670,34 +661,26 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       || barrierToken === null
       || barrierToken !== held.generation
       || !held.holdsRoom(roomKey)
-      || normalizeRoomIdentifier(activeStreamRoom) !== roomKey
-      || skippedVerifiedRecoveries.get(roomKey) !== activeStreamToken
+      || !stream.isRoom(roomKey)
+      || !stream.recoveryWasSkipped(roomKey)
     ) return;
-    skippedVerifiedRecoveries.delete(roomKey);
-    pendingVerifiedRecoveries.set(roomKey, activeStreamToken);
+    stream.forgetSkippedRecovery(roomKey);
+    stream.queueRecovery(roomKey);
   }
 
   async function syncSelectedRoomStream(roomIdentifier: string | null): Promise<void> {
     const roomKey = normalizeRoomIdentifier(roomIdentifier);
     if (!roomKey) {
       held.drop();
-      activeStreamRoom = null;
-      activeStreamToken = 0;
-      degradedStreamRooms.clear();
-      pendingVerifiedRecoveries.clear();
-      skippedVerifiedRecoveries.clear();
+      stream.stop();
+      stream.clearRecoveries();
       clearPendingDeliveryRepairs();
       await options.syncRoomStream(null);
       return;
     }
-    if (normalizeRoomIdentifier(activeStreamRoom) !== roomKey) {
-      const token = held.drop();
-      activeStreamRoom = roomIdentifier;
-      activeActivityScope = activityUnread.scope;
-      activeStreamToken = token;
-      degradedStreamRooms.clear();
-      pendingVerifiedRecoveries.clear();
-      skippedVerifiedRecoveries.clear();
+    if (roomIdentifier && !stream.isRoom(roomKey)) {
+      stream.follow(roomIdentifier, held.drop());
+      stream.clearRecoveries();
       clearPendingDeliveryRepairs();
     }
     await options.syncRoomStream(roomIdentifier);
@@ -721,12 +704,12 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     const roomKey = normalizeRoomIdentifier(roomIdentifier);
     if (reconcilePending && (
       roomKey
-      && normalizeRoomIdentifier(activeStreamRoom) === roomKey
-      && (pendingVerifiedRecoveries.get(roomKey) === activeStreamToken || fullReadIsQueued(roomKey))
+      && stream.isRoom(roomKey)
+      && (stream.recoveryIsQueued(roomKey) || fullReadIsQueued(roomKey))
     )) {
       scheduleRoomStreamReconciliation(roomIdentifier);
     }
-    if (overflowed && normalizeRoomIdentifier(activeStreamRoom) === roomKey) {
+    if (overflowed && stream.isRoom(roomKey)) {
       scheduleRoomStreamReconciliation(roomIdentifier);
     }
   }
@@ -747,7 +730,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     const shown = options.selectedSnapshot.value;
     if (!isCompleteRoomSnapshot(shown) || !snapshotMatchesRoom(shown, roomIdentifier)) return undefined;
     if (showsCachedPaint()) return undefined;
-    if (fullReadStreamToken !== activeStreamToken) return undefined;
+    if (fullReadStreamToken !== stream.token) return undefined;
     return { sources: "stream_fed" };
   }
 
@@ -785,11 +768,11 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   function handleRoomStreamEvent(event: DesktopRoomStreamEvent): void {
     // Count canonical deliveries before buffering: a bootstrap snapshot may already
     // contain this event by the time the buffer is replayed.
-    if (event.type === "github_event" && activeActivityScope === activityUnread.scope
-      && normalizeRoomIdentifier(activeStreamRoom) === normalizeRoomIdentifier(event.roomIdentifier)) {
+    if (event.type === "github_event" && stream.activityScope === activityUnread.scope
+      && stream.isRoom(event.roomIdentifier)) {
       const snapshot = options.selectedSnapshot.value;
       const identifier = snapshotMatchesRoom(snapshot, event.roomIdentifier)
-        ? snapshot?.room?.identifier || snapshot?.roomIdentifier : activeStreamRoom;
+        ? snapshot?.room?.identifier || snapshot?.roomIdentifier : stream.room;
       activityUnread.receive(normalizeRoomIdentifier(identifier) || "", [event.event.id]);
     }
     if (held.room && event.type !== "open") {
@@ -805,19 +788,19 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       // authoritative snapshot while subsequent typed events are buffered and
       // replayed over it. This covers every snapshot resource, not only chat.
       const roomKey = normalizeRoomIdentifier(event.roomIdentifier);
-      if (!roomKey || normalizeRoomIdentifier(activeStreamRoom) !== roomKey) return;
+      if (!roomKey || !stream.isRoom(roomKey)) return;
       if (event.gap && event.verified && typeof event.deliveryRepairToken === "number") {
         setPendingDeliveryRepair(event.roomIdentifier, event.deliveryRepairToken);
       }
       if (event.gap && held.holdsRoom(roomKey)) {
-        degradedStreamRooms.set(roomKey, activeStreamToken);
+        stream.noteDegraded(roomKey);
         return;
       }
       if (
         event.verified
         && roomKey
-        && normalizeRoomIdentifier(activeStreamRoom) === roomKey
-        && degradedStreamRooms.get(roomKey) === activeStreamToken
+        && stream.isRoom(roomKey)
+        && stream.isDegraded(roomKey)
         && held.holdsRoom(roomKey)
       ) {
         // While the barrier still awaits its stream, its read has not started:
@@ -827,9 +810,9 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
         // The skipped recovery is kept: if that read then fails, it is the
         // only retry (queueSkippedRecoveryAfterFailedRead).
         if (!held.awaitsStream()) {
-          pendingVerifiedRecoveries.set(roomKey, activeStreamToken);
+          stream.queueRecovery(roomKey);
         } else {
-          skippedVerifiedRecoveries.set(roomKey, activeStreamToken);
+          stream.skipRecovery(roomKey);
         }
         return;
       }
@@ -837,8 +820,8 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       if (
         event.verified
         && roomKey
-        && normalizeRoomIdentifier(activeStreamRoom) === roomKey
-        && degradedStreamRooms.get(roomKey) === activeStreamToken
+        && stream.isRoom(roomKey)
+        && stream.isDegraded(roomKey)
         && snapshotMatchesRoom(options.selectedSnapshot.value, event.roomIdentifier)
       ) {
         scheduleRoomStreamReconciliation(event.roomIdentifier);
@@ -946,7 +929,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     const deliveryRepairToken = roomKey
       ? pendingDeliveryRepairs.get(roomKey)?.token ?? null
       : null;
-    const streamToken = activeStreamToken;
+    const streamToken = stream.token;
     // A full read that waited for an earlier read is this read: it begins now.
     const refresh = fullRead || fullReadIsQueued(roomKey);
     if (refresh) queuedFullRead = null;
@@ -959,7 +942,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       if (
         generation !== held.generation
         || !roomKey
-        || normalizeRoomIdentifier(activeStreamRoom) !== roomKey
+        || !stream.isRoom(roomKey)
       ) return;
       // The sections a stream-fed read left out stay as the room shows them
       // now, including what a metadata read changed while this read ran.
@@ -982,7 +965,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       );
       if (
         generation !== held.generation
-        || normalizeRoomIdentifier(activeStreamRoom) !== roomKey
+        || !stream.isRoom(roomKey)
       ) return;
       cachedSelectedSnapshots.noteFreshAccess(snapshot, [roomIdentifier]);
       const authoritativeMessages = (replaceMessages || deliveryRepairToken !== null) && snapshot.access.status === "ready"
@@ -1000,16 +983,14 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       for (const buffered of pending) handleRoomStreamEvent(buffered);
       if (overflowed) scheduleRoomStreamReconciliation(roomIdentifier);
       if (roomKey) {
-        degradedStreamRooms.delete(roomKey);
-        pendingVerifiedRecoveries.delete(roomKey);
-        skippedVerifiedRecoveries.delete(roomKey);
+        stream.settleRecoveries(roomKey);
       }
     } finally {
       if (generation === held.generation) {
         const { pending, overflowed } = held.release();
         for (const buffered of pending) handleRoomStreamEvent(buffered);
         if (
-          normalizeRoomIdentifier(activeStreamRoom) === roomKey
+          stream.isRoom(roomKey)
           && (overflowed || fullReadIsQueued(roomKey))
         ) {
           scheduleRoomStreamReconciliation(roomIdentifier);
@@ -1022,7 +1003,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       if (
         roomKey
         && pendingDeliveryRepairs.has(roomKey)
-        && normalizeRoomIdentifier(activeStreamRoom) === roomKey
+        && stream.isRoom(roomKey)
       ) {
         const pendingToken = pendingDeliveryRepairs.get(roomKey)?.token;
         if (pendingToken !== undefined) {
@@ -1111,7 +1092,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       && artifactRefresh === request
       && request.context === artifactRefreshContext
       && request.streamGeneration === held.generation
-      && request.streamToken === activeStreamToken
+      && request.streamToken === stream.token
       && snapshotMatchesRoom(options.selectedSnapshot.value, request.roomIdentifier);
     if (artifactRefreshDisposed || !snapshotMatchesRoom(options.selectedSnapshot.value, roomIdentifier)) return;
     if (artifactRefresh && isCurrent(artifactRefresh)) {
@@ -1120,7 +1101,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     }
     const request = {
       context: artifactRefreshContext, roomIdentifier,
-      streamGeneration: held.generation, streamToken: activeStreamToken,
+      streamGeneration: held.generation, streamToken: stream.token,
       invalidated: false,
     };
     artifactRefresh = request;
