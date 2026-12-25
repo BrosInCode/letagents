@@ -8,6 +8,8 @@ import { ownerSetupRef } from "../provider-configuration.js";
 import type { DaemonManifestEntry } from "../types.js";
 import type { ProviderExecutionStore } from "./ports.js";
 
+export const INCOMPLETE_PROCESS_REF_ERROR = "The recorded provider process has a process id and no process birth, so its absence cannot be proved.";
+
 export type ProviderRefOptions = { store: Pick<ProviderExecutionStore, "getAgentConfiguration"> };
 
 /**
