@@ -559,6 +559,7 @@ import { roomNotificationPreferences, roomNotificationState } from "../../../com
 import { roomNotificationMenuItems, roomNotificationMenuChange } from "../../../domain/room-notification-menu";
 import { useSidebarProjectGroups } from "../../../composables/useSidebarProjectGroups";
 import { useSidebarProjectRoomLists } from "../../../composables/useSidebarProjectRoomLists";
+import { useSidebarRoomSelection } from "../../../composables/useSidebarRoomSelection";
 import {
   canOpenRoomSwitcher,
   getRoomSwitcherAriaKeyShortcuts,
@@ -767,7 +768,10 @@ const {
   hasProjectRoomOverflow, projectRoomListExpanded, toggleProjectRoomOverflow, projectRoomOverflowLabel,
   projectUnreadBadge, projectOverflowUnreadBadge,
 } = useSidebarProjectRoomLists(props, { groups: projectGroups, focusRoomDraftFor });
-const lastSelectionAnchorId = ref<string | null>(null);
+const {
+  selectedEntries, visibleSelectableEntries, allVisibleSelected,
+  startSelection, isEntrySelected, handleSelectionActivation, toggleVisibleSelection,
+} = useSidebarRoomSelection(props, emit, { groups: projectGroups, visibleProjectChildRooms });
 const dragState = ref<SidebarDragState | null>(null);
 const dropTarget = ref<SidebarDropTarget | null>(null);
 const reorderAnnouncement = ref("");
@@ -783,44 +787,11 @@ const roomReorderEnabled = computed(() => isSidebarRoomReorderEnabled(
   Boolean(props.batchActionBusy),
 ));
 const parentReorderEnabled = computed(() => roomReorderEnabled.value && !zenMode.value);
-const selectedEntryIdSet = computed(() => new Set(props.selectedEntryIds));
-const selectedEntries = computed(() => displayedProjects.value
-  .flatMap((project) => [project.parent, ...projectChildRooms(project)])
-  .filter((entry, index, entries) =>
-    selectedEntryIdSet.value.has(entry.id)
-    && entries.findIndex((candidate) => candidate.id === entry.id) === index
-  ));
-const visibleSelectableEntries = computed(() => {
-  const visible: RoomEntry[] = [];
-  if (!props.pinnedCollapsed) {
-    for (const project of pinnedProjectEntries.value) {
-      visible.push(project.parent);
-      if (!projectIsCollapsed(project.id)) visible.push(...visibleProjectChildRooms(project));
-    }
-  }
-  if (zenMode.value || !props.roomsCollapsed) {
-    for (const project of roomProjectEntries.value) {
-      visible.push(project.parent);
-      if (!projectIsCollapsed(project.id)) visible.push(...visibleProjectChildRooms(project));
-    }
-  }
-  const seen = new Set<string>();
-  return visible.filter((entry) => {
-    if (!isSidebarRoomSelectable(entry) || seen.has(entry.id)) return false;
-    seen.add(entry.id);
-    return true;
-  });
-});
-const allVisibleSelected = computed(() =>
-  Boolean(visibleSelectableEntries.value.length)
-  && visibleSelectableEntries.value.every((entry) => selectedEntryIdSet.value.has(entry.id))
-);
 watch(() => props.selectionActive, (selectionActive) => {
   if (selectionActive) {
     cancelSidebarDrag();
     if (focusRoomDraft.draft.value?.status === "editing") focusRoomDraft.discard();
   }
-  else lastSelectionAnchorId.value = null;
 });
 
 /** People with a company, an invitation, a blocked organization, or a missing GitHub permission get the company filter. */
@@ -1363,16 +1334,6 @@ function selectOrToggleProject(project: ProjectGroup): void {
   }
 }
 
-function startSelection(entry?: RoomEntry): void {
-  if (entry && !isSidebarRoomSelectable(entry)) return;
-  lastSelectionAnchorId.value = entry?.id || null;
-  emit("start-selection", entry);
-}
-
-function isEntrySelected(entry: RoomEntry): boolean {
-  return selectedEntryIdSet.value.has(entry.id);
-}
-
 function handleProjectActivation(event: MouseEvent, project: ProjectGroup): void {
   if (consumeSuppressedActivation(project.parent.id)) return;
   if (handleSelectionActivation(event, project.parent)) return;
@@ -1383,46 +1344,6 @@ function handleEntryActivation(event: MouseEvent, entry: RoomEntry): void {
   if (consumeSuppressedActivation(entry.id)) return;
   if (handleSelectionActivation(event, entry)) return;
   emit("select-entry", entry);
-}
-
-function handleSelectionActivation(event: MouseEvent, entry: RoomEntry): boolean {
-  const selectionGesture = props.selectionActive || event.metaKey || event.ctrlKey;
-  if (!selectionGesture) return false;
-  if (!isSidebarRoomSelectable(entry)) return false;
-
-  if (!props.selectionActive) {
-    startSelection(entry);
-    return true;
-  }
-
-  if (event.shiftKey && lastSelectionAnchorId.value) {
-    const anchorIndex = visibleSelectableEntries.value.findIndex(
-      (candidate) => candidate.id === lastSelectionAnchorId.value,
-    );
-    const entryIndex = visibleSelectableEntries.value.findIndex((candidate) => candidate.id === entry.id);
-    if (anchorIndex >= 0 && entryIndex >= 0) {
-      const start = Math.min(anchorIndex, entryIndex);
-      const end = Math.max(anchorIndex, entryIndex);
-      emit(
-        "set-entry-selection",
-        visibleSelectableEntries.value.slice(start, end + 1).map((candidate) => candidate.id),
-        true,
-      );
-      return true;
-    }
-  }
-
-  emit("toggle-entry-selection", entry.id);
-  lastSelectionAnchorId.value = entry.id;
-  return true;
-}
-
-function toggleVisibleSelection(): void {
-  emit(
-    "set-entry-selection",
-    visibleSelectableEntries.value.map((entry) => entry.id),
-    !allVisibleSelected.value,
-  );
 }
 
 function handleSidebarEscape(): void {
