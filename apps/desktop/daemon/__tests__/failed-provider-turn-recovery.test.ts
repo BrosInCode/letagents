@@ -32,6 +32,7 @@ import { SupervisedAgentInboxStore } from "../supervised-agent-inbox-store.js";
 import type { DaemonManifestEntry } from "../types.js";
 import type { WorkerSessionBinding } from "../worker-binding-store.js";
 import { WorkerRuntimeCustody, type InstalledHostGrant } from "../worker-runtime-custody.js";
+import { pollUntil as eventually } from "./helpers/daemon-fixture.js";
 
 const PROVIDER_REFUSAL = "The provider refused this turn.";
 const connection = { kind: "codex_app_server" as const, url: "ws://127.0.0.1:1", pid: 42, processIdentity: "codex:42" };
@@ -75,15 +76,6 @@ function latchingHandle(initial: ProviderActionHandle["observedState"] = "idle")
     get observedState() { return observed; },
   } as ProviderActionHandle;
   return { handle, set: (state) => { observed = state; } };
-}
-
-async function eventually(check: () => Promise<boolean> | boolean, timeoutMs = 2_000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (!await check()) {
-    if (Date.now() >= deadline) return false;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  return true;
 }
 
 function pause(ms: number, signal: AbortSignal): Promise<void> {

@@ -1,0 +1,1019 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import { computed, effectScope, isRef, ref, watch, type Ref } from "vue";
+
+import type {
+  DesktopAccountRoomEntry,
+  DesktopAppInfo,
+  DesktopAuthStatus,
+  DesktopGitHubRoomEvent,
+  DesktopMcpInstallState,
+  DesktopMcpInstallTargetId,
+  DesktopRoomInfo,
+  DesktopRoomMessage,
+  DesktopRoomSharedArtifact,
+  DesktopRoomSnapshot,
+  DesktopRoomStreamEvent,
+  DesktopTaskSummary,
+  DiagnosticsSnapshot,
+  RepoStatus,
+  WorkerSnapshot,
+} from "../../electron/ipc-types";
+import type { RoomEntry, SidebarEntry } from "../src/components/desktop/types";
+import { activityUnread } from "../../../../shared/ui/activity/unread";
+import { SERVER_LIST_PENDING_MESSAGE } from "../../../../shared/local-room-identity.mjs";
+import { isCachedPaintShown } from "../src/composables/selected-room-snapshot-cache";
+import { useDesktopAppData } from "../src/composables/useDesktopAppData";
+import type { RecentRootRoom } from "../src/domain/sidebar-rooms";
+
+/**
+ * How the parts of the app's data layer are wired. Every request is answered
+ * by hand and the clock moves only when the test moves it, so each test says
+ * in which order answers, events, room switches and sign-outs arrive.
+ */
+
+interface Call {
+  name: string;
+  args: unknown[];
+  open: boolean;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+}
+
+interface DeskOptions {
+  entry?: SidebarEntry;
+  root?: DesktopRoomSnapshot | null;
+  selected?: DesktopRoomSnapshot | null;
+  rootRoomIdentifier?: string | null;
+  recentRooms?: RecentRootRoom[];
+  streamBufferMaxBytes?: number;
+  streamBufferMaxEvents?: number;
+  snapshotTimeoutMs?: number;
+}
+
+let openDesks: Array<{ close: () => void }> = [];
+const windowBefore = Object.getOwnPropertyDescriptor(globalThis, "window");
+
+beforeEach(() => mock.timers.enable({ apis: ["setTimeout"] }));
+afterEach(() => {
+  for (const desk of openDesks) desk.close();
+  openDesks = [];
+  mock.timers.reset();
+  if (windowBefore) Object.defineProperty(globalThis, "window", windowBefore);
+  else delete (globalThis as { window?: unknown }).window;
+});
+
+function createDesk(options: DeskOptions = {}) {
+  const calls: Call[] = [];
+  /** Every request, write and callback, in the order they happen. */
+  const log: string[] = [];
+  const ask = (name: string) => (...args: unknown[]) => new Promise<unknown>((resolve, reject) => {
+    const call: Call = {
+      name,
+      args,
+      open: true,
+      resolve: (value) => { call.open = false; resolve(value); },
+      reject: (error) => { call.open = false; reject(error); },
+    };
+    calls.push(call);
+    log.push(`${name}(${args.map((arg) => typeof arg === "string" ? arg : JSON.stringify(arg) ?? "").join(",")})`);
+  });
+  const bridge = {
+    app: { getInfo: ask("appInfo") },
+    auth: { getStatus: ask("auth") },
+    diagnostics: { getSnapshot: ask("diagnostics") },
+    repos: { getStatus: ask("git"), openRoom: ask("openFolder") },
+    room: {
+      getArtifacts: ask("artifacts"),
+      getSnapshot: ask("read"),
+      listAccountRooms: ask("rooms"),
+      repairStreamDelivery: ask("repair"),
+    },
+    setup: { getMcpInstallState: ask("setup") },
+    workers: { list: ask("workers") },
+  };
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { letagentsDesktop: bridge } });
+
+  const root = options.root === undefined ? room("main") : options.root;
+  const refs = {
+    accountRooms: ref<DesktopAccountRoomEntry[]>([]),
+    activeEntry: ref<SidebarEntry>(options.entry ?? parentEntry("main")),
+    appInfo: ref<DesktopAppInfo | null>(null),
+    authStatus: ref<DesktopAuthStatus | null>(signedIn("ana")),
+    diagnostics: ref<DiagnosticsSnapshot | null>(null),
+    loading: ref(false),
+    mcpInstallState: ref<DesktopMcpInstallState | null>(null),
+    repoStatus: ref<RepoStatus | null>(null),
+    rootRoomSnapshot: ref<DesktopRoomSnapshot | null>(root),
+    sessionGeneration: ref(0),
+    selectedMcpTargetIds: ref<DesktopMcpInstallTargetId[]>([]),
+    selectedRootRoomIdentifier: ref<string | null>(
+      options.rootRoomIdentifier === undefined ? "main" : options.rootRoomIdentifier,
+    ),
+    selectedSnapshot: ref<DesktopRoomSnapshot | null>(options.selected === undefined ? root : options.selected),
+    settingsAccountRooms: ref<DesktopAccountRoomEntry[]>([]),
+    workers: ref<WorkerSnapshot[]>([]),
+  };
+  const recentRootRooms = ref<RecentRootRoom[]>(options.recentRooms ?? []);
+  const metadataRefreshes: Array<number | undefined> = [];
+  const remembered: Array<{ room: string | null; options: unknown }> = [];
+
+  const scope = effectScope();
+  const state = scope.run(() => useDesktopAppData({
+    ...refs,
+    currentParentRoom: computed(() => parentEntry(refs.rootRoomSnapshot.value?.roomIdentifier ?? "main")),
+    reconcileActiveEntry: () => { log.push("reconcile"); },
+    recentRootRooms,
+    rememberRootRoomSnapshot: (snapshot, rememberOptions) => {
+      log.push("remember");
+      remembered.push({ room: snapshot.roomIdentifier, options: rememberOptions });
+    },
+    resolveSelectedRoomIdentifier: () =>
+      refs.activeEntry.value.type === "room" ? refs.activeEntry.value.roomIdentifier : null,
+    scheduleLiveMetadataRefresh: (delayMs) => { metadataRefreshes.push(delayMs); },
+    streamBufferMaxBytes: options.streamBufferMaxBytes,
+    streamBufferMaxEvents: options.streamBufferMaxEvents,
+    snapshotTimeoutMs: options.snapshotTimeoutMs,
+    syncRoomStream: (roomIdentifier, after) =>
+      ask("stream")(roomIdentifier, ...(after === undefined ? [] : [after])) as Promise<void>,
+  }))!;
+  for (const [name, value] of Object.entries(refs)) {
+    watch(value as Ref<unknown>, (next) => log.push(name === "loading" ? `loading=${next}` : `write ${name}`), { flush: "sync" });
+  }
+
+  const desk = {
+    ...refs,
+    calls,
+    log,
+    metadataRefreshes,
+    recentRootRooms,
+    remembered,
+    scope,
+    state,
+    emit: (event: DesktopRoomStreamEvent) => state.handleRoomStreamEvent(event),
+    asked: (name: string) => calls.filter((call) => call.name === name).map((call) => call.args[0] ?? null),
+    waiting: (name?: string) => calls.filter((call) => call.open && (!name || call.name === name)),
+    /** Answers the oldest open request of this name and lets everything that waited for it run. */
+    async answer(name: string, value?: unknown): Promise<void> {
+      const call = calls.find((candidate) => candidate.open && candidate.name === name);
+      assert.ok(call, `no open ${name} request`);
+      call.resolve(value);
+      await settle();
+    },
+    async refuse(name: string, message = `${name} failed`): Promise<void> {
+      const call = calls.find((candidate) => candidate.open && candidate.name === name);
+      assert.ok(call, `no open ${name} request`);
+      call.reject(new Error(message));
+      await settle();
+    },
+    /** Answers the seven reads of a full load; `room` answers the room itself. */
+    async answerLoad({ snapshot = room("main"), rooms = [accountRoom("main")] }: {
+      snapshot?: DesktopRoomSnapshot; rooms?: DesktopAccountRoomEntry[];
+    } = {}): Promise<void> {
+      if (this.waiting("read").length) await this.answer("read", snapshot);
+      if (this.waiting("git").length) await this.answer("git", gitStatus("/work/main"));
+      await this.answer("appInfo", { workspaceRoot: "/work" });
+      await this.answer("workers", [{ id: "worker_1" }]);
+      await this.answer("diagnostics", { ok: true });
+      await this.answer("auth", signedIn("ana"));
+      await this.answer("setup", { completed: true, completedAt: null, selectedTargetId: null, targets: [] });
+      await this.answer("rooms", rooms);
+    },
+    /** Follows the room's stream, answers its start, and forgets the log so far. */
+    async follow(roomIdentifier: string): Promise<void> {
+      void state.syncSelectedRoomStream(roomIdentifier);
+      await this.answer("stream");
+      this.forget();
+    },
+    forget(): void {
+      calls.length = 0;
+      log.length = 0;
+      metadataRefreshes.length = 0;
+      remembered.length = 0;
+    },
+    close(): void {
+      scope.stop();
+      state.invalidateSession();
+    },
+  };
+  openDesks.push(desk);
+  return desk;
+}
+
+type Desk = ReturnType<typeof createDesk>;
+
+async function settle(): Promise<void> {
+  for (let index = 0; index < 60; index += 1) await Promise.resolve();
+}
+
+async function pass(ms: number): Promise<void> {
+  mock.timers.tick(ms);
+  await settle();
+}
+
+/** Watches a promise the test does not wait for. */
+function outcome(promise: Promise<unknown>): { value: string } {
+  const result = { value: "open" };
+  promise.then(() => { result.value = "done"; }, (error: Error) => { result.value = `failed: ${error.message}`; });
+  return result;
+}
+
+function gap(roomIdentifier: string, token: number): DesktopRoomStreamEvent {
+  return { type: "open", roomIdentifier, checkpoint: null, gap: true, verified: true, deliveryRepairToken: token };
+}
+
+function taskEvent(roomIdentifier: string, id: string): DesktopRoomStreamEvent {
+  return { type: "task_update", roomIdentifier, task: task(id) };
+}
+
+const messageIds = (snapshot: DesktopRoomSnapshot | null) => snapshot?.messages.map(({ id }) => id) ?? [];
+const taskIds = (snapshot: DesktopRoomSnapshot | null) => snapshot?.tasks.map(({ id }) => id) ?? [];
+
+describe("desktop app data: the first load", () => {
+  it("returns the same names, with the loading state and the Git status as refs", () => {
+    const { state } = createDesk();
+    assert.deepEqual(Object.keys(state), [
+      "clearSelectedSnapshotCache", "handleMessageSent", "handleRefreshRoom", "handleContentDeleted",
+      "handleRoomRenamed", "handleRoomStreamEvent", "invalidateSession", "readSelectedRoomThroughStream",
+      "refresh", "refreshAccountRooms", "refreshActiveRoom", "refreshSelectedSnapshot", "repoStatusValue",
+      "selectedSnapshotLoading", "syncSelectedRoomStream", "upsertSelectedTask",
+    ]);
+    assert.ok(isRef(state.selectedSnapshotLoading) && isRef(state.repoStatusValue));
+  });
+
+  it("starts the room's stream, then reads everything at once, then writes in a fixed order", async () => {
+    const desk = createDesk({ root: null });
+    const load = outcome(desk.state.refresh());
+    await settle();
+    assert.deepEqual(desk.log, ["loading=true", "stream(main,null)"], "no read starts before the stream answered");
+    await desk.answer("stream");
+    assert.deepEqual(desk.log.splice(0), [
+      "loading=true", "stream(main,null)", "appInfo()", "git(null)", "read(main)", "workers()", "diagnostics()",
+      "auth()", "setup()", "rooms({\"includeArchived\":true,\"limit\":100})",
+    ]);
+    await desk.answerLoad();
+    assert.equal(load.value, "done");
+    assert.deepEqual(desk.log, [
+      "write appInfo", "write repoStatus", "write workers", "write rootRoomSnapshot", "remember",
+      "write diagnostics", "write authStatus", "write mcpInstallState", "write accountRooms",
+      "write settingsAccountRooms", "write selectedMcpTargetIds", "reconcile", "write selectedSnapshot",
+      "loading=false",
+    ]);
+    assert.deepEqual(desk.asked("read"), ["main"], "the room is read once");
+  });
+
+  it("asks the folder for its room when no room is remembered, and starts no stream without one", async () => {
+    const desk = createDesk({ root: null, rootRoomIdentifier: null, entry: parentEntry("from-folder") });
+    void desk.state.refresh();
+    await desk.answer("git", gitStatus("/work/main", "from-folder"));
+    assert.deepEqual(desk.log, ["loading=true", "git(null)", "stream(from-folder,null)"]);
+    await desk.answer("stream");
+    await desk.answerLoad({ snapshot: room("from-folder") });
+    assert.equal(desk.selectedRootRoomIdentifier.value, "from-folder");
+    assert.deepEqual(desk.asked("git"), [null], "the Git status it has is not read again");
+
+    const bare = createDesk({ root: null, rootRoomIdentifier: null });
+    void bare.state.refresh();
+    await bare.answer("git", gitStatus("/work/main", null));
+    assert.deepEqual(bare.asked("stream"), []);
+    assert.deepEqual(bare.asked("read"), [null]);
+  });
+
+  it("does nothing until the setup is complete", async () => {
+    const desk = createDesk();
+    desk.mcpInstallState.value = { completed: false } as DesktopMcpInstallState;
+    desk.forget();
+    await desk.state.refresh();
+    assert.deepEqual(desk.log, []);
+  });
+
+  it("ends the loading state and writes nothing when a read fails, and the next load works", async () => {
+    const desk = createDesk({ root: null });
+    const load = outcome(desk.state.refresh());
+    await desk.answer("stream");
+    await desk.refuse("auth", "no answer");
+    assert.equal(load.value, "failed: no answer");
+    assert.equal(desk.loading.value, false);
+    assert.equal(desk.log.some((line) => line.startsWith("write")), false);
+    for (const call of desk.waiting()) call.resolve(null);
+    await settle();
+    assert.ok(!desk.rootRoomSnapshot.value, "late answers of the failed load change nothing");
+
+    desk.forget();
+    const second = outcome(desk.state.refresh());
+    await desk.answer("stream");
+    await desk.answerLoad();
+    assert.equal(second.value, "done");
+    assert.equal(desk.selectedSnapshot.value?.roomIdentifier, "main");
+  });
+
+  it("keeps the MCP targets the person chose, and splits archived rooms from the sidebar", async () => {
+    const desk = createDesk();
+    desk.selectedMcpTargetIds.value = ["cursor" as DesktopMcpInstallTargetId];
+    void desk.state.refresh();
+    await desk.answer("stream");
+    await desk.answerLoad({ rooms: [accountRoom("main"), accountRoom("old", { archived: true })] });
+    assert.deepEqual(desk.selectedMcpTargetIds.value, ["cursor"]);
+    assert.deepEqual(desk.accountRooms.value.map((entry) => entry.roomIdentifier), ["main"]);
+    assert.deepEqual(desk.settingsAccountRooms.value.map((entry) => entry.roomIdentifier), ["main", "old"]);
+  });
+
+  it("opens the workspace room when the remembered room is gone, and keeps the refusal when that fails too", async () => {
+    for (const workspaceIsReady of [true, false]) {
+      const desk = createDesk({ root: null });
+      void desk.state.refresh();
+      await desk.answer("stream");
+      await desk.answerLoad({ snapshot: refused("main", 404), rooms: [] });
+      assert.deepEqual(desk.asked("read"), ["main", null]);
+      await desk.answer("read", workspaceIsReady ? room("workspace") : refused("workspace", 404));
+      const expected = workspaceIsReady ? "workspace" : "main";
+      assert.equal(desk.rootRoomSnapshot.value?.roomIdentifier, expected);
+      assert.equal(desk.selectedRootRoomIdentifier.value, expected);
+      if (workspaceIsReady) {
+        assert.deepEqual(desk.remembered[0], {
+          room: "workspace",
+          options: { aliasIdentifiers: ["main", undefined, "main"], rootPath: null, kind: null, meta: null },
+        }, "the old name stays an alias of the room that replaced it");
+      }
+      desk.close();
+    }
+  });
+
+  it("asks for the confirmation of a gap only with a room that loaded, and before it writes", async () => {
+    const desk = createDesk({ root: null });
+    void desk.state.refresh();
+    await settle();
+    desk.emit(gap("main", 7));
+    await desk.answer("stream");
+    await desk.answerLoad();
+    assert.deepEqual(desk.calls.filter(({ name }) => name === "repair").map(({ args }) => args), [["main", { token: 7 }]]);
+    assert.ok(!desk.rootRoomSnapshot.value, "the room waits for the confirmation");
+    await desk.answer("repair");
+    assert.deepEqual(desk.asked("read"), ["main"]);
+    assert.ok(desk.rootRoomSnapshot.value);
+  });
+});
+
+describe("desktop app data: sign-out and account change during a load", () => {
+  const otherReads = ["appInfo", "workers", "diagnostics", "auth", "setup"];
+  const stages: Array<{ waitsFor: string; remembered: string | null; before: (desk: Desk) => Promise<void>; answer: unknown }> = [
+    {
+      waitsFor: "git", remembered: null, answer: gitStatus("/work/main", "main"),
+      before: async () => settle(),
+    },
+    {
+      waitsFor: "stream", remembered: "main", answer: undefined,
+      before: async () => settle(),
+    },
+    {
+      waitsFor: "rooms", remembered: "main", answer: [accountRoom("main")],
+      before: async (desk) => {
+        await desk.answer("stream");
+        await desk.answer("read", refused("main", 404));
+        for (const name of ["git", ...otherReads]) await desk.answer(name, {});
+      },
+    },
+    {
+      waitsFor: "read", remembered: "main", answer: room("workspace"),
+      before: async (desk) => {
+        await stages[2]!.before(desk);
+        await desk.answer("rooms", []);
+      },
+    },
+  ];
+
+  for (const { waitsFor, remembered, before, answer } of stages) {
+    it(`drops the load that waits for "${waitsFor}"`, async () => {
+      const desk = createDesk({ root: null, rootRoomIdentifier: remembered });
+      const load = outcome(desk.state.refresh());
+      await before(desk);
+      assert.equal(desk.waiting().length, 1);
+      desk.state.invalidateSession();
+      desk.log.length = 0;
+      await desk.answer(waitsFor, answer);
+      assert.equal(load.value, "done");
+      assert.deepEqual(desk.log, ["loading=false"], "no read, no write and no callback after the sign-out");
+    });
+  }
+
+  it("drops the load that waits for the confirmation of a gap", async () => {
+    const desk = createDesk({ root: null });
+    const load = outcome(desk.state.refresh());
+    await settle();
+    desk.emit(gap("main", 3));
+    await desk.answer("stream");
+    await desk.answerLoad();
+    desk.state.invalidateSession();
+    desk.log.length = 0;
+    await desk.answer("repair");
+    assert.equal(load.value, "done");
+    assert.deepEqual(desk.log, ["loading=false"]);
+  });
+
+  it("does not show a room that was read for the account that signed out", async () => {
+    for (const entry of [focusEntry("focus"), parentEntry("other")]) {
+      const desk = createDesk({ entry });
+      const read = outcome(desk.state.refreshSelectedSnapshot());
+      if (entry.kind === "focus") await desk.answer("stream");
+      assert.equal(desk.state.selectedSnapshotLoading.value, true);
+      desk.state.invalidateSession();
+      desk.selectedSnapshot.value = null;
+      desk.rootRoomSnapshot.value = null;
+      await desk.answer("read", room(entry.roomIdentifier!, { messages: ["msg_1"] }));
+      if (entry.kind === "parent") await desk.answer("git", gitStatus("/work/other"));
+      assert.equal(read.value, "done");
+      assert.equal(desk.selectedSnapshot.value, null);
+      assert.equal(desk.rootRoomSnapshot.value, null);
+      assert.equal(desk.repoStatus.value, null);
+      desk.close();
+    }
+  });
+
+  it("drops the account's room list that answers after the sign-out", async () => {
+    const desk = createDesk();
+    void desk.state.refreshAccountRooms();
+    desk.state.invalidateSession();
+    await desk.answer("rooms", [accountRoom("private")]);
+    assert.deepEqual(desk.accountRooms.value, []);
+    assert.deepEqual(desk.settingsAccountRooms.value, []);
+  });
+
+  it("forgets the painted room and the pending confirmations on sign-out", async () => {
+    const desk = createDesk();
+    await desk.follow("main");
+    desk.emit(gap("main", 4));
+    await desk.answer("read", { ...room("main"), access: { ...room("main").access, status: "unavailable", httpStatus: 503 } });
+    desk.state.invalidateSession();
+    desk.forget();
+    await pass(60_000);
+    assert.deepEqual(desk.log, [], "no retry runs for the account that left");
+  });
+
+  it("changes the badge's account in the same step as the sign-in state", () => {
+    const desk = createDesk();
+    const first = activityUnread.scope;
+    assert.ok(first, "the scope is set as soon as the layer exists");
+    desk.sessionGeneration.value += 1;
+    const second = activityUnread.scope;
+    assert.notEqual(second, first, "a new session of the same account is a new scope");
+    desk.authStatus.value = signedIn("ben");
+    assert.notEqual(activityUnread.scope, second);
+    desk.authStatus.value = { ...signedIn("ben"), authenticated: false };
+    assert.equal(activityUnread.scope, null);
+  });
+
+  it("does not count an event of a stream that began for the account before", async () => {
+    const desk = createDesk();
+    await desk.follow("main");
+    desk.emit({ type: "github_event", roomIdentifier: "main", event: githubEvent("one") });
+    assert.equal(activityUnread.count("main"), 1);
+    desk.authStatus.value = signedIn("ben");
+    desk.emit({ type: "github_event", roomIdentifier: "main", event: githubEvent("two") });
+    assert.equal(activityUnread.count("main"), 0);
+  });
+});
+
+describe("desktop app data: a room switch during a load", () => {
+  it("ignores the answer of a room that was left, also when it comes last", async () => {
+    const desk = createDesk({ entry: focusEntry("focus_a") });
+    const first = outcome(desk.state.refreshSelectedSnapshot());
+    await desk.answer("stream");
+    desk.activeEntry.value = focusEntry("focus_b");
+    const second = outcome(desk.state.refreshSelectedSnapshot());
+    await desk.answer("stream");
+    const [readA, readB] = desk.waiting("read");
+    readB!.resolve(room("focus_b", { messages: ["msg_2"] }));
+    await settle();
+    assert.equal(desk.state.selectedSnapshotLoading.value, false);
+    readA!.resolve(room("focus_a", { messages: ["msg_1"] }));
+    await settle();
+    assert.deepEqual([first.value, second.value], ["done", "done"]);
+    assert.equal(desk.selectedSnapshot.value?.roomIdentifier, "focus_b");
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_2"]);
+  });
+
+  it("keeps the loading state of the new room when the old room's read ends or fails", async () => {
+    for (const fails of [false, true]) {
+      const desk = createDesk({ entry: parentEntry("other") });
+      const first = outcome(desk.state.refreshSelectedSnapshot());
+      desk.activeEntry.value = focusEntry("focus_b");
+      void desk.state.refreshSelectedSnapshot();
+      if (fails) await desk.refuse("read", "gone");
+      else {
+        await desk.answer("read", room("other"));
+        await desk.answer("git", gitStatus("/work/other"));
+      }
+      assert.equal(first.value, fails ? "failed: gone" : "done");
+      assert.equal(desk.state.selectedSnapshotLoading.value, true);
+      assert.equal(desk.selectedSnapshot.value?.roomIdentifier, "focus_b");
+      assert.equal(desk.rootRoomSnapshot.value?.roomIdentifier, "main", "the main room did not change");
+      desk.close();
+    }
+  });
+
+  it("ignores a read when the person moved on and no new read has started yet", async () => {
+    for (const entry of [focusEntry("focus_a"), parentEntry("other")]) {
+      const desk = createDesk({ entry });
+      void desk.state.refreshSelectedSnapshot();
+      if (entry.kind === "focus") await desk.answer("stream");
+      desk.activeEntry.value = focusEntry("focus_b");
+      const shown = desk.selectedSnapshot.value;
+      await desk.answer("read", room(entry.roomIdentifier!, { messages: ["msg_1"] }));
+      if (entry.kind === "parent") await desk.answer("git", null);
+      assert.equal(desk.selectedSnapshot.value, shown);
+      desk.close();
+    }
+  });
+
+  it("makes another main room the root, writes it before it opens the entry, and remembers its name", async () => {
+    const desk = createDesk({ entry: parentEntry("Alias-Name") });
+    void desk.state.refreshSelectedSnapshot();
+    desk.log.length = 0;
+    await desk.answer("read", room("canonical"));
+    await desk.answer("git", gitStatus("/work/canonical"));
+    assert.deepEqual(desk.log.filter((line) => !line.startsWith("read") && !line.startsWith("git")), [
+      "write repoStatus", "write rootRoomSnapshot", "write selectedSnapshot", "write selectedRootRoomIdentifier",
+      "remember", "write activeEntry",
+    ]);
+    assert.equal(desk.activeEntry.value.id, parentEntry("canonical").id);
+    assert.deepEqual(desk.remembered[0]?.options, {
+      aliasIdentifiers: ["Alias-Name", undefined], rootPath: null, kind: null, meta: null,
+    });
+  });
+
+  it("opens a room that has a folder through the folder, and falls back to its name", async () => {
+    const recentRooms = [{ identifier: "other", rootPath: "/work/other" } as RecentRootRoom];
+    const desk = createDesk({ entry: parentEntry("other"), recentRooms });
+    void desk.state.refreshSelectedSnapshot();
+    await desk.answer("openFolder", {
+      error: null, snapshot: room("other"), repoPath: "/work/other", roomIdentifier: "other",
+      repoStatus: { ...gitStatus("/work/other"), branch: "topic" },
+    });
+    assert.deepEqual(desk.asked("read"), []);
+    assert.equal(desk.repoStatus.value?.branch, "topic");
+    assert.deepEqual(desk.remembered[0]?.options, {
+      aliasIdentifiers: ["other", "other"], rootPath: "/work/other", kind: "project", meta: "topic",
+    });
+    desk.close();
+
+    const fallback = createDesk({ entry: parentEntry("other"), recentRooms });
+    void fallback.state.refreshSelectedSnapshot();
+    await fallback.refuse("openFolder");
+    assert.deepEqual(fallback.asked("read"), ["other"]);
+    assert.deepEqual(fallback.asked("git"), ["/work/other"]);
+  });
+
+  it("marks a cached room as painted until its read ends, also when that read fails", async () => {
+    for (const fails of [false, true]) {
+      const desk = createDesk({ entry: parentEntry("other") });
+      void desk.state.refreshSelectedSnapshot();
+      await desk.answer("read", room("other", { messages: ["msg_1"] }));
+      await desk.answer("git", null);
+      desk.activeEntry.value = parentEntry("main");
+      void desk.state.refreshSelectedSnapshot();
+      await desk.answer("read", room("main"));
+      await desk.answer("git", null);
+
+      desk.activeEntry.value = parentEntry("other");
+      const back = outcome(desk.state.refreshSelectedSnapshot());
+      assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_1"], "the last rows show at once");
+      assert.equal(isCachedPaintShown("other"), true);
+      assert.equal(desk.state.selectedSnapshotLoading.value, true);
+      if (fails) await desk.refuse("read", "offline");
+      else {
+        await desk.answer("read", room("other", { messages: ["msg_2"] }));
+        await desk.answer("git", null);
+      }
+      assert.equal(back.value, fails ? "failed: offline" : "done");
+      assert.equal(isCachedPaintShown("other"), false);
+      assert.equal(desk.state.selectedSnapshotLoading.value, false);
+      assert.deepEqual(messageIds(desk.selectedSnapshot.value), fails ? ["msg_1"] : ["msg_2"]);
+      desk.close();
+    }
+  });
+
+  it("clears the screen without a main room, and shows the main room behind Settings with no read", async () => {
+    const desk = createDesk();
+    await desk.state.refreshSelectedSnapshot(null);
+    assert.deepEqual([desk.selectedSnapshot.value], [null]);
+    desk.activeEntry.value = { id: "settings", type: "settings" } as unknown as SidebarEntry;
+    await desk.state.refreshSelectedSnapshot();
+    assert.equal(desk.selectedSnapshot.value?.roomIdentifier, "main");
+    assert.equal(desk.state.selectedSnapshotLoading.value, false);
+    assert.deepEqual(desk.asked("read"), []);
+  });
+
+  it("joins two requests for the same room in one step, and not a later or a fresh one", async () => {
+    const desk = createDesk({ entry: focusEntry("focus") });
+    const first = desk.state.refreshSelectedSnapshot();
+    assert.equal(desk.state.refreshSelectedSnapshot(), first);
+    assert.notEqual(desk.state.refreshSelectedSnapshot(undefined, { fresh: true }), first);
+    const beforeStep = desk.state.refreshSelectedSnapshot();
+    await settle();
+    assert.notEqual(desk.state.refreshSelectedSnapshot(), beforeStep);
+    const other = desk.state.refreshSelectedSnapshot();
+    desk.sessionGeneration.value += 1;
+    assert.notEqual(desk.state.refreshSelectedSnapshot(), other, "another session never joins");
+  });
+});
+
+describe("desktop app data: the folder's Git status", () => {
+  it("shares one slow status between the main room and the room opened after it, which does not wait", async () => {
+    const desk = createDesk({ entry: parentEntry("other") });
+    void desk.state.refresh();
+    await desk.answer("stream");
+    await desk.answer("read", room("main"));
+    for (const name of ["appInfo", "workers", "diagnostics", "auth"]) await desk.answer(name, {});
+    await desk.answer("setup", { completed: true, targets: [] });
+    await desk.answer("rooms", [accountRoom("main")]);
+    assert.equal(desk.rootRoomSnapshot.value?.roomIdentifier, "main");
+    assert.equal(desk.appInfo.value, null, "the load gives Git a short time");
+    await pass(1_499);
+    assert.equal(desk.appInfo.value, null);
+    await pass(1);
+    assert.ok(desk.appInfo.value);
+    await desk.answer("read", room("other"));
+    await pass(0);
+    assert.equal(desk.selectedSnapshot.value?.roomIdentifier, "other");
+    assert.equal(desk.state.selectedSnapshotLoading.value, false);
+    assert.deepEqual(desk.asked("git"), [null], "one read of the folder for both");
+    await desk.answer("git", gitStatus("/work/other"));
+    assert.equal(desk.repoStatus.value?.rootPath, "/work/other", "the late status reaches the open room");
+    void desk.state.refreshSelectedSnapshot(desk.rootRoomSnapshot.value, { fresh: true });
+    desk.activeEntry.value = parentEntry("main");
+    void desk.state.refreshSelectedSnapshot();
+    assert.deepEqual(desk.asked("git"), [null, null], "an answered status is read again next time");
+  });
+
+  it("does not put a late status on another room or another session", async () => {
+    for (const leave of ["room", "session"] as const) {
+      const desk = createDesk({ entry: parentEntry("other") });
+      void desk.state.refreshSelectedSnapshot();
+      await desk.answer("read", room("other"));
+      await pass(1_500);
+      assert.equal(desk.selectedRootRoomIdentifier.value, "other");
+      if (leave === "room") desk.selectedRootRoomIdentifier.value = "main";
+      else desk.state.invalidateSession();
+      await desk.answer("git", gitStatus("/work/other"));
+      assert.equal(desk.repoStatus.value, null);
+      desk.close();
+    }
+  });
+
+  it("keeps the status on screen while the same folder is still being read, and clears another folder's", async () => {
+    for (const shown of ["/work/other", "/work/main"]) {
+      const desk = createDesk({
+        entry: parentEntry("other"),
+        recentRooms: [{ identifier: "other", rootPath: "/work/other" } as RecentRootRoom],
+      });
+      desk.repoStatus.value = gitStatus(shown);
+      void desk.state.refreshSelectedSnapshot();
+      await desk.answer("openFolder", { error: "moved", snapshot: null });
+      await desk.answer("read", room("other"));
+      await pass(1_500);
+      assert.equal(desk.repoStatus.value?.rootPath ?? null, shown === "/work/other" ? shown : null);
+      desk.close();
+    }
+  });
+
+  it("gives a complete status before any is known, and follows both of its sources", () => {
+    const desk = createDesk();
+    assert.equal(desk.state.repoStatusValue.value.isGitRepo, false);
+    assert.equal(desk.state.repoStatusValue.value.rootPath, "");
+    desk.appInfo.value = { workspaceRoot: "/work" } as DesktopAppInfo;
+    assert.equal(desk.state.repoStatusValue.value.rootPath, "/work");
+    desk.repoStatus.value = gitStatus("/work/main");
+    assert.equal(desk.state.repoStatusValue.value.rootPath, "/work/main");
+  });
+});
+
+describe("desktop app data: the account's room list", () => {
+  it("keeps the same lists when nothing changed, and empties them when the read fails", async () => {
+    const desk = createDesk();
+    void desk.state.refreshAccountRooms();
+    await desk.answer("rooms", [accountRoom("main"), accountRoom("old", { archived: true })]);
+    const [visible, all] = [desk.accountRooms.value, desk.settingsAccountRooms.value];
+    desk.forget();
+    void desk.state.refreshAccountRooms();
+    await desk.answer("rooms", [accountRoom("main"), accountRoom("old", { archived: true })]);
+    assert.equal(desk.accountRooms.value, visible);
+    assert.equal(desk.settingsAccountRooms.value, all);
+    assert.equal(desk.log.some((line) => line.startsWith("write")), false);
+    void desk.state.refreshAccountRooms();
+    await desk.refuse("rooms");
+    assert.deepEqual(desk.settingsAccountRooms.value, []);
+  });
+
+  it("reads a focus room that waited for the list again, and leaves a ready room alone", async () => {
+    const desk = createDesk({ entry: focusEntry("focus") });
+    const waiting = refused("focus", null);
+    waiting.access.message = SERVER_LIST_PENDING_MESSAGE;
+    desk.selectedSnapshot.value = waiting;
+    void desk.state.refreshAccountRooms();
+    await desk.answer("rooms", [accountRoom("main")]);
+    await desk.answer("stream");
+    assert.deepEqual(desk.asked("read"), ["focus"]);
+    await desk.answer("read", room("focus"));
+    desk.forget();
+    void desk.state.refreshAccountRooms();
+    await desk.answer("rooms", [accountRoom("main")]);
+    assert.deepEqual(desk.asked("read"), []);
+  });
+});
+
+describe("desktop app data: events that arrive while a room is read", () => {
+  it("drops everything held when too much arrives, and reads once more instead", async () => {
+    for (const limit of [{ streamBufferMaxEvents: 2 }, { streamBufferMaxBytes: 200 }]) {
+      const desk = createDesk(limit);
+      await desk.follow("main");
+      desk.emit(gap("main", 1));
+      for (const id of ["task_1", "task_2", "task_3"]) desk.emit(taskEvent("main", id));
+      await desk.answer("read", room("main"));
+      await desk.answer("repair");
+      assert.deepEqual(taskIds(desk.selectedSnapshot.value), [], "a part of the events is not applied");
+      assert.deepEqual(desk.asked("read"), ["main", "main"]);
+      await desk.answer("read", room("main", { tasks: ["task_1", "task_2", "task_3"] }));
+      assert.equal(taskIds(desk.selectedSnapshot.value).length, 3);
+      assert.equal(desk.waiting("read").length, 0, "one more read is enough");
+      desk.close();
+    }
+  });
+
+  it("applies held events in their order, over the read", async () => {
+    const desk = createDesk();
+    await desk.follow("main");
+    desk.emit(gap("main", 1));
+    desk.emit(taskEvent("main", "task_1"));
+    desk.emit({ type: "task_remove", roomIdentifier: "main", taskId: "task_1" });
+    desk.emit(taskEvent("main", "task_2"));
+    desk.emit(taskEvent("elsewhere", "task_9"));
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), [], "nothing shows before the read");
+    await desk.answer("read", room("main", { tasks: ["task_1"] }));
+    await desk.answer("repair");
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), ["task_2"]);
+  });
+
+  it("shows a sent message at once and keeps it when the read that ran did not have it", async () => {
+    const desk = createDesk();
+    await desk.follow("main");
+    desk.emit(gap("main", 1));
+    desk.state.handleMessageSent(message("msg_5"));
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_5"]);
+    await desk.answer("read", room("main", { messages: ["msg_1"] }));
+    await desk.answer("repair");
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_1", "msg_5"]);
+    assert.deepEqual(desk.metadataRefreshes, []);
+    desk.state.handleMessageSent({ ...message("msg_6"), threadRootId: "msg_unknown" });
+    assert.deepEqual(desk.metadataRefreshes, [undefined], "a reply to a message that is not loaded asks for it");
+  });
+
+  it("stops the stream, shows the refusal and reads the room list when the room was deleted", async () => {
+    const desk = createDesk();
+    await desk.follow("main");
+    void desk.state.handleContentDeleted("main");
+    const deleted = refused("main", 404);
+    deleted.access.code = "ROOM_DELETED";
+    await desk.answer("read", deleted);
+    assert.equal(desk.selectedSnapshot.value?.access.code, "ROOM_DELETED");
+    assert.equal(desk.rootRoomSnapshot.value?.access.code, "ROOM_DELETED");
+    assert.deepEqual(desk.asked("stream"), [null]);
+    assert.equal(desk.asked("rooms").length, 0, "the list waits until the stream has stopped");
+    await desk.answer("stream");
+    assert.equal(desk.asked("rooms").length, 1);
+    desk.emit(gap("main", 9));
+    assert.equal(desk.waiting("read").length, 0, "a late event of the stopped stream reads nothing");
+  });
+
+  it("lets the newest of two reads win, also over an older refusal", async () => {
+    const desk = createDesk();
+    await desk.follow("main");
+    desk.state.handleContentDeleted("main");
+    desk.state.handleContentDeleted("main");
+    const [older, newer] = desk.waiting("read");
+    newer!.resolve(room("main", { messages: ["msg_2"] }));
+    await settle();
+    const deleted = refused("main", 404);
+    deleted.access.code = "ROOM_DELETED";
+    older!.resolve(deleted);
+    await settle();
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_2"]);
+    assert.deepEqual(desk.asked("stream"), [], "the stream goes on");
+  });
+
+  it("ignores an earlier room's read after the stream moved on", async () => {
+    const desk = createDesk();
+    await desk.follow("main");
+    desk.emit(gap("main", 1));
+    void desk.state.syncSelectedRoomStream("focus");
+    await desk.answer("stream");
+    await desk.answer("read", room("main", { messages: ["msg_1"] }));
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), []);
+    assert.deepEqual(desk.asked("repair"), []);
+  });
+});
+
+describe("desktop app data: retries", () => {
+  it("waits longer after each failed confirmation, up to 5 seconds, and starts again for a new gap", async () => {
+    const desk = createDesk();
+    await desk.follow("main");
+    desk.emit(gap("main", 1));
+    const failOnce = async () => {
+      await desk.answer("read", room("main"));
+      await desk.refuse("repair");
+    };
+    await failOnce();
+    for (const wait of [500, 1_000, 2_000, 4_000, 5_000, 5_000]) {
+      await pass(wait - 1);
+      assert.equal(desk.waiting("read").length, 0, `no read before ${wait} ms`);
+      await pass(1);
+      assert.equal(desk.waiting("read").length, 1, `one read after ${wait} ms`);
+      await failOnce();
+    }
+    desk.emit(gap("main", 2));
+    await failOnce();
+    await pass(500);
+    assert.equal(desk.waiting("read").length, 1);
+    await desk.answer("read", room("main"));
+    await desk.answer("repair");
+    desk.forget();
+    await pass(60_000);
+    assert.deepEqual(desk.log, [], "a confirmed gap is not read again");
+  });
+
+  it("leaves no timer behind when the stream stops, moves on or the session ends", async () => {
+    for (const end of [
+      (desk: Desk) => desk.state.syncSelectedRoomStream(null),
+      (desk: Desk) => desk.state.syncSelectedRoomStream("focus"),
+      (desk: Desk) => desk.state.invalidateSession(),
+    ]) {
+      const desk = createDesk();
+      await desk.follow("main");
+      desk.emit(gap("main", 1));
+      await desk.answer("read", room("main"));
+      await desk.refuse("repair");
+      void end(desk);
+      await settle();
+      desk.forget();
+      await pass(60_000);
+      assert.deepEqual(desk.log, []);
+      desk.close();
+    }
+  });
+
+  it("releases the timeout of a read that answered or failed, and reports one that did neither", async (context) => {
+    const running = new Set<unknown>();
+    const { setTimeout: start, clearTimeout: stop } = globalThis;
+    context.mock.method(globalThis, "setTimeout", (run: () => void, ms?: number) => {
+      const timer = start(run, ms);
+      running.add(timer);
+      return timer;
+    });
+    context.mock.method(globalThis, "clearTimeout", (timer: NodeJS.Timeout) => {
+      running.delete(timer);
+      stop(timer);
+    });
+    const desk = createDesk({ entry: focusEntry("focus"), snapshotTimeoutMs: 100 });
+    for (const end of ["answer", "refuse"] as const) {
+      const read = outcome(desk.state.refreshSelectedSnapshot(undefined, { fresh: true }));
+      await desk.answer("stream");
+      assert.equal(running.size, 1);
+      if (end === "answer") await desk.answer("read", room("focus"));
+      else await desk.refuse("read", "offline");
+      assert.equal(running.size, 0, `no timer is left after ${end}`);
+      assert.equal(read.value, end === "answer" ? "done" : "failed: offline");
+    }
+    const hung = outcome(desk.state.refreshSelectedSnapshot(undefined, { fresh: true }));
+    await desk.answer("stream");
+    await pass(100);
+    assert.equal(hung.value, "failed: focus snapshot timed out");
+    assert.equal(desk.state.selectedSnapshotLoading.value, false);
+  });
+});
+
+describe("desktop app data: what the room view reports", () => {
+  it("shows an opened room in one step and asks for its details", () => {
+    const desk = createDesk();
+    desk.forget();
+    desk.state.handleRefreshRoom(room("opened"));
+    assert.deepEqual(desk.log, [
+      "write rootRoomSnapshot", "write selectedSnapshot", "write selectedRootRoomIdentifier", "remember", "reconcile",
+    ]);
+    assert.deepEqual(desk.metadataRefreshes, [0]);
+  });
+
+  it("renames the room on screen and its kept copy, and only its own copy", () => {
+    const desk = createDesk();
+    desk.state.handleRoomRenamed({ ...room("main").room!, displayName: "New name" });
+    assert.equal(desk.selectedSnapshot.value?.room?.displayName, "New name");
+    assert.equal(desk.rootRoomSnapshot.value?.room?.displayName, "New name");
+    desk.selectedSnapshot.value = room("focus");
+    desk.state.handleRoomRenamed({ ...room("focus").room!, displayName: "Focus name" });
+    assert.equal(desk.selectedSnapshot.value?.room?.displayName, "Focus name");
+    assert.equal(desk.rootRoomSnapshot.value?.room?.displayName, "New name");
+  });
+
+  it("reads a focus room again after an outside change, and asks for the main room's full read", async () => {
+    const desk = createDesk({ entry: focusEntry("focus") });
+    void desk.state.refreshActiveRoom();
+    await desk.answer("stream");
+    assert.deepEqual(desk.asked("read"), ["focus"]);
+    assert.deepEqual(desk.metadataRefreshes, []);
+    desk.activeEntry.value = parentEntry("main");
+    await desk.state.refreshActiveRoom();
+    assert.deepEqual(desk.metadataRefreshes, [0]);
+    assert.deepEqual(desk.asked("read"), ["focus"]);
+  });
+});
+
+describe("desktop app data: unmount", () => {
+  it("stops every watcher and drops the artifact read that runs", async () => {
+    const desk = createDesk();
+    await desk.follow("main");
+    desk.emit({ type: "artifact_update", roomIdentifier: "main", artifactIdentityKey: "pr:1", artifact: null });
+    desk.emit({ type: "artifact_update", roomIdentifier: "main", artifactIdentityKey: "pr:2", artifact: null });
+    assert.deepEqual(desk.asked("artifacts"), ["main"]);
+    const scopeBefore = activityUnread.scope;
+    desk.scope.stop();
+    desk.authStatus.value = signedIn("ben");
+    assert.equal(activityUnread.scope, scopeBefore, "the badge no longer follows this layer");
+    await desk.answer("artifacts", [artifact("pr:1")]);
+    assert.deepEqual(desk.selectedSnapshot.value?.roomArtifacts, []);
+    assert.deepEqual(desk.asked("artifacts"), ["main"], "no trailing read");
+    desk.emit({ type: "artifact_update", roomIdentifier: "main", artifactIdentityKey: "pr:3", artifact: null });
+    assert.deepEqual(desk.asked("artifacts"), ["main"], "no new read");
+  });
+
+  it("no longer keeps rooms from outside changes for a later paint", async () => {
+    const desk = createDesk({ entry: focusEntry("focus") });
+    void desk.state.refreshSelectedSnapshot();
+    await desk.answer("stream");
+    await desk.answer("read", room("focus", { messages: ["msg_1"] }));
+    desk.scope.stop();
+    desk.selectedSnapshot.value = room("focus", { messages: ["msg_1", "msg_2"] });
+    desk.accountRooms.value = [accountRoom("focus")];
+    desk.accountRooms.value = [];
+    desk.selectedSnapshot.value = room("main");
+    void desk.state.refreshSelectedSnapshot();
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_1"]);
+  });
+});
+
+function signedIn(id: string): DesktopAuthStatus {
+  return { authenticated: true, account: { id }, apiUrl: "https://example.test" } as DesktopAuthStatus;
+}
+
+function gitStatus(rootPath: string, roomIdentifier: string | null = null): RepoStatus {
+  return { rootPath, isGitRepo: true, branch: "main", worktrees: [], roomIdentifier } as unknown as RepoStatus;
+}
+
+function accountRoom(roomIdentifier: string, more: Partial<DesktopAccountRoomEntry> = {}): DesktopAccountRoomEntry {
+  return { roomIdentifier, displayName: roomIdentifier, name: roomIdentifier, archived: false, focusRooms: [], ...more } as DesktopAccountRoomEntry;
+}
+
+function message(id: string): DesktopRoomMessage {
+  return { id, sender: "Ana", text: id, attachments: [], timestamp: "2026-01-01T00:00:00.000Z", threadRootId: id } as unknown as DesktopRoomMessage;
+}
+
+function task(id: string): DesktopTaskSummary {
+  return { id, title: id, status: "todo" } as DesktopTaskSummary;
+}
+
+function githubEvent(id: string): DesktopGitHubRoomEvent {
+  return { id, eventType: "pull_request", createdAt: "2026-01-01T00:00:00.000Z" } as DesktopGitHubRoomEvent;
+}
+
+function artifact(identityKey: string): DesktopRoomSharedArtifact {
+  return { roomId: "main", identityKey, updatedAt: "2026-01-01T00:00:00.000Z" } as DesktopRoomSharedArtifact;
+}
+
+function entryFor(kind: RoomEntry["kind"], roomIdentifier: string): RoomEntry {
+  return {
+    id: `room:${kind}:${roomIdentifier}`, type: "room", kind, roomIdentifier, title: roomIdentifier, meta: "Room",
+    sectionLabel: "Room", headline: roomIdentifier, description: "", latestMessageId: null, latestMessageAt: null,
+    hasUnread: false, pinned: false, source: "current",
+  };
+}
+const parentEntry = (roomIdentifier: string) => entryFor("parent", roomIdentifier);
+const focusEntry = (roomIdentifier: string) => entryFor("focus", roomIdentifier);
+
+function room(
+  identifier: string,
+  { messages = [], tasks = [] }: { messages?: string[]; tasks?: string[] } = {},
+): DesktopRoomSnapshot {
+  const kind: DesktopRoomInfo["kind"] = identifier.startsWith("focus") ? "focus" : "main";
+  return {
+    roomIdentifier: identifier,
+    access: {
+      status: "ready", title: "", message: "", roomIdentifier: identifier, deviceFlowUrl: null, code: null, httpStatus: null,
+    },
+    room: { identifier, code: "", name: identifier, displayName: identifier, kind } as DesktopRoomInfo,
+    storage: { roomIdentifier: identifier, effectiveMode: "cloud", localRoom: null } as DesktopRoomSnapshot["storage"],
+    focusRooms: [], tasks: tasks.map(task), participants: [], participantHiddenCount: 0, presence: [],
+    reasoningSessions: [], recentActivity: [], roomArtifacts: [], messages: messages.map(message), githubEvents: null,
+  } as unknown as DesktopRoomSnapshot;
+}
+
+function refused(identifier: string, httpStatus: number | null): DesktopRoomSnapshot {
+  const snapshot = room(identifier);
+  return { ...snapshot, access: { ...snapshot.access, status: "unavailable", httpStatus }, room: null };
+}
