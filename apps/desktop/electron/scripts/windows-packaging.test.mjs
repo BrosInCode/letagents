@@ -11,6 +11,7 @@ import { deflateSync } from "node:zlib";
 import {
   DAEMON_PIPE_ADDON_APP_PATH,
   PROCESS_TREE_HELPER_APP_PATH,
+  REQUIRE_BUNDLED_RUNTIME_SEALS_ENV,
   WINDOWS_BACKUP_DIR,
   WINDOWS_EXECUTABLE_NAME,
   WINDOWS_INSTALL_MANIFEST_NAME,
@@ -18,6 +19,7 @@ import {
   WINDOWS_MAX_PATH_LENGTH,
   WINDOWS_STAGE_DIR,
   WINDOWS_UNINSTALLER_NAME,
+  assertBundledRuntimeSeals,
   assertPayloadPathsFit,
   assertWindowsExecutableBytes,
   buildDaemonPipeAddon,
@@ -456,6 +458,8 @@ test("the packaged app gets the helper and the daemon pipe addon, and their runt
   const packager = await readFile(join(scriptsDirectory, "package-artifact.mjs"), "utf8");
   assert.match(packager, /stageProcessTreeHelper\(\{\s*helper: buildProcessTreeHelper\(\{ arch: desktopArch \}\),\s*destination: join\(app, PROCESS_TREE_HELPER_APP_PATH\)/);
   assert.match(packager, /stageDaemonPipeAddon\(\{\s*addon: buildDaemonPipeAddon\(\{ arch: desktopArch \}\),\s*destination: join\(app, DAEMON_PIPE_ADDON_APP_PATH\)/);
+  // Both staged digests are checked against the bundled runtime's seals; the mode comes from the environment alone.
+  assert.match(packager, /const \{ sha256: helperSha256 \} = await stageProcessTreeHelper\([\s\S]*const \{ sha256: addonSha256 \} = await stageDaemonPipeAddon\([\s\S]*await assertBundledRuntimeSeals\(\{ runtimeNodeModules, arch: desktopArch, helperSha256, addonSha256 \}\);/);
   assert.match(packager, /windows \? \[PROCESS_TREE_HELPER_APP_PATH, DAEMON_PIPE_ADDON_APP_PATH\] : \[\]/);
   assert.match(packager, /"shared\/letagents-process-tree\.seal\.json"/);
   assert.match(packager, /"shared\/daemon-endpoint\.mjs", "shared\/daemon-pipe-native\.mjs", "shared\/letagents-daemon-pipe\.seal\.json"/);
@@ -486,6 +490,69 @@ test("the installer ships only the sealed daemon pipe addon, where the app looks
   assert.deepEqual(calls, [["--arch", "x64", "--check", "--strict"]]);
   assert.match(built, /win-daemon-pipe[\\/]build[\\/]x64[\\/]letagents-daemon-pipe\.node$/);
   assert.throws(() => buildDaemonPipeAddon({ arch: "x64", env: {}, run: () => ({ status: 1 }) }), /--strict failed/);
+});
+
+test("a release refuses native pieces that the bundled MCP runtime's own seals do not name; other builds warn", async () => {
+  const runtimeNodeModules = await mkdtemp(join(tmpdir(), "letagents-runtime-seals-"));
+  try {
+    const shared = join(runtimeNodeModules, "letagents", "shared");
+    await mkdir(shared, { recursive: true });
+    const [helper, addon, newer] = ["a", "b", "c"].map((digit) => digit.repeat(64));
+    const writeSeal = (name, builds) => writeFile(join(shared, name), JSON.stringify({ builds }));
+    await writeSeal("letagents-process-tree.seal.json", { x64: [{ sha256: helper }] });
+    await writeSeal("letagents-daemon-pipe.seal.json", { x64: [{ sha256: "d".repeat(64) }, { sha256: addon }] });
+    const warnings = [];
+    const check = (options) => assertBundledRuntimeSeals({
+      runtimeNodeModules, arch: "x64", helperSha256: helper, addonSha256: addon, warn: (line) => warnings.push(line), ...options,
+    });
+
+    assert.deepEqual(await check({ required: true }), { accepted: true });
+    assert.deepEqual(await check({ required: false }), { accepted: true });
+    assert.deepEqual(warnings, []);
+
+    // Each piece alone is enough to fail a release, and the error names the fix.
+    await assert.rejects(check({ required: true, addonSha256: newer }), (error) => {
+      assert.match(error.message, /would refuse letagents-daemon-pipe\.node \(sha256 c{64};/);
+      assert.doesNotMatch(error.message, /process-tree\.exe/);
+      assert.match(error.message, /Publish a letagents npm version .*letagentsRuntime\.mcpVersion .*lockfile .*digest/);
+      return true;
+    });
+    await assert.rejects(check({ required: true, helperSha256: newer }), /would refuse letagents-process-tree\.exe/);
+    assert.deepEqual(warnings, []);
+
+    // Ordinary CI: one clear warning line, no failure.
+    assert.deepEqual(await check({ required: false, helperSha256: newer, addonSha256: newer }), { accepted: false });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /^::warning title=Bundled MCP runtime seals::[^\n]*process-tree\.exe[^\n]*daemon-pipe\.node[^\n]*A release fails on this\.$/);
+
+    // The release turns the check on through the environment; only "1" does.
+    const saved = process.env[REQUIRE_BUNDLED_RUNTIME_SEALS_ENV];
+    try {
+      process.env[REQUIRE_BUNDLED_RUNTIME_SEALS_ENV] = "1";
+      await assert.rejects(check({ addonSha256: newer }), /would refuse/);
+      delete process.env[REQUIRE_BUNDLED_RUNTIME_SEALS_ENV];
+      assert.deepEqual(await check({ addonSha256: newer }), { accepted: false });
+    } finally {
+      if (saved === undefined) delete process.env[REQUIRE_BUNDLED_RUNTIME_SEALS_ENV];
+      else process.env[REQUIRE_BUNDLED_RUNTIME_SEALS_ENV] = saved;
+    }
+
+    // A seal that cannot be checked fails in both modes.
+    for (const name of ["letagents-process-tree.seal.json", "letagents-daemon-pipe.seal.json"]) {
+      const good = await readFile(join(shared, name), "utf8");
+      for (const required of [true, false]) {
+        await rm(join(shared, name), { force: true });
+        await assert.rejects(check({ required }), /seal of .* could not be read .*ENOENT/, `${name} missing`);
+        await writeFile(join(shared, name), "{");
+        await assert.rejects(check({ required }), /could not be read/, `${name} malformed`);
+        await writeSeal(name, {});
+        await assert.rejects(check({ required }), /names no x64 build/, `${name} empty`);
+      }
+      await writeFile(join(shared, name), good);
+    }
+  } finally {
+    await rm(runtimeNodeModules, { recursive: true, force: true });
+  }
 });
 
 test("the payload size counts every file in every folder, in KiB rounded up", async () => {

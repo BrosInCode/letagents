@@ -11,18 +11,20 @@
 // app reads it at run time and refuses a helper with other bytes.
 //
 // --check fails when the source changed without the seal moving, and when
-// the same compiler and SDK as the seal's built different bytes. A newer
-// compiler on the runner gives other bytes: that is reported as a warning
-// with the values to reseal, not a failure, so a runner image update does
-// not fail every pull request. --strict (packaging) fails on any build that
-// is not the sealed one: the app would refuse to use it.
+// the seal's MSVC and SDK built bytes that are not sealed for exactly this
+// compiler. The MSVC version (VCToolsVersion) does not identify the compiler:
+// Visual Studio 18.13 replaced compiler 19.52.37029 with 19.52.37032 inside
+// MSVC 14.52.37025, so the seal also names the version cl.exe reports. A
+// newer MSVC on the runner is a warning with the values to reseal, not a
+// failure. --strict (packaging) fails on any build that is not the
+// sealed one: the app would refuse to use it.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { checkProcessTreeSeal, sourceDigest } from "./seal.mjs";
+import { checkProcessTreeSeal, compilerVersionFromBanner, sourceDigest } from "./seal.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = join(here, "letagents-process-tree.c");
@@ -78,7 +80,9 @@ const line = [
   // `set NAME` prints the value at run time; %NAME% would expand before vcvarsall ran.
   "set VCToolsVersion",
   "set WindowsSDKVersion",
-  compile,
+  // With no arguments cl.exe only prints its banner and usage. A single "&"
+  // follows it: its exit code does not matter, the compile's does.
+  `cl.exe & ${compile}`,
 ].join(" && ");
 const comSpec = process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe";
 const built = spawnSync(comSpec, ["/d", "/s", "/c", `"${line}"`], {
@@ -94,8 +98,12 @@ rmSync(objects, { recursive: true, force: true });
 
 const vcToolsVersion = /^VCToolsVersion=(\S+)/m.exec(built.stdout)?.[1] ?? "unknown";
 const windowsSdkVersion = (/^WindowsSDKVersion=(\S+)/m.exec(built.stdout)?.[1] ?? "unknown").replace(/\\$/, "");
+const compilerVersion = compilerVersionFromBanner(`${built.stderr}\n${built.stdout}`);
+if ([vcToolsVersion, windowsSdkVersion, compilerVersion].includes("unknown")) {
+  throw new Error(`The toolchain could not be identified: MSVC ${vcToolsVersion}, compiler ${compilerVersion}, SDK ${windowsSdkVersion}.`);
+}
 const sha256 = createHash("sha256").update(readFileSync(executable)).digest("hex");
-const result = { arch, file: executable, sha256, vcToolsVersion, windowsSdkVersion, sourceSha256: actualSource };
+const result = { arch, file: executable, sha256, vcToolsVersion, compilerVersion, windowsSdkVersion, sourceSha256: actualSource };
 console.log(JSON.stringify(result, null, 2));
 
 if (check) {
