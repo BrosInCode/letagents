@@ -93,7 +93,7 @@ export function createFullLoad(
       const nextRootRoomSnapshot = await recoverRootRoomSnapshot(
         requestedRootRoomIdentifier,
         loadedRootRoomContext.snapshot,
-        (nextRooms ?? []).filter((room) => !room.archived),
+        (nextRooms.rooms ?? []).filter((room) => !room.archived),
       );
       if (!sessionIsCurrent(options, sessionGeneration)) return;
       const rootReadMatchesBarrier = Boolean(barrierRoomIdentifier)

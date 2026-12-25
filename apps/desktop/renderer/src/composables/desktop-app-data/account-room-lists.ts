@@ -6,6 +6,12 @@ import { reuseUnchanged } from "../../domain/reuse-unchanged";
 import { desktopIpc } from "../../ipc/index.js";
 import type { DesktopAppDataOptions } from "./options";
 
+/** One answer: `rooms` is null when the list could not be read. */
+interface AccountRoomsAnswer {
+  request: number;
+  rooms: DesktopAccountRoomEntry[] | null;
+}
+
 export type AccountRoomLists = ReturnType<typeof createAccountRoomLists>;
 
 /**
@@ -17,6 +23,11 @@ export type AccountRoomLists = ReturnType<typeof createAccountRoomLists>;
 export function createAccountRoomLists(
   options: Pick<DesktopAppDataOptions, "accountRooms" | "authStatus" | "settingsAccountRooms">,
 ) {
+  // Polls and full loads can overlap: every request gets a number, and an
+  // answer older than the list on screen is ignored.
+  let newestRequest = 0;
+  let newestShown = 0;
+
   /** Who the lists belong to. */
   const account = (): string => JSON.stringify([
     options.authStatus.value?.authenticated ? options.authStatus.value.account?.id ?? null : null,
@@ -28,20 +39,28 @@ export function createAccountRoomLists(
     if (options.settingsAccountRooms.value.length || options.accountRooms.value.length) show([]);
   }, { flush: "sync" });
 
-  /** Asks for the list. Null when it could not be read; a refused account has no rooms. */
-  async function readRooms(): Promise<DesktopAccountRoomEntry[] | null> {
+  /** Asks for the list. A refused account has no rooms. */
+  async function readRooms(): Promise<AccountRoomsAnswer> {
+    const request = ++newestRequest;
     try {
       // A single `include_archived=true` fetch covers both consumers: the sidebar
       // uses the non-archived subset while Settings needs the full list.
-      return await desktopIpc.room.listAccountRooms?.({ includeArchived: true, limit: 100 }) ?? null;
+      return { request, rooms: await desktopIpc.room.listAccountRooms?.({ includeArchived: true, limit: 100 }) ?? null };
     } catch (error) {
-      return isDesktopIpcError(error) && (error.status === 401 || error.status === 403) ? [] : null;
+      const refused = isDesktopIpcError(error) && (error.status === 401 || error.status === 403);
+      return { request, rooms: refused ? [] : null };
     }
   }
 
-  function applyRooms(rooms: DesktopAccountRoomEntry[] | null): void {
-    if (!rooms) return;
-    show(rooms.some((room) => room.serverListFailed) ? withKeptRooms(rooms) : rooms);
+  function applyRooms({ request, rooms }: AccountRoomsAnswer): void {
+    if (!rooms || request <= newestShown) return;
+    if (rooms.some((room) => room.serverListFailed)) {
+      // Not counted as shown: an older answer may still bring the server's rooms.
+      show(withKeptRooms(rooms));
+      return;
+    }
+    newestShown = request;
+    show(rooms);
   }
 
   /** The server's list could not be read and only this device's rooms came: they are updated, every other room stays. */
@@ -69,6 +88,8 @@ export function createAccountRoomLists(
 
   /** The server said that this room is gone: it leaves the lists without waiting for the next one. */
   function forgetRoom(roomIdentifier: string): void {
+    // A list asked for before now may still hold the room.
+    newestShown = newestRequest;
     show(withoutAccountRoom(toRaw(options.settingsAccountRooms.value), roomIdentifier));
   }
 

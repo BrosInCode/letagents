@@ -842,6 +842,62 @@ describe("desktop app data: the account's room list", () => {
     }
   });
 
+  it("ignores a list that was asked for before the one on screen, from a poll or a full load", async () => {
+    const startPoll = async (desk: Desk) => { void desk.state.refreshAccountRooms(); };
+    const startLoad = async (desk: Desk) => {
+      void desk.state.refresh();
+      await desk.answer("stream");
+    };
+    for (const [older, newer] of [[startPoll, startPoll], [startLoad, startPoll], [startPoll, startLoad]]) {
+      for (const [before, now] of [[["main", "gone"], ["main"]], [["main"], ["main", "new"]]]) {
+        const desk = createDesk();
+        showRooms(desk, before!.map((id) => accountRoom(id)));
+        await older!(desk);
+        await newer!(desk);
+        const [first, second] = desk.waiting("rooms");
+        second!.resolve(now!.map((id) => accountRoom(id)));
+        if (newer === startLoad) await desk.answerLoadWithoutRooms();
+        await settle();
+        assert.deepEqual(roomIds(desk.accountRooms.value), now);
+        first!.resolve(before!.map((id) => accountRoom(id)));
+        if (older === startLoad) await desk.answerLoadWithoutRooms();
+        await settle();
+        assert.deepEqual(roomIds(desk.accountRooms.value), now);
+        assert.deepEqual(roomIds(desk.settingsAccountRooms.value), now);
+        desk.close();
+      }
+    }
+  });
+
+  it("does not bring a deleted room back from a list that was asked for before the deletion", async () => {
+    const desk = createDesk();
+    showRooms(desk, [accountRoom("main"), accountRoom("other")]);
+    await desk.follow("main");
+    void desk.state.refreshAccountRooms();
+    void desk.state.handleContentDeleted("main");
+    const deleted = refused("main", 404);
+    deleted.access.code = "ROOM_DELETED";
+    await desk.answer("read", deleted);
+    await desk.answer("rooms", [accountRoom("main"), accountRoom("other")]);
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["other"]);
+  });
+
+  it("still shows an older list when the newer one could not be read, or lacked the server's rooms", async () => {
+    for (const newer of [null, [accountRoom("mine", { source: "local", serverListFailed: true })]]) {
+      const desk = createDesk();
+      void desk.state.refreshAccountRooms();
+      void desk.state.refreshAccountRooms();
+      const [first, second] = desk.waiting("rooms");
+      if (newer) second!.resolve(newer);
+      else second!.reject(new Error("offline"));
+      await settle();
+      first!.resolve([accountRoom("main")]);
+      await settle();
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["main"]);
+      desk.close();
+    }
+  });
+
   it("shows the list of a first load that also learns the account", async () => {
     const desk = createDesk({ root: null });
     desk.authStatus.value = null;

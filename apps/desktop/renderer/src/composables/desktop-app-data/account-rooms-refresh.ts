@@ -18,13 +18,13 @@ export function createAccountRoomsRefresh(
   async function refreshAccountRooms(): Promise<void> {
     const sessionGeneration = options.sessionGeneration.value;
     const account = lists.account();
-    const rooms = await lists.readRooms();
+    const answer = await lists.readRooms();
     if (!sessionIsCurrent(options, sessionGeneration) || lists.account() !== account) return;
-    lists.applyRooms(rooms);
+    lists.applyRooms(answer);
     // A room read while the list was unknown shows "waiting for your room list".
     // A server list is here, so read that room once more (once per list answer).
     // Offline, the answer holds only this device's rooms (`source: "local"`): the server list is still unknown.
-    if (!rooms?.some((room) => room.source !== "local")) return;
+    if (!answer.rooms?.some((room) => room.source !== "local")) return;
     const waiting = (snapshot: DesktopRoomSnapshot | null) => Boolean(snapshot
       && snapshot.access.status === "unavailable" && !snapshot.access.httpStatus
       && snapshot.access.message === SERVER_LIST_PENDING_MESSAGE);
