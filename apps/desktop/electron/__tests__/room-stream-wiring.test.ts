@@ -110,6 +110,7 @@ const {
   emitPersistedLocalRoomArtifactUpdate,
   setExecutionDelegationInvalidationHandler,
 } = await import("../main/room-stream.js");
+const { startRoomStreamGapRepair } = await import("../main/room-stream/gap-repair.js");
 const { subscribeRoomStreamPointers } = await import("../main/room-stream-pointers.js");
 const roomInfo = await import("../main/rooms/room-info.js");
 
@@ -323,6 +324,19 @@ test("a stop that names another room leaves the stream alone", async () => {
   assert.equal(getActiveRoomIdentifier(), "kept-room");
   await sse.message("msg_1");
   assert.deepEqual(messageIds(), ["msg_1"]);
+});
+
+test("a frame that was read as the room closed reaches neither the renderer nor the cursor", async () => {
+  const sse = await connect("closing-room", null, { event_cursor: "c1" });
+  acknowledge("closing-room");
+  // The frame is on its way to the reader, and the room closes before the reader goes on.
+  const frame = sse.message("msg_late", "c_late");
+  await stopDesktopRoomStream();
+  await frame;
+  assert.deepEqual(messageIds(), []);
+  void startDesktopRoomStream("closing-room");
+  await settle();
+  assert.equal(newest("stream").headers.get("Last-Event-ID"), "c1");
 });
 
 test("a start for the open room moves its message cursor and opens no second connection", async () => {
@@ -605,6 +619,22 @@ test("a long catch-up sends the renderer its first pass, then one window", async
   assert.deepEqual(messageIds().slice(-2), ["msg_5", "msg_6"]);
 });
 
+test("the window that ends a long catch-up is sent once: the next catch-up sends its messages again", async () => {
+  void startDesktopRoomStream("after-window-room", "msg_0");
+  await settle();
+  const sse = await newest("stream").sse();
+  for (let page = 1; page <= 5; page += 1) await newest("catch-up").page([`msg_${page}`], page < 5);
+  await newest("latest").page(["msg_5"]);
+  assert.equal(types().at(-1), "message_window");
+  await sse.drop();
+  await clock.advance(1_000);
+  await newest("stream").sse();
+  await newest("catch-up").page(["msg_6"]);
+  assert.equal(sent("latest").length, 1, "no second window");
+  assert.equal(types().at(-1), "message_batch");
+  assert.equal(messageIds().at(-1), "msg_6");
+});
+
 // --- Gaps and cursors -----------------------------------------------------
 
 test("a gap's cursor is kept only when its messages and its room read are both done, in either order", async (t) => {
@@ -660,6 +690,39 @@ test("a newer gap replaces the one before it: the old answer closes nothing", as
   assert.equal(newest("stream").headers.get("Last-Event-ID"), "c1");
 });
 
+test("a catch-up that ends as a newer gap opens closes only its own gap", async () => {
+  // Between the end of a catch-up and the answer to those who wait for it lie
+  // a few microtasks. A newer gap can open in each of them.
+  let unanswered = 0;
+  for (let turns = 0; turns < 24; turns += 1) {
+    const room = `gap-at-turn-${turns}`;
+    const sse = await connect(room, "msg_1", { event_cursor: "c1" });
+    acknowledge(room);
+    await sse.sync({ gap: true, event_cursor: "c2" });
+    onEmit = (event) => {
+      if (event.type !== "message_batch") return;
+      onEmit = null;
+      void (async () => {
+        for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+        startRoomStreamGapRepair(room, { supersede: true });
+      })();
+    };
+    await newest("catch-up").page(["msg_2"]);
+    // At one turn the newer gap still joins the run that is ending, and sends no
+    // request of its own. Every other turn after the end leaves one unanswered.
+    if (held().includes("catch-up")) {
+      unanswered += 1;
+      acknowledge(room);
+      await sse.drop();
+      await clock.advance(1_000);
+      assert.equal(newest("stream").headers.get("Last-Event-ID"), "c1", `turn ${turns}: the newer gap still waits for its messages`);
+    }
+    await stopDesktopRoomStream();
+    await settle();
+  }
+  assert.ok(unanswered > 0, "some gap opened after the catch-up ended");
+});
+
 test("a damaged frame during an owed repair asks for its messages again, not for a second room read", async () => {
   const sse = await connect("damaged-room", "msg_1", { event_cursor: "c1" });
   assert.deepEqual(repairTokens(), [1]);
@@ -673,6 +736,16 @@ test("a damaged frame during an owed repair asks for its messages again, not for
   await sse.drop();
   await clock.advance(1_000);
   assert.equal(newest("stream").headers.get("Last-Event-ID"), "c1", "the damaged frames moved no cursor");
+});
+
+test("a refused join during an owed repair asks for no messages: only the room read is owed", async () => {
+  await connect("owed-room", "msg_1", { event_cursor: "c1" });
+  assert.deepEqual(repairTokens(), [1]);
+  await clock.advance(30_000);
+  await newest("join").json({ error: "gone" }, 404);
+  assert.deepEqual(repairTokens(), [1], "the room read that is owed shows why the room is closed");
+  assert.equal(sent("catch-up").length, 1, "the catch-up of the connect was enough");
+  assert.deepEqual(held(), [], "and no poll starts");
 });
 
 test("a gap that the server reports is repaired by the renderer, also in a room opened by its code", async (t) => {
