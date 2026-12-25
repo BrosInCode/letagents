@@ -17,6 +17,7 @@ import { detectAgentIdeLabel, detectAgentRuntimeLabel } from "./identity/config.
 import { getProcessHostId, getSessionLivenessRegistration } from "./identity/liveness.js";
 import { requireValidWorkerBearerRuntime } from "./worker-bearer.js";
 import { holdProcessConnection } from "./process-connection.js";
+import { collectNameProofs } from "./name-proofs.js";
 import { getCurrentRoom } from "./room-state.js";
 import { currentSessionScope, scopedMap } from "./session-scope.js";
 
@@ -26,12 +27,25 @@ type WorkerConnection = {
   session: StoredAgentSessionState;
   /** The name that was asked for, when a worker this process holds has it. */
   name_held_here?: string | null;
+  /** The name this worker had in the room before this registration. */
+  previous_display_name?: string | null;
   /** Leases an earlier session of this agent held, which this one now holds. */
   adopted_task_leases?: AdoptedTaskLease[];
 };
 // What the room said of the registration just made, kept for its caller.
 const adoptedBySession = scopedMap<string, AdoptedTaskLease[]>("adopted-task-leases");
 const connecting = scopedMap<string, Promise<WorkerConnection>>("connecting-workers");
+
+/**
+ * `{ name_proofs }` for the sessions this computer had in the room under the
+ * worker's name, other than its own. A chat that lost its worker_id and
+ * registers again with a new registration_key shows the room this way that
+ * the name was its own; see collectNameProofs.
+ */
+function nameProofField(roomId: string, displayName: string, own: ReadonlyArray<string | null | undefined>) {
+  const proofs = collectNameProofs({ roomId, displayNames: [displayName], excludeSessionIds: own });
+  return proofs.length > 0 ? { name_proofs: proofs } : {};
+}
 
 function snapshot() {
   const result = readLocalStateSnapshot();
@@ -171,6 +185,8 @@ export async function registerMcpWorker(input: {
   const key = `${getLocalStatePath()}\n${worker.worker_id}\n${roomId}`;
   const inFlight = connecting().get(key);
   if (inFlight) return inFlight;
+  const priorSessionId = worker.rooms[roomId]?.session_id;
+  const previousDisplayName = priorSessionId ? snapshot().agent_sessions?.[priorSessionId]?.display_name ?? null : null;
   const result = connectWorker(input, worker, scope, roomId, local);
   connecting().set(key, result);
   try {
@@ -180,6 +196,7 @@ export async function registerMcpWorker(input: {
     return {
       ...connection,
       ...(nameHeldHere ? { name_held_here: nameHeldHere } : {}),
+      previous_display_name: previousDisplayName,
       ...(adopted?.length ? { adopted_task_leases: adopted } : {}),
     };
   } finally {
@@ -241,6 +258,7 @@ async function connectWorker(input: { runtime?: string; cwd?: string }, worker: 
             connection_token: operation.connection_token,
             replace_agent_session_id: operation.predecessor_id ?? null,
             replace_agent_session_token: operation.predecessor_token ?? null,
+            ...nameProofField(roomId, worker.display_name, [operation.predecessor_id, currentId]),
           }),
         },
       );

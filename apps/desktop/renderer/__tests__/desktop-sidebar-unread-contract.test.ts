@@ -8,12 +8,17 @@ const sidebarSource = readFileSync(
   "utf8",
 );
 
+const roomListsSource = readFileSync(fileURLToPath(new URL(
+  "../src/composables/useSidebarProjectRoomLists.ts",
+  import.meta.url,
+)), "utf8");
+
 describe("desktop sidebar unread badge contract", () => {
   it("both parent rows total the group through the same collapsed-aware helper", () => {
     assert.equal(sidebarSource.match(/<RoomUnreadBadge v-bind="projectUnreadBadge\(project\)" \/>/g)?.length, 2);
     assert.doesNotMatch(sidebarSource, /RoomUnreadBadge :count="project\.parent\.unreadCount/);
     assert.match(
-      sidebarSource,
+      roomListsSource,
       /function projectUnreadBadge\(project: ProjectGroup\)[\s\S]*?sidebarGroupUnread\(project, projectIsCollapsed\(project\.id\), roomNotificationsMuted\)/,
     );
   });
@@ -21,7 +26,7 @@ describe("desktop sidebar unread badge contract", () => {
   it("rooms behind the overflow button keep their unread count on that button", () => {
     assert.equal(sidebarSource.match(/<RoomUnreadBadge v-bind="projectOverflowUnreadBadge\(project\)" \/>/g)?.length, 2);
     assert.match(
-      sidebarSource,
+      roomListsSource,
       /function projectOverflowUnreadBadge\(project: ProjectGroup\)[\s\S]*?visibleProjectChildRooms\(project\)[\s\S]*?projectChildRooms\(project\)\.filter[\s\S]*?sidebarUnreadTotal\(hidden, \{ isMuted: roomNotificationsMuted \}\)/,
     );
   });
@@ -39,7 +44,7 @@ describe("desktop sidebar unread badge contract", () => {
 
   it("group and overflow badges carry the mention total of the rooms they count", () => {
     assert.match(
-      sidebarSource,
+      roomListsSource,
       /function unreadBadgeProps\(unread: SidebarUnreadTotal\): UnreadBadgeProps \{\s*return \{ count: unread\.count, mentionCount: unread\.mentionCount,/,
     );
   });

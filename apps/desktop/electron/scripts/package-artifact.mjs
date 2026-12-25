@@ -28,6 +28,7 @@ import {
   DAEMON_PIPE_ADDON_APP_PATH,
   PROCESS_TREE_HELPER_APP_PATH,
   WINDOWS_EXECUTABLE_NAME,
+  assertBundledRuntimeSeals,
   assertWindowsExecutableBytes,
   brandWindowsExecutable,
   buildDaemonPipeAddon,
@@ -310,16 +311,18 @@ await chmod(join(app, "runtime", bundledOpenCode), 0o755);
 // the sealed addon; a build that is not the sealed one fails here, as the app
 // would refuse it at run time.
 if (windows) {
-  await stageProcessTreeHelper({
+  const { sha256: helperSha256 } = await stageProcessTreeHelper({
     helper: buildProcessTreeHelper({ arch: desktopArch }),
     destination: join(app, PROCESS_TREE_HELPER_APP_PATH),
     arch: desktopArch,
   });
-  await stageDaemonPipeAddon({
+  const { sha256: addonSha256 } = await stageDaemonPipeAddon({
     addon: buildDaemonPipeAddon({ arch: desktopArch }),
     destination: join(app, DAEMON_PIPE_ADDON_APP_PATH),
     arch: desktopArch,
   });
+  // The agents' MCP runtime checks the same two files against its own seals.
+  await assertBundledRuntimeSeals({ runtimeNodeModules, arch: desktopArch, helperSha256, addonSha256 });
 }
 
 const requiredAppFiles = [

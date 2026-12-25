@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "dependencies": {
-    "letagents": "0.12.62"
+    "letagents": "0.12.67"
   },
   "overrides": {
     "@hono/node-server": "2.1.6",
@@ -11,7 +11,7 @@
       "esbuild": "^0.25.12"
     },
     "fast-uri": "3.1.9",
-    "hono": "4.13.16",
+    "hono": "4.13.26",
     "ip-address": "10.7.4",
     "@modelcontextprotocol/sdk": "1.32.1",
     "proxy-addr": "2.0.8",
