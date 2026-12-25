@@ -239,9 +239,10 @@
   backdrop-filter: blur(24px) saturate(170%);
   box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.6), 0 16px 40px rgba(0, 0, 0, 0.5);
   transform-origin: 20px 100%;
-  /* When space is short its list scrolls first; the menu scrolls only when that is not enough (fitMenu). */
+  /* When space is short either the list or the menu scrolls, never both (fitMenu). */
   overflow-y: auto;
   overscroll-behavior: contain;
+  scroll-padding-block: 5px;
 }
 
 .desktop-composer-agent-menu[data-animate] {
@@ -705,4 +706,11 @@
 /* fitMenu() caps this list when the menu would run past the top of the window. */
 .desktop-composer-agent-group[data-fit] {
   overflow-y: auto;
+}
+
+/* In a window too short for the list and the settings, one Model row opens the list instead. */
+.desktop-composer-agent-menu[data-compact] > .desktop-composer-agent-menu-head,
+.desktop-composer-agent-menu[data-compact] > .desktop-composer-agent-group,
+.desktop-composer-agent-menu:not([data-compact]) > [data-item="models"] {
+  display: none;
 }
