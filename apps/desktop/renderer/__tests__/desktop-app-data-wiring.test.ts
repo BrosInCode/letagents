@@ -452,6 +452,30 @@ describe("desktop app data: sign-out and account change during a load", () => {
     }
   });
 
+  it("turns the selected room's loading state off when the session ends during its read", async () => {
+    for (const entry of [focusEntry("focus"), parentEntry("other")]) {
+      for (const fails of [true, false]) {
+        const desk = createDesk({ entry });
+        void outcome(desk.state.refreshSelectedSnapshot());
+        if (entry.kind === "focus") await desk.answer("stream");
+        assert.equal(desk.state.selectedSnapshotLoading.value, true);
+        desk.state.invalidateSession();
+        assert.equal(desk.state.selectedSnapshotLoading.value, false);
+        // The next session's read owns the state; the end of the old one does not touch it.
+        void desk.state.refreshSelectedSnapshot();
+        if (entry.kind === "focus") await desk.answer("stream");
+        assert.equal(desk.state.selectedSnapshotLoading.value, true);
+        if (fails) await desk.refuse("read");
+        else await desk.answer("read", room(entry.roomIdentifier!));
+        if (entry.kind === "parent") await desk.answer("git", null);
+        assert.equal(desk.state.selectedSnapshotLoading.value, true);
+        await desk.answer("read", room(entry.roomIdentifier!));
+        assert.equal(desk.state.selectedSnapshotLoading.value, false);
+        desk.close();
+      }
+    }
+  });
+
   it("does not show a room that was read for the account that signed out", async () => {
     for (const entry of [focusEntry("focus"), parentEntry("other")]) {
       const desk = createDesk({ entry });
