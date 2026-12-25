@@ -12,13 +12,12 @@ import {
   sameProviderActionConnectionIdentity,
   validatedNativeRuntimeDeath,
   sameProviderActionConnectionSnapshot,
-  type ProviderActionAttachTerminal,
   type ProviderActionHandle,
   type ProviderActionRef,
   type ProviderActionSpawn,
   type ProviderActionTerminal,
 } from "./provider-action-port.js";
-import { deriveProviderConfigurationSnapshot, entryLaunchPolicy, ownerSetupRef } from "./provider-configuration.js";
+import { deriveProviderConfigurationSnapshot, entryLaunchPolicy } from "./provider-configuration.js";
 import { isCursorChildConnection } from "./provider-state-policy.js";
 import { DaemonFenceLostError } from "./singleton.js";
 import {
@@ -65,6 +64,7 @@ import type {
   ProviderExecutionConfiguration,
   ProviderExecutionCoordinatorOptions,
 } from "./provider-execution/ports.js";
+import { frozenLifecycleAuthority, isAttachTerminal, providerRef } from "./provider-execution/provider-refs.js";
 
 export { CONVERGENCE_CONFLICT_RETRY_LIMIT, RETIREMENT_SETTLEMENT_WAIT_MS };
 export type {
@@ -138,47 +138,13 @@ export class ProviderExecutionCoordinator {
     this.clearRecoveryTimeout = options.clearTimeout ?? clearTimeout;
   }
 
-  /**
-   * The reference to an entry's process. Whether that process has its owner's
-   * setup is read against the revision the store says it started with: the
-   * entry carries none. A caller that has just read it passes it in; with none
-   * to be had the reference is refused.
-   */
-  async providerRef(
+  /** See `provider-execution/provider-refs.ts`. */
+  providerRef(
     entry: DaemonManifestEntry,
     lifecycleAuthorityMode?: "typed",
     appliedRevision?: number,
   ): Promise<ProviderActionRef> {
-    const ref = entry.provider_ref;
-    if (!ref) throw new Error("Manifest entry has no durable provider ref.");
-    const startedAt = appliedRevision ?? (await this.options.store.getAgentConfiguration(entry.id))?.runtime_configuration_revision;
-    return {
-      workAttemptId: ref.work_attempt_id,
-      providerContinuationId: ref.provider_continuation_id,
-      provider: entry.provider,
-      providerConnection: ref.provider_connection,
-      ...(lifecycleAuthorityMode ? { lifecycleAuthorityMode } : {}),
-      ...ownerSetupRef(entry, startedAt),
-    };
-  }
-
-  private async frozenLifecycleAuthority(entry: DaemonManifestEntry): Promise<"typed" | null> {
-    const ref = entry.provider_ref;
-    if (!ref?.provider_connection) return null;
-    const appliedRevision = (await this.options.store.getAgentConfiguration(entry.id))?.runtime_configuration_revision;
-    if (!Number.isSafeInteger(appliedRevision) || appliedRevision! < 1) return null;
-    return this.options.store.readRuntimeLifecycleAuthority({
-      agentId: entry.id,
-      executionGenerationId: ref.execution_generation_id,
-      providerConnection: ref.provider_connection,
-      configurationRevision: appliedRevision!,
-    });
-  }
-
-  isAttachTerminal(
-    attachment: ProviderActionHandle | ProviderActionAttachTerminal,
-  ): attachment is ProviderActionAttachTerminal {
-    return "state" in attachment && attachment.state === "terminal";
+    return providerRef(this.options, entry, lifecycleAuthorityMode, appliedRevision);
   }
 
   request(entryId: string, kind: ConvergenceRequestKind = "owned"): void {
@@ -849,7 +815,7 @@ export class ProviderExecutionCoordinator {
           configurationRevision: appliedRevision!,
         })
       : null;
-    const attachRef = await this.providerRef(entry, frozenAuthority ?? undefined, appliedRevision);
+    const attachRef = await providerRef(this.options, entry, frozenAuthority ?? undefined, appliedRevision);
     // Pending Inspector edits are a future launch contract. Never apply them
     // to a surviving runtime whose original configuration is no longer stored.
     if (entry.provider === "codex" && configuration!.config_revision === appliedRevision) {
@@ -866,7 +832,7 @@ export class ProviderExecutionCoordinator {
     if (!attachment) {
       return null;
     }
-    if (this.isAttachTerminal(attachment)) {
+    if (isAttachTerminal(attachment)) {
       const terminal = attachment.terminal;
       if (terminal.providerContinuationId
         && terminal.providerContinuationId !== ref.provider_continuation_id) {
@@ -1459,7 +1425,7 @@ export class ProviderExecutionCoordinator {
       if (recorded === "incomplete") throw new Error(INCOMPLETE_PROCESS_REF_ERROR);
       const capabilities = await this.options.provider.capabilities(ref.work_attempt_id, entry.provider);
       if (!capabilities.exactProcessStop || !this.options.provider.stopRef) return true;
-      await this.options.provider.stopRef(await this.providerRef(entry), {
+      await this.options.provider.stopRef(await providerRef(this.options, entry), {
         actionId: `manifest:${entry.id}:retire-predecessor:${this.options.nowMs()}`,
       });
       return true;
@@ -1576,7 +1542,7 @@ export class ProviderExecutionCoordinator {
           roomCursor: priorBinding.room_cursor ?? null,
         }
       : null;
-    const ref = entry.provider_ref ? await this.providerRef(entry, await this.frozenLifecycleAuthority(entry) ?? undefined) : null;
+    const ref = entry.provider_ref ? await providerRef(this.options, entry, await frozenLifecycleAuthority(this.options, entry) ?? undefined) : null;
     const requiresGrant = await this.options.host.requiresGrant(entry);
     const mintedAuthorization = requiresGrant
       ? await this.options.host.mintAuthorization(entry)
@@ -2165,7 +2131,7 @@ export class ProviderExecutionCoordinator {
         version,
       );
     }
-    const terminal = await this.options.provider.stopRef!(await this.providerRef(entry), {
+    const terminal = await this.options.provider.stopRef!(await providerRef(this.options, entry), {
       actionId: `manifest:${entry.id}:${entry.desired_state}:${this.options.nowMs()}`,
     });
     const attempt = await this.options.durability.getAttempt(ref.work_attempt_id);
@@ -2323,12 +2289,12 @@ export class ProviderExecutionCoordinator {
       await this.stopUnattachedExactRef(entry, version, ref);
       return;
     }
-    const attachment = await this.options.provider.attach(await this.providerRef(entry));
+    const attachment = await this.options.provider.attach(await providerRef(this.options, entry));
     if (!attachment) {
       throw new Error("Retired pre-typed runtime could not be attached or proven stopped.");
     }
     let terminal: ProviderActionTerminal;
-    if (this.isAttachTerminal(attachment)) {
+    if (isAttachTerminal(attachment)) {
       terminal = attachment.terminal;
     } else {
       const latest = await loadVersionedEntry(this.options, entry.id);
