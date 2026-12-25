@@ -998,6 +998,46 @@ describe("desktop app data: events that arrive while a room is read", () => {
     }
   });
 
+  it("starts one more read, not two, when too much was held and a new gap came too", async () => {
+    const desk = createDesk({ streamBufferMaxEvents: 1 });
+    const overflowWithNewGap = async () => {
+      desk.emit(gap("main", 2));
+      desk.emit({ type: "open", roomIdentifier: "main", checkpoint: null, gap: false, verified: true });
+      desk.emit(taskEvent("main", "task_1"));
+      desk.emit(taskEvent("main", "task_2"));
+      desk.forget();
+    };
+    const finish = async () => {
+      assert.deepEqual(desk.asked("read"), ["main"]);
+      await desk.answer("read", room("main", { tasks: ["task_1", "task_2"] }));
+      assert.deepEqual(desk.calls.filter(({ name }) => name === "repair").at(-1)?.args, ["main", { token: 2 }], "that read closes the new gap");
+      await desk.answer("repair");
+      assert.deepEqual(taskIds(desk.selectedSnapshot.value), ["task_1", "task_2"]);
+      desk.forget();
+      await pass(60_000);
+      assert.deepEqual(desk.asked("read"), []);
+    };
+    // A read after a gap.
+    await desk.follow("main");
+    desk.emit(gap("main", 1));
+    let read = desk.waiting("read")[0]!;
+    await overflowWithNewGap();
+    read.resolve(room("main"));
+    await settle();
+    await finish();
+    // The read of a full load.
+    const load = outcome(desk.state.refresh());
+    await desk.answer("stream");
+    read = desk.waiting("read")[0]!;
+    const others = desk.waiting().filter((call) => call !== read);
+    await overflowWithNewGap();
+    read.resolve(room("main"));
+    for (const call of others) call.resolve(loadAnswers[call.name] ?? {});
+    await settle();
+    await finish();
+    assert.equal(load.value, "done");
+  });
+
   it("applies held events in their order, over the read", async () => {
     const desk = createDesk();
     await desk.follow("main");

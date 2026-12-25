@@ -60,6 +60,14 @@ export function createStreamReconciliation(
     // A full read that waited for an earlier read is this read: it begins now.
     const refresh = fullRead || fullReadIsQueued(roomKey);
     if (refresh) dropQueuedFullRead();
+    // One read follows this one at most: it begins after everything this read
+    // met, also a newer repair token.
+    let followed = false;
+    const readAgain = () => {
+      if (followed) return;
+      followed = true;
+      scheduleRoomStreamReconciliation(roomIdentifier);
+    };
     try {
       // Content deletion replaces the room's messages and keeps the full read; so does an explicit refresh.
       const read = await getRoomSnapshot(
@@ -109,7 +117,7 @@ export function createStreamReconciliation(
       }
       const { pending, overflowed } = held.release();
       for (const buffered of pending) handleRoomStreamEvent(buffered);
-      if (overflowed) scheduleRoomStreamReconciliation(roomIdentifier);
+      if (overflowed) readAgain();
       if (roomKey) {
         stream.settleRecoveries(roomKey);
       }
@@ -121,7 +129,7 @@ export function createStreamReconciliation(
           stream.isRoom(roomKey)
           && (overflowed || fullReadIsQueued(roomKey))
         ) {
-          scheduleRoomStreamReconciliation(roomIdentifier);
+          readAgain();
         }
       }
       // A repair token this read could not close: one that arrived while the
@@ -136,9 +144,7 @@ export function createStreamReconciliation(
         if (pendingToken !== null) {
           if (pendingToken !== deliveryRepairToken) {
             // With no token of its own, a read that a newer read replaced leaves the token to that read.
-            if (deliveryRepairToken !== null || generation === held.generation) {
-              scheduleRoomStreamReconciliation(roomIdentifier);
-            }
+            if (deliveryRepairToken !== null || generation === held.generation) readAgain();
           } else {
             schedulePendingDeliveryRepair(roomIdentifier, deliveryRepairToken);
           }
