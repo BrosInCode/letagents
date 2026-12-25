@@ -1,13 +1,11 @@
 import { providerAcquisitionIdentity, providerAcquisitionEvidence } from "../../../shared/provider-acquisition-evidence.mjs";
 
 import { supervisedProviderLabel } from "./cloud-http.js";
-import { devMcpServerEntryFromEnv } from "./dev-spawn-options.js";
 import { isEphemeralWorkspaceMarker } from "./ephemeral-workspace-provisioner.js";
 import { ManifestConflictError } from "./manifest-store.js";
 import {
   type ProviderActionHandle,
   type ProviderActionRef,
-  type ProviderActionSpawn,
 } from "./provider-action-port.js";
 import { deriveProviderConfigurationSnapshot, entryLaunchPolicy } from "./provider-configuration.js";
 import { DaemonFenceLostError } from "./singleton.js";
@@ -44,6 +42,7 @@ import {
 import { DispatchReservations } from "./provider-execution/dispatch-reservations.js";
 import { LaunchAdmissions } from "./provider-execution/launch-admission.js";
 import { LaunchNotices } from "./provider-execution/launch-notices.js";
+import { launchRequest } from "./provider-execution/launch-request.js";
 import type {
   ConvergenceRequestKind,
   ProviderExecutionCoordinatorOptions,
@@ -783,10 +782,19 @@ export class ProviderExecutionCoordinator {
       }
       return;
     }
-    const devMcpServerEntryPath = devMcpServerEntryFromEnv() ?? undefined;
     let mintedHostSession: BoundWorkerAuthorization | null = null;
     let releaseLaunchSlot: () => void = () => {};
-    const spawn: ProviderActionSpawn = {
+    const spawn = launchRequest({
+      entry,
+      attempt,
+      executionGenerationId: execution.execution_generation_id,
+      generationNumber,
+      launchSnapshot,
+      launchConfiguration,
+      requestedAuthorityMode,
+      resumeWorker,
+      openModelCredential,
+      socketPath: this.options.socketPath,
       onProgress: () => this.options.notifyProgressChanged?.(),
       // A provider whose remaining startup is a remote model turn (Claude's
       // bootstrap) returns its launch slot as soon as its process is up.
@@ -795,44 +803,7 @@ export class ProviderExecutionCoordinator {
         launchProgress.mark(entry.id, "process");
         releaseLaunchSlot();
       },
-      workAttemptId: attempt.work_attempt_id,
-      roomId: entry.room_id,
-      cwd: attempt.workspace_path,
-      // The validated work-attempt identity is the authority for the exact
-      // workspace being launched, including entries with legacy launch intent.
-      workspaceKind: isEphemeralWorkspaceMarker(attempt.workspace_identity)
-        ? "room_scratch"
-        : "git_worktree",
-      launchPolicy: launchSnapshot.launchPolicy,
-      ...(launchSnapshot.homeHarness ? { homeHarness: true as const } : {}),
-      // Read when the runtime starts: OpenCode learns a model takes images from its launch configuration.
-      ...(launchSnapshot.provider === "open-model" && launchConfiguration.image_input === true ? { imageInput: true as const } : {}),
-      provider: launchSnapshot.provider,
-      model: launchSnapshot.model,
-      reasoningEffort: launchSnapshot.reasoningEffort,
-      permissionProfileId: launchSnapshot.permissionProfileId,
-      configurationRevision: launchSnapshot.configurationRevision,
-      deliveryMode: entry.delivery_mode ?? "daemon_inbox",
-      lifecycleAuthorityMode: requestedAuthorityMode,
-      agentDisplayName: entry.display_name,
-      actionId: `manifest:${entry.id}:generation:${generationNumber}`,
-      supervisorEntryId: entry.id,
-      supervisorSocketPath: this.options.socketPath,
-      supervisorExecutionGenerationId: execution.execution_generation_id,
-      ...(resumeWorker ? { supervisorWorkerSession: resumeWorker } : {}),
-      ...(devMcpServerEntryPath && ["codex", "open-model", "cursor", "claude-code", "antigravity"].includes(entry.provider)
-        ? { devMcpServerEntryPath }
-        : {}),
-      ...(openModelCredential ? {
-        providerCredential: {
-          apiKey: openModelCredential.apiKey,
-          baseUrl: openModelCredential.baseUrl,
-          model: launchSnapshot.model?.trim() || openModelCredential.model,
-          ...((!launchSnapshot.model?.trim() || launchSnapshot.model.trim() === openModelCredential.model)
-            && openModelCredential.contextWindow != null ? { contextWindow: openModelCredential.contextWindow } : {}),
-        },
-      } : {}),
-    };
+    });
     const acquisition = providerAcquisitionIdentity(launchSnapshot.provider, spawn, resumed ? ref!.providerContinuationId : null);
     let handle: ProviderActionHandle | null = null;
     let providerPersisted = false;
