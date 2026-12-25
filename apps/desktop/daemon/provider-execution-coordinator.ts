@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { providerAcquisitionIdentity, providerAcquisitionEvidence } from "../../../shared/provider-acquisition-evidence.mjs";
 
 import { supervisedProviderLabel } from "./cloud-http.js";
@@ -27,10 +27,6 @@ import type {
   DaemonManifestEntry,
   TaskWorkAttempt,
 } from "./types.js";
-import {
-  repositoryStorageKey,
-  resolveSourceRepositoryIdentity,
-} from "./workspace-provisioner.js";
 import type { BoundWorkerAuthorization } from "./worker-runtime-custody.js";
 
 import { ProviderStopError } from "./daemon-error-policy.js";
@@ -63,6 +59,7 @@ import type {
 } from "./provider-execution/ports.js";
 import { frozenLifecycleAuthority, isAttachTerminal, providerRef } from "./provider-execution/provider-refs.js";
 import { RecoveryTimers } from "./provider-execution/recovery-timers.js";
+import { ensureWorkAttempt } from "./provider-execution/work-attempt.js";
 
 export { CONVERGENCE_CONFLICT_RETRY_LIMIT, RETIREMENT_SETTLEMENT_WAIT_MS };
 export type {
@@ -277,61 +274,6 @@ export class ProviderExecutionCoordinator {
   /** For delivery, before a new turn: see `LaunchNotices.archiveExitedRuntimes`. */
   archiveEndedRuntimes(entryId: string): Promise<void> {
     return this.notices.archiveExitedRuntimes(entryId);
-  }
-
-  async ensureWorkAttempt(entry: DaemonManifestEntry): Promise<DaemonManifestEntry> {
-    if (entry.work_attempt_id) {
-      await this.options.durability.getAttempt(entry.work_attempt_id);
-      return entry;
-    }
-    const sourcePath = entry.source_repo_path?.trim() || entry.workspace_path?.trim();
-    if (!sourcePath) {
-      const workAttemptId = randomUUID();
-      const provisioned = await this.options.workspace.ephemeral.provision({
-        workAttemptId,
-        taskId: entry.id,
-      });
-      const attempt = await this.options.durability.createAttempt({
-        taskId: entry.id,
-        leaseId: entry.id,
-        leaseEpoch: 0,
-        workspacePath: provisioned.path,
-        workAttemptId,
-      });
-      return this.options.updateManifestEntry(entry.id, (current) => ({
-        ...current,
-        source_repo_path: null,
-        workspace_path: attempt.workspace_path,
-        work_attempt_id: attempt.work_attempt_id,
-      }));
-    }
-    const { remoteUrl: remote, revision } = await resolveSourceRepositoryIdentity(
-      sourcePath,
-      this.options.workspace.gitCommand,
-    );
-    const repo = repositoryStorageKey(remote);
-    const workAttemptId = randomUUID();
-    const provisioned = await this.options.workspace.git.provision({
-      repo,
-      workAttemptId,
-      taskId: entry.id,
-      remoteUrl: remote,
-      revision,
-      sourceRepoPath: sourcePath,
-    });
-    const attempt = await this.options.durability.createAttempt({
-      taskId: entry.id,
-      leaseId: entry.id,
-      leaseEpoch: 0,
-      workspacePath: provisioned.path,
-      workAttemptId,
-    });
-    return this.options.updateManifestEntry(entry.id, (current) => ({
-      ...current,
-      source_repo_path: sourcePath,
-      workspace_path: attempt.workspace_path,
-      work_attempt_id: attempt.work_attempt_id,
-    }));
   }
 
   private async terminalizeUnlaunchedGeneration(
@@ -958,7 +900,7 @@ export class ProviderExecutionCoordinator {
         return;
       }
     }
-    entry = await this.ensureWorkAttempt(entry);
+    entry = await ensureWorkAttempt(this.options, entry);
     const currentAfterAttempt = await launchVersionedEntryIfCurrent(this.options, entry.id, launchControlEpoch);
     if (!currentAfterAttempt) return;
     entry = currentAfterAttempt.entry;
