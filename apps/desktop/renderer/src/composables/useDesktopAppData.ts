@@ -14,14 +14,10 @@ import {
   roomSnapshotsMatch,
   snapshotMatchesRoom,
 } from "../domain/desktop-room-snapshots";
-import { defaultMcpTargetSelection } from "../domain/mcp-install";
-import { applySupervisedAgentsSupport } from "../domain/supervised-agents-support";
-import { preserveRoomRepoStatistics } from "../domain/repo-status";
 import { desktopIpc } from "../ipc/index.js";
-import { normalizeRoomIdentifier } from "../domain/sidebar-rooms";
 import { sessionIsCurrent, type DesktopAppDataOptions } from "./desktop-app-data/options";
 import { createSnapshotReads } from "./desktop-app-data/snapshot-reads";
-import { createRootRoomContext, recoveredRootRoomAlias } from "./desktop-app-data/root-room-context";
+import { createRootRoomContext } from "./desktop-app-data/root-room-context";
 import { createSelectedSnapshotStore } from "./desktop-app-data/selected-snapshot-store";
 import { createHeldStreamEvents } from "./desktop-app-data/held-stream-events";
 import { createFollowedStream } from "./desktop-app-data/followed-stream";
@@ -32,6 +28,7 @@ import { createStreamEvents } from "./desktop-app-data/stream-events";
 import { createStreamBarrier } from "./desktop-app-data/stream-barrier";
 import { createStreamReconciliation } from "./desktop-app-data/stream-reconciliation";
 import { createSelectedRoomRefresh } from "./desktop-app-data/selected-room-refresh";
+import { createFullLoad } from "./desktop-app-data/full-load";
 
 export function useDesktopAppData(options: DesktopAppDataOptions) {
   watch([
@@ -43,9 +40,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   }, { immediate: true, flush: "sync" });
 
   const reads = createSnapshotReads(options);
-  const { withSnapshotTimeout } = reads;
   const context = createRootRoomContext(options, reads);
-  const { loadRootRoomContext, recoverRootRoomSnapshot, selectedRootPath } = context;
   const stream = createFollowedStream();
   const held = createHeldStreamEvents(options);
   // Made before the store, so that its watcher runs before the store's watchers.
@@ -53,18 +48,12 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     options, stream, held, (snapshot) => setSelectedSnapshot(snapshot),
   );
   const store = createSelectedSnapshotStore(options);
-  const {
-    cachedSelectedSnapshots, clearSelectedSnapshotCache, dropCachedPaint, rememberFreshSelectedSnapshot,
-    setSelectedSnapshot,
-  } = store;
+  const { cachedSelectedSnapshots, clearSelectedSnapshotCache, dropCachedPaint, setSelectedSnapshot } = store;
   const fullReads = createFullReads(options, stream, store);
-  const { fullReadIsQueued, noteFullReadOnScreen } = fullReads;
+  const { fullReadIsQueued } = fullReads;
 
   const repairs = createDeliveryRepairs(options, stream, (roomIdentifier) => scheduleRoomStreamReconciliation(roomIdentifier));
-  const {
-    acknowledgeStreamGapRepairFromSnapshot, clearPendingDeliveryRepairs, pendingRepairTokenFor,
-    setPendingDeliveryRepair,
-  } = repairs;
+  const { clearPendingDeliveryRepairs, pendingRepairTokenFor, setPendingDeliveryRepair } = repairs;
 
   const events = createStreamEvents(options, stream, held, {
     setPendingDeliveryRepair,
@@ -81,10 +70,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     handleRoomStreamEvent,
     reconcile: (roomIdentifier) => scheduleRoomStreamReconciliation(roomIdentifier),
   });
-  const {
-    beginRoomSnapshotBarrier, finishRoomSnapshotBarrier, queueRepairReadIfGapChanged,
-    queueSkippedRecoveryAfterFailedRead, syncSelectedRoomStream,
-  } = barrier;
+  const { syncSelectedRoomStream } = barrier;
 
   const {
     readSelectedRoomThroughStream, reconcileRoomStreamSnapshot, scheduleRoomStreamReconciliation,
@@ -92,127 +78,18 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     barrier, events, fullReads, reads, repairs, store, refreshAccountRooms: () => refreshAccountRooms(),
   });
 
-  const {
-    dropSelectedSnapshotRequest, refreshSelectedSnapshot, selectedSnapshotLoading,
-  } = createSelectedRoomRefresh(options, stream, held, { barrier, context, fullReads, reads, repairs, store });
+  const selection = createSelectedRoomRefresh(options, stream, held, { barrier, context, fullReads, reads, repairs, store });
+  const { dropSelectedSnapshotRequest, refreshSelectedSnapshot, selectedSnapshotLoading } = selection;
+
+  const { refresh } = createFullLoad(options, stream, held, {
+    barrier, context, fullReads, reads, repairs, store, selection,
+  });
 
   function invalidateSession(): void {
     options.sessionGeneration.value += 1;
     dropSelectedSnapshotRequest();
     clearSelectedSnapshotCache();
     clearPendingDeliveryRepairs();
-  }
-
-  async function refresh(): Promise<void> {
-    if (options.mcpInstallState.value && !options.mcpInstallState.value.completed) {
-      return;
-    }
-
-    const sessionGeneration = options.sessionGeneration.value;
-    options.loading.value = true;
-    let rootBarrierToken: number | null = null;
-    try {
-      const requestedRootRoomIdentifier = options.selectedRootRoomIdentifier.value;
-      const requestedRootPath = selectedRootPath();
-      const preloadedRepoStatus = requestedRootRoomIdentifier
-        ? null
-        : await desktopIpc.repos.getStatus(requestedRootPath);
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
-      const barrierRoomIdentifier = requestedRootRoomIdentifier || preloadedRepoStatus?.roomIdentifier || null;
-      if (barrierRoomIdentifier) {
-        rootBarrierToken = await beginRoomSnapshotBarrier(barrierRoomIdentifier);
-      }
-      const rootRepairToken = pendingRepairTokenFor(barrierRoomIdentifier);
-      const rootStreamToken = rootBarrierToken === null ? null : stream.token;
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
-      const [
-        nextAppInfo,
-        loadedRootRoomContext,
-        nextWorkers,
-        nextDiagnostics,
-        nextAuthStatus,
-        nextMcpInstallState,
-        nextSettingsAccountRooms,
-      ] = await withSnapshotTimeout(Promise.all([
-        desktopIpc.app.getInfo(),
-        loadRootRoomContext({
-          roomIdentifier: requestedRootRoomIdentifier,
-          rootPath: requestedRootPath,
-          repoStatus: preloadedRepoStatus,
-        }),
-        desktopIpc.workers.list(),
-        desktopIpc.diagnostics.getSnapshot(),
-        desktopIpc.auth.getStatus(),
-        desktopIpc.setup.getMcpInstallState(),
-        // Single `include_archived=true` fetch; the non-archived subset below
-        // feeds the sidebar and the full list feeds Settings.
-        desktopIpc.room.listAccountRooms?.({ includeArchived: true, limit: 100 }).catch(() => []),
-      ]), "root room refresh");
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
-      const nextAccountRooms = (nextSettingsAccountRooms || []).filter((room) => !room.archived);
-      const nextRootRoomSnapshot = await recoverRootRoomSnapshot(
-        requestedRootRoomIdentifier,
-        loadedRootRoomContext.snapshot,
-        nextAccountRooms || nextSettingsAccountRooms || [],
-      );
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
-      const rootReadMatchesBarrier = Boolean(barrierRoomIdentifier)
-        && normalizeRoomIdentifier(nextRootRoomSnapshot.roomIdentifier) === normalizeRoomIdentifier(barrierRoomIdentifier);
-      await acknowledgeStreamGapRepairFromSnapshot(
-        nextRootRoomSnapshot.roomIdentifier || "",
-        nextRootRoomSnapshot,
-        rootReadMatchesBarrier ? rootRepairToken : null,
-      );
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
-      cachedSelectedSnapshots.noteFreshAccess(nextRootRoomSnapshot);
-      const recoveredAlias = recoveredRootRoomAlias(requestedRootRoomIdentifier, nextRootRoomSnapshot);
-      options.appInfo.value = nextAppInfo;
-      applySupervisedAgentsSupport(nextAppInfo);
-      options.repoStatus.value = loadedRootRoomContext.openedRoom?.repoStatus
-        ? preserveRoomRepoStatistics(options.repoStatus.value, loadedRootRoomContext.repoStatus)
-        : loadedRootRoomContext.repoStatus;
-      options.workers.value = nextWorkers;
-      options.rootRoomSnapshot.value = nextRootRoomSnapshot;
-      options.selectedRootRoomIdentifier.value = nextRootRoomSnapshot.roomIdentifier;
-      options.rememberRootRoomSnapshot(nextRootRoomSnapshot, {
-        aliasIdentifiers: [
-          requestedRootRoomIdentifier,
-          loadedRootRoomContext.openedRoom?.roomIdentifier,
-          recoveredAlias,
-        ],
-        rootPath: loadedRootRoomContext.openedRoom?.repoPath || requestedRootPath,
-        kind: loadedRootRoomContext.openedRoom ? "project" : null,
-        meta: loadedRootRoomContext.openedRoom?.repoStatus?.branch || null,
-      });
-      options.diagnostics.value = nextDiagnostics;
-      options.authStatus.value = nextAuthStatus;
-      options.mcpInstallState.value = nextMcpInstallState;
-      options.accountRooms.value = nextAccountRooms;
-      options.settingsAccountRooms.value = nextSettingsAccountRooms || [];
-      options.selectedMcpTargetIds.value = options.selectedMcpTargetIds.value.length
-        ? options.selectedMcpTargetIds.value
-        : defaultMcpTargetSelection(nextMcpInstallState);
-      options.reconcileActiveEntry();
-      // The read goes on screen first (this call shows the root room before
-      // its first await). The stream events held back while the read ran are
-      // then applied over it. Applied before it, they met the room as it was
-      // before the read (nothing at a cold start) and were lost.
-      const selection = refreshSelectedSnapshot(nextRootRoomSnapshot, { rootRead: true });
-      if (nextRootRoomSnapshot.roomIdentifier) {
-        if (rootReadMatchesBarrier) queueRepairReadIfGapChanged(nextRootRoomSnapshot.roomIdentifier, rootRepairToken);
-        finishRoomSnapshotBarrier(nextRootRoomSnapshot.roomIdentifier, rootBarrierToken);
-      }
-      await selection;
-      // The root read above is fresh; when it is the room shown, it may be kept.
-      if (sessionIsCurrent(options, sessionGeneration)) {
-        rememberFreshSelectedSnapshot(nextRootRoomSnapshot, [requestedRootRoomIdentifier]);
-        noteFullReadOnScreen(nextRootRoomSnapshot, rootReadMatchesBarrier ? rootStreamToken : null);
-      }
-    } finally {
-      queueSkippedRecoveryAfterFailedRead(held.room, rootBarrierToken);
-      if (held.room) finishRoomSnapshotBarrier(held.room, rootBarrierToken);
-      options.loading.value = false;
-    }
   }
 
   async function refreshAccountRooms(): Promise<void> {
