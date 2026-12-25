@@ -928,7 +928,9 @@ async function remoteFixture(t: TestContext) {
   const remote = join(root, 'remote.git'), team = join(root, 'team');
   git(root, 'init', '-q', '--bare', '-b', 'staging', remote);
   git(root, 'clone', '-q', remote, team); git(team, 'checkout', '-q', '-B', 'staging');
-  const land = async (name: string, clone = team) => { await writeFile(join(clone, name), `${name}\n`); git(clone, 'add', '-A'); git(clone, 'commit', '-qm', name); git(clone, 'push', '-q', 'origin', 'HEAD:staging'); };
+  // What a teammate landed is an hour old: a commit as new as the turn is not taken for its base while the remote has not answered.
+  const landed = { ...env, GIT_COMMITTER_DATE: `${Math.floor(Date.now() / 1000) - 3_600} +0000` };
+  const land = async (name: string, clone = team) => { await writeFile(join(clone, name), `${name}\n`); git(clone, 'add', '-A'); execFileSync('git', ['commit', '-qm', name], { cwd: clone, env: landed }); git(clone, 'push', '-q', 'origin', 'HEAD:staging'); };
   await land('app.ts');
   const revision = git(team, 'rev-parse', 'HEAD');
   const clone = (name: string, from = remote) => { git(root, 'clone', '-q', from, join(root, name)); return join(root, name); };
@@ -1218,9 +1220,45 @@ test('a remote that does not answer delays neither the start of a turn nor its c
   f.captureMessage(); f.fact(1, { state: 'terminal', turnOutcome: 'completed' });
   await f.publisher.captureWorkspace(f.agent, 'msg_1', 'inbox-1', null, baseline);
   assert.equal(sockets.length, 1, 'the recorded remote was asked');
-  assert.ok(Date.now() - started < 8_000, 'the capture waits for the remote for five seconds at most');
+  assert.ok(Date.now() - started < 8_000, 'a turn that did not move HEAD does not wait for the remote');
   await f.publisher.flush();
   assert.match(f.row().summary!.contribution!.changes.patch, /-original\n\+new work/);
+});
+
+test('one agent\'s silent remote holds neither its own start nor another agent\'s turn, and its late answer is used', async t => {
+  const f = await fixture(t);
+  const { git, remote, land, revision, clone } = await remoteFixture(t);
+  const workspace = clone('agent'), other = clone('other');
+  await land('theirs.ts');
+  let answer!: (tips: string[] | null) => void;
+  f.options.askRemote = () => new Promise(resolve => { answer = resolve; });
+  f.options.workspaceLocation = async () => ({ path: workspace, revision, remote });
+  f.publisher.observeNewSources(f.agent)?.(['msg_1', 'msg_2']);
+  const baseline = await f.publisher.beginWorkspace(f.agent, 'msg_1', 'inbox-1');
+  assert.ok(baseline, 'the turn starts without an answer');
+  git(workspace, 'pull', '-q', '--ff-only', 'origin', 'staging');
+  await writeFile(join(workspace, 'own.ts'), 'own\n'); git(workspace, 'add', '-A'); git(workspace, 'commit', '-qm', 'own'); git(workspace, 'push', '-q', 'origin', 'HEAD:fix/own');
+  const pushed = git(workspace, 'rev-parse', 'HEAD');
+  f.captureMessage(1); f.fact(1, { state: 'terminal', turnOutcome: 'completed' });
+  let settled = false;
+  const settling = f.publisher.captureWorkspace(f.agent, 'msg_1', 'inbox-1', null, baseline).then(() => { settled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  // Another turn, in another workspace, begins and settles in the same queue.
+  f.options.workspaceLocation = async () => ({ path: other, revision });
+  const second = await f.publisher.beginWorkspace(f.agent, 'msg_2', 'inbox-2');
+  assert.ok(second, 'another turn starts while the first one waits');
+  await writeFile(join(other, 'second.ts'), 'second\n');
+  f.captureMessage(2); f.fact(2, { state: 'terminal', turnOutcome: 'completed' });
+  await f.publisher.captureWorkspace(f.agent, 'msg_2', 'inbox-2', null, second);
+  const paths = (id: string) => JSON.parse(String(f.db.prepare('SELECT settled_json FROM room_workspace_captures WHERE source_message_id=?').get(id)!.settled_json))
+    .contribution.changes.files.map((file: { path: string }) => file.path);
+  assert.deepEqual(paths('msg_2'), ['second.ts']);
+  assert.equal(settled, false, 'the first turn still waits for its answer');
+  const tips = await captureRecordedRemoteTips(remote);
+  assert.ok(tips?.includes(pushed), 'the turn pushed before the remote answered');
+  answer(tips);
+  await settling;
+  assert.deepEqual(paths('msg_1'), ['own.ts'], 'the base is not on the card; the pushed work is');
 });
 
 test('unavailable baseline still offers meaningful cumulative work without inventing turn attribution', async t => {
