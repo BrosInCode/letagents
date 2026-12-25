@@ -132,13 +132,21 @@ export function handleRoomSyncFrame(
     && activeRoomStream?.roomIdentifier === roomIdentifier
     ? activeRoomStream
     : null;
+  const checkpoint = typeof payload.checkpoint === "string" ? payload.checkpoint : null;
+  // The server names the room by its canonical id. The renderer repairs a gap,
+  // and closes its token, only under the id the stream was opened with. Its pins,
+  // reactions and receipts go by the canonical id, so that one is told as well.
+  const repairUnderOpenedId = gapRepairToken !== null && eventRoomIdentifier !== roomIdentifier;
+  if (repairUnderOpenedId) {
+    emitRoomStreamEvent({ type: "open", roomIdentifier, checkpoint, gap: true, verified: true, deliveryRepairToken: gapRepairToken });
+  }
   emitRoomStreamEvent({
     type: "open",
     roomIdentifier: eventRoomIdentifier,
-    checkpoint: typeof payload.checkpoint === "string" ? payload.checkpoint : null,
-    gap: payload.gap === true,
+    checkpoint,
+    gap: payload.gap === true && !repairUnderOpenedId,
     verified: true,
-    deliveryRepairToken: gapRepairToken ?? undefined,
+    deliveryRepairToken: repairUnderOpenedId ? undefined : gapRepairToken ?? undefined,
   });
   if (gapRepairStream) {
     repairDurableMessagesAfterBrokerGap(gapRepairStream, gapRepairToken as number);

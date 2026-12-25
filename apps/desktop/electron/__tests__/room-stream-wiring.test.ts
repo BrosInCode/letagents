@@ -42,9 +42,13 @@ const clock = {
 const realTimers = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now };
 
 const emitted: DesktopRoomStreamEvent[] = [];
+/** Called for each event as it leaves main. */
+let onEmit: ((event: DesktopRoomStreamEvent) => void) | null = null;
 mock.module("../main/window.js", { namedExports: {
   emitToMainWindow: (channel: string, payload: unknown) => {
-    if (channel === "desktop:room:stream-event") emitted.push(payload as DesktopRoomStreamEvent);
+    if (channel !== "desktop:room:stream-event") return;
+    emitted.push(payload as DesktopRoomStreamEvent);
+    onEmit?.(payload as DesktopRoomStreamEvent);
   },
   getMainWindow: () => null,
   hasOpenWindows: () => false,
@@ -208,6 +212,7 @@ async function connect(room: string, after: string | null = null, sync: Record<s
 
 test.beforeEach(() => {
   emitted.length = 0;
+  onEmit = null;
   requests.length = 0;
   clock.timers.clear();
   auth.token = null;
@@ -668,6 +673,55 @@ test("a damaged frame during an owed repair asks for its messages again, not for
   await sse.drop();
   await clock.advance(1_000);
   assert.equal(newest("stream").headers.get("Last-Event-ID"), "c1", "the damaged frames moved no cursor");
+});
+
+test("a gap that the server reports is repaired by the renderer, also in a room opened by its code", async (t) => {
+  // Loaded by address: the renderer has its own TypeScript project.
+  const { useDesktopAppData } = await import(new URL("../../renderer/src/composables/useDesktopAppData.ts", import.meta.url).href);
+  const { ref, computed } = await import("vue");
+  for (const [name, opened] of [["by its own id", "room_7"], ["by its code", "CODE-1234"]] as const) await t.test(name, async () => {
+    const reads: string[] = [];
+    const snapshot = {
+      roomIdentifier: "room_7", access: { status: "ready" }, room: { identifier: "room_7", code: "CODE-1234", name: "Seven" },
+      messages: [], tasks: [], focusRooms: [], participants: [], presence: [], reasoningSessions: [], recentActivity: [], roomArtifacts: [],
+    };
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { letagentsDesktop: { room: {
+      getSnapshot: async (room: string) => { reads.push(room); return snapshot; },
+      repairStreamDelivery: async (room: string, repair: { token: number }) => acknowledgeDesktopRoomStreamGapRepair(room, repair),
+    } } } });
+    try {
+      const renderer = useDesktopAppData({
+        ...Object.fromEntries(["appInfo", "authStatus", "diagnostics", "mcpInstallState", "repoStatus", "rootRoomSnapshot", "selectedRootRoomIdentifier"]
+          .map((key) => [key, ref(null)])),
+        ...Object.fromEntries(["accountRooms", "recentRootRooms", "selectedMcpTargetIds", "settingsAccountRooms", "workers"].map((key) => [key, ref([])])),
+        activeEntry: ref({ type: "room", kind: "parent", id: "room:parent:room_7", roomIdentifier: opened }),
+        currentParentRoom: computed(() => null),
+        loading: ref(false), sessionGeneration: ref(0), selectedSnapshot: ref(snapshot),
+        reconcileActiveEntry: () => undefined, rememberRootRoomSnapshot: () => undefined, scheduleLiveMetadataRefresh: () => undefined,
+        resolveSelectedRoomIdentifier: () => opened,
+        syncRoomStream: (room: string | null) => room ? startDesktopRoomStream(room) : stopDesktopRoomStream(),
+      });
+      onEmit = renderer.handleRoomStreamEvent;
+      void renderer.syncSelectedRoomStream(opened);
+      await settle();
+      const sse = await newest("stream").sse();
+      await sse.sync({ room_id: "room_7", event_cursor: "c1" });
+      assert.deepEqual(reads, [opened], "the start of the connection asks for one read");
+      emitted.length = 0;
+      await sse.sync({ room_id: "room_7", gap: true, event_cursor: "c2" });
+      assert.deepEqual(reads, [opened, opened], "the gap asks for one more");
+      assert.ok(emitted.some((event) => event.type === "open" && event.roomIdentifier === "room_7"), "pins, reactions and receipts are kept under the canonical id");
+      await sse.drop();
+      await clock.advance(1_000);
+      assert.equal(newest("stream").headers.get("Last-Event-ID"), "c2", "the repair closed");
+      await renderer.syncSelectedRoomStream(null);
+    } finally {
+      onEmit = null;
+      if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+      else delete (globalThis as { window?: unknown }).window;
+    }
+  });
 });
 
 test("frames that outgrow the queue, by number or by size, become one gap", async (t) => {
