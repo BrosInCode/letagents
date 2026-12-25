@@ -8,16 +8,21 @@ const sidebarSource = readFileSync(fileURLToPath(new URL(
   import.meta.url,
 )), "utf8");
 
+const revealSource = readFileSync(fileURLToPath(new URL(
+  "../src/composables/useSidebarRoomReveal.ts",
+  import.meta.url,
+)), "utf8");
+
 describe("desktop sidebar active room reveal contract", () => {
   it("brings the opened room's row into view whenever the open room changes", () => {
-    assert.match(sidebarSource, /watch\(\(\) => props\.activeEntry\.id, \(entryId\) => requestActiveEntryReveal\(entryId\), \{ flush: "post" \}\);/);
-    assert.match(sidebarSource, /onMounted\(\(\) => \{[^}]*requestActiveEntryReveal\(props\.activeEntry\.id\);/);
+    assert.match(revealSource, /watch\(\(\) => props\.activeEntry\.id, \(entryId\) => requestActiveEntryReveal\(entryId\), \{ flush: "post" \}\);/);
+    assert.match(revealSource, /onMounted\(\(\) => \{[^}]*requestActiveEntryReveal\(props\.activeEntry\.id\);/);
   });
 
   it("leaves a row already on screen in place and brings a hidden row to the middle of the list", () => {
-    const reveal = sidebarSource.match(/async function revealActiveEntry\(\)[\s\S]*?\n\}/)?.[0] ?? "";
+    const reveal = revealSource.match(/async function revealActiveEntry\(\)[\s\S]*?\n  \}/)?.[0] ?? "";
     assert.match(reveal, /revealRow\(row\);/);
-    const revealRow = sidebarSource.match(/function revealRow\(row: HTMLElement\): void \{[\s\S]*?\n\}/)?.[0] ?? "";
+    const revealRow = revealSource.match(/function revealRow\(row: HTMLElement\): void \{[\s\S]*?\n  \}/)?.[0] ?? "";
     assert.match(revealRow, /if \(list && sidebarRowFullyVisible\(row\.getBoundingClientRect\(\), list\.getBoundingClientRect\(\)\)\) return;/);
     assert.match(revealRow, /row\.scrollIntoView\(\{ block: list \? "center" : "nearest", inline: "nearest", behavior: "instant" \}\)/);
   });
@@ -43,18 +48,18 @@ describe("desktop sidebar active room reveal contract", () => {
   });
 
   it("opens the collapsed group that hides the row, and tries again when the room list arrives", () => {
-    const reveal = sidebarSource.match(/async function revealActiveEntry\(\)[\s\S]*?\n\}/)?.[0] ?? "";
+    const reveal = revealSource.match(/async function revealActiveEntry\(\)[\s\S]*?\n  \}/)?.[0] ?? "";
     assert.match(reveal, /if \(!row\) \{[\s\S]*?revealSearchResult\(entry\);[\s\S]*?await nextTick\(\);/);
-    assert.match(sidebarSource, /watch\(\(\) => props\.projectEntries, \(\) => \{\s*if \(pendingActiveReveal\) void revealActiveEntry\(\);/);
+    assert.match(revealSource, /watch\(\(\) => props\.projectEntries, \(\) => \{\s*if \(pendingActiveReveal\) void revealActiveEntry\(\);/);
   });
 
   it("keeps the open room in view while the room list arrives in steps, until the person touches the sidebar", () => {
-    assert.match(sidebarSource, /else if \(Date\.now\(\) < startupRevealUntil\) requestActiveEntryReveal\(props\.activeEntry\.id\);/);
-    assert.match(sidebarSource, /let startupRevealUntil = Date\.now\(\) \+ 15_000;/);
+    assert.match(revealSource, /else if \(Date\.now\(\) < startupRevealUntil\) requestActiveEntryReveal\(props\.activeEntry\.id\);/);
+    assert.match(revealSource, /let startupRevealUntil = Date\.now\(\) \+ 15_000;/);
     assert.match(sidebarSource, /@wheel\.passive="endStartupReveal"\s*@pointerdown="endStartupReveal"\s*@keydown="endStartupReveal"/);
   });
 
   it("reveals only rooms, not Inbox, Messages or Settings", () => {
-    assert.match(sidebarSource, /pendingActiveReveal = props\.activeEntry\.type === "room" && entryId \? entryId : null;/);
+    assert.match(revealSource, /pendingActiveReveal = props\.activeEntry\.type === "room" && entryId \? entryId : null;/);
   });
 });
