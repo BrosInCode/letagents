@@ -282,6 +282,48 @@ export function stageDaemonPipeAddon({ addon, destination, arch, seal }) {
   return stageSealedPiece({ from: addon, destination, arch, name: DAEMON_PIPE_ADDON_NAME, expected, sealFile: "shared/letagents-daemon-pipe.seal.json" });
 }
 
+/** Set to 1 by the release: native pieces the bundled MCP runtime refuses fail the build instead of printing a warning. */
+export const REQUIRE_BUNDLED_RUNTIME_SEALS_ENV = "LETAGENTS_DESKTOP_REQUIRE_BUNDLED_RUNTIME_SEALS";
+
+/**
+ * Check the staged native pieces against the bundled MCP runtime's own seals.
+ * The runtime is a published npm `letagents` with its own copy of shared/, and
+ * its code opens the daemon pipe and starts process trees through the pieces
+ * the app ships. A piece that only this checkout's seal names passes every
+ * check above, but the agents' runtime refuses it on the user's machine.
+ *
+ * Such a piece is an error when `required` (a release). Otherwise it is a
+ * warning: a new build is sealed here before an npm version can carry it. A
+ * seal that is missing, unreadable or empty is always an error.
+ */
+export async function assertBundledRuntimeSeals({
+  runtimeNodeModules, arch, helperSha256, addonSha256,
+  required = process.env[REQUIRE_BUNDLED_RUNTIME_SEALS_ENV] === "1", warn = console.log,
+}) {
+  const refused = [];
+  for (const [name, sha256, sealName, sealedSha256s] of [
+    [PROCESS_TREE_HELPER_NAME, helperSha256, "letagents-process-tree.seal.json", sealedProcessTreeHelperSha256s],
+    [DAEMON_PIPE_ADDON_NAME, addonSha256, "letagents-daemon-pipe.seal.json", sealedDaemonPipeAddonSha256s],
+  ]) {
+    const sealPath = join(runtimeNodeModules, "letagents", "shared", sealName);
+    let expected;
+    try {
+      expected = sealedSha256s(arch, JSON.parse(await readFile(sealPath, "utf8")));
+    } catch (error) {
+      throw new Error(`The bundled MCP runtime's seal of ${name} could not be read (${sealPath}): ${error?.message ?? error}`);
+    }
+    if (expected.length === 0) throw new Error(`The bundled MCP runtime's seal names no ${arch} build of ${name} (${sealPath}).`);
+    if (!expected.includes(sha256)) refused.push(`${name} (sha256 ${sha256}; its seal names ${expected.join(" or ")})`);
+  }
+  if (refused.length === 0) return { accepted: true };
+  const message = `The bundled MCP runtime would refuse ${refused.join(" and ")}, so agents could not use it on Windows. `
+    + "Publish a letagents npm version whose shared/*.seal.json name these builds, then move letagentsRuntime.mcpVersion in apps/desktop/package.json, "
+    + "the lockfile in apps/desktop/electron/runtime/letagents and the runtime digest to it.";
+  if (required) throw new Error(message);
+  warn(`::warning title=Bundled MCP runtime seals::${message} A release fails on this.`);
+  return { accepted: false };
+}
+
 /**
  * makensis from LETAGENTS_MAKENSIS, PATH, or NSIS's default install folders.
  * GitHub's windows-2022 image has NSIS 3.10 preinstalled at the first of these.
