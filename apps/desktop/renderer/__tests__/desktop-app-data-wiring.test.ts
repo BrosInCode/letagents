@@ -1242,6 +1242,29 @@ describe("desktop app data: unmount", () => {
     assert.deepEqual(desk.asked("artifacts"), ["main"], "no new read");
   });
 
+  it("reads no room again for a gap, from a timer that waits or one that would start later", async () => {
+    for (const unmount of ["while the timer waits", "during the read", "during the confirmation"]) {
+      const desk = createDesk();
+      await desk.follow("main");
+      desk.emit(gap("main", 1));
+      if (unmount === "during the read") desk.scope.stop();
+      await desk.answer("read", unmount === "during the read" ? refused("main", 503) : room("main"));
+      if (unmount === "during the confirmation") desk.scope.stop();
+      if (desk.waiting("repair").length) await desk.refuse("repair");
+      if (unmount === "while the timer waits") desk.scope.stop();
+      desk.forget();
+      await pass(60_000);
+      assert.deepEqual(desk.asked("read"), [], unmount);
+      // A late event of the stream reports a gap: its failed read starts no timer either.
+      desk.emit(gap("main", 2));
+      if (desk.waiting("read").length) await desk.refuse("read");
+      desk.forget();
+      await pass(60_000);
+      assert.deepEqual(desk.asked("read"), [], unmount);
+      desk.close();
+    }
+  });
+
   it("no longer keeps rooms from outside changes for a later paint", async () => {
     const desk = createDesk({ entry: focusEntry("focus") });
     void desk.state.refreshSelectedSnapshot();
