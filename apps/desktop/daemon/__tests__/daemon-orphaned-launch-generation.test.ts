@@ -94,9 +94,21 @@ async function world() {
           : (JSON.parse(String(row.terminal_json)) as { terminal_cause: string }).terminal_cause }));
     } finally { database.close(); }
   };
+  /** The start and the end of the first generation. */
+  const times = () => {
+    const database = new DatabaseSync(paths.manifestPath);
+    try {
+      const row = database.prepare("SELECT started_at,json_extract(terminal_json,'$.ended_at') AS ended_at FROM work_attempt_executions WHERE generation=1").get();
+      return [row?.started_at, row?.ended_at];
+    } finally { database.close(); }
+  };
+  const reopen = () => {
+    const database = new DatabaseSync(paths.manifestPath);
+    try { database.exec("UPDATE work_attempt_executions SET terminal_json=NULL"); } finally { database.close(); }
+  };
   /** What a daemon that was killed inside a launch leaves: an open generation, with or without its worker receipt. */
-  const leaveOpenGeneration = async (receipt: boolean) => {
-    const killed = new WorkDurabilityStore(paths.attemptsPath, paths.attemptsRoot, undefined, join(env.root, "worktrees"),
+  const leaveOpenGeneration = async (receipt: boolean, startedAt = new Date().toISOString()) => {
+    const killed = new WorkDurabilityStore(paths.attemptsPath, paths.attemptsRoot, () => startedAt, join(env.root, "worktrees"),
       undefined, undefined, undefined, TEST_SUPERVISOR);
     const open = await killed.startGeneration(attempt.work_attempt_id, "daemon-provider", 1);
     await killed.close();
@@ -109,7 +121,7 @@ async function world() {
         agent_key: `owner/${id}`, work_attempt_id: attempt.work_attempt_id, execution_generation_id: open.execution_generation_id, agent_session_id: "session" });
     } finally { database.close(); }
   };
-  return { boot, put, grant, desire, generations, leaveOpenGeneration, starts,
+  return { boot, put, grant, desire, generations, times, reopen, leaveOpenGeneration, starts,
     cleanup: async () => { for (const daemon of daemons) await daemon.stop().catch(() => undefined); await env.cleanup(); } };
 }
 
@@ -200,5 +212,52 @@ test("an open generation whose launch may have reached its provider stays open a
     await eventually(async () => (await internals.store.getEntry(id))?.last_error === BLOCKED, "Start does not get past it", 10_000);
     assert.equal(w.starts.count, 0);
     assert.deepEqual(w.generations(), [{ generation: 1, cause: null }]);
+  } finally { await w.cleanup(); }
+});
+
+const inOneHour = () => new Date(Date.now() + 3_600_000).toISOString();
+
+for (const repair of ["succeeds", "fails"] as const) {
+  test(`Stop finishes when the clock moved back and the repair ${repair}`, async () => {
+    const w = await world();
+    try {
+      const first = await w.boot();
+      await w.put({ observed_state: "recovering", condition: "coordination_blocked", last_error: BLOCKED });
+      await admitDaemonInboxForProviderTest(first.daemon, id, entry.room_id);
+      await first.daemon.stop();
+      const startedAt = inOneHour();
+      await w.leaveOpenGeneration(false, startedAt);
+
+      const { internals } = await w.boot();
+      if (repair === "fails") {
+        // Reopen what startup closed, and refuse every closing write from here on.
+        await eventually(async () => w.generations()[0]?.cause === "stopped", "startup repair", 10_000);
+        internals.durability.recordTerminal = async () => { throw new Error("closing write failed"); };
+        w.reopen();
+      }
+      await w.desire("stopped");
+      await eventually(async () => (await internals.store.getEntry(id))?.observed_state === "stopped", "stop", 10_000);
+      assert.equal((await internals.store.getEntry(id))?.last_error ?? null, null);
+      assert.equal(w.starts.count, 0);
+      if (repair === "fails") assert.deepEqual(w.generations(), [{ generation: 1, cause: null }]);
+      else assert.deepEqual(w.times(), [startedAt, startedAt], "it ends no earlier than it started");
+    } finally { await w.cleanup(); }
+  });
+}
+
+test("a launch whose read fails after the clock moved back closes its generation and reports the read's error", async () => {
+  const w = await world();
+  try {
+    const { daemon, internals } = await w.boot();
+    failLaunchAfterGeneration(internals, 0);
+    const startedAt = inOneHour();
+    const clock = internals.durability as unknown as { now: () => string };
+    clock.now = () => startedAt;
+    await w.put();
+    await admitDaemonInboxForProviderTest(daemon, id, entry.room_id);
+    await w.grant();
+    await eventually(async () => /scheduler failure/.test((await internals.store.getEntry(id))?.last_error ?? ""), "failed launch is reported", 10_000);
+    assert.equal((await internals.store.getEntry(id))?.last_error, "convergence scheduler failure: database is locked");
+    assert.deepEqual(w.times(), [startedAt, startedAt]);
   } finally { await w.cleanup(); }
 });

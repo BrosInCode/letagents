@@ -43,6 +43,7 @@ export class ReturnedProviderFence {
       { work_attempt_id: entry.work_attempt_id },
       open.execution_generation_id,
       open.generation,
+      open.started_at,
     );
   }
 
@@ -50,9 +51,12 @@ export class ReturnedProviderFence {
     attempt: Pick<TaskWorkAttempt, "work_attempt_id">,
     executionGenerationId: string,
     generation: number,
+    startedAt: string,
   ): Promise<void> {
+    const now = new Date().toISOString();
     const terminal = this.options.terminalPayload({
-      endedAt: new Date().toISOString(),
+      // The clock can move back after the start; an end before the start is refused.
+      endedAt: Date.parse(startedAt) > Date.parse(now) ? startedAt : now,
       exitCode: 0,
       signal: null,
       terminalCause: "stopped",

@@ -212,7 +212,12 @@ export class ProviderExecutionCoordinator {
       return { ensureDelivery };
     }
     try {
-      await closeUndispatched();
+      // A stop never waits for this repair: the next pass tries it again.
+      await closeUndispatched().catch((error: unknown) => {
+        console.warn("[provider_execution] unlaunched_generation_not_closed", JSON.stringify({
+          entryId, error: error instanceof Error ? error.message : String(error),
+        }));
+      });
       await this.stops.converge(entry, version);
       this.admissions.forget(entryId);
       // A stopped agent starts its next attempt at the shortest wait.
