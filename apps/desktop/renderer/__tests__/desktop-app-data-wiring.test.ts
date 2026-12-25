@@ -235,6 +235,14 @@ function showRooms(desk: Desk, rooms: DesktopAccountRoomEntry[]): void {
   desk.accountRooms.value = rooms.filter((entry) => !entry.archived);
 }
 
+/** Opens a focus room, so that a later refresh paints its kept copy. */
+async function openAndKeep(desk: Desk, snapshot: DesktopRoomSnapshot): Promise<void> {
+  void desk.state.refreshSelectedSnapshot();
+  await desk.answer("stream");
+  await desk.answer("read", snapshot);
+  desk.forget();
+}
+
 /** Answers for the reads of a full load that a test resolves by hand; any other read gets `{}`. */
 const loadAnswers: Record<string, unknown> = {
   read: room("main"), auth: signedIn("ana"), setup: { completed: true, targets: [] }, rooms: [],
@@ -1135,6 +1143,60 @@ describe("desktop app data: events that arrive while a room is read", () => {
     await settle();
     await finish();
     assert.equal(load.value, "done");
+  });
+
+  it("holds the events of a room that is open under another name than the server uses", async () => {
+    const known = (id: string, more: { messages?: string[]; tasks?: string[] } = {}) => {
+      const snapshot = room(id, more);
+      return { ...snapshot, room: { ...snapshot.room!, code: "CODE-1234", name: "Seven" } };
+    };
+    for (const [opened, server] of [["CODE-1234", "room_7"], ["Seven", "room_7"], ["room_7", "CODE-1234"]] as const) {
+      for (const read of ["gap", "connect"] as const) {
+        const desk = createDesk({ entry: focusEntry(opened), selected: known("room_7") });
+        if (read === "gap") {
+          await desk.follow(opened);
+          desk.emit(gap(opened, 1));
+        } else {
+          await openAndKeep(desk, known("room_7"));
+          void desk.state.refreshSelectedSnapshot(undefined, { fresh: true });
+          desk.emit(gap(opened, 1));
+          await desk.answer("stream");
+        }
+        desk.emit({ type: "message", roomIdentifier: server, message: message("msg_2"), live: true });
+        desk.emit(taskEvent(server, "task_2"));
+        assert.deepEqual(taskIds(desk.selectedSnapshot.value), [], "nothing shows before the read");
+        await desk.answer("read", known("room_7", { messages: ["msg_1"] }));
+        await desk.answer("repair");
+        assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_1", "msg_2"], `${opened}, ${read}`);
+        assert.deepEqual(taskIds(desk.selectedSnapshot.value), ["task_2"], `${opened}, ${read}`);
+        desk.close();
+      }
+    }
+  });
+
+  it("holds nothing of another room: not of the parent, nor of a room that is called as this one is titled", async () => {
+    // One event is one too many for this limit: a held one would cause one more read.
+    const desk = createDesk({ entry: focusEntry("focus"), streamBufferMaxEvents: 0 });
+    const focus = room("focus");
+    focus.room = { ...focus.room!, code: "FOCU-1234", name: "elsewhere", parentRoomId: "main" };
+    desk.selectedSnapshot.value = focus;
+    await desk.follow("focus");
+    desk.emit(gap("focus", 1));
+    for (const other of ["main", "elsewhere", "room_9"]) desk.emit(taskEvent(other, `task_${other}`));
+    await desk.answer("read", focus);
+    await desk.answer("repair");
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), []);
+    assert.deepEqual(desk.asked("read"), ["focus"]);
+
+    // The room on screen is not the one that is read: its events do not go into that read.
+    desk.selectedSnapshot.value = room("main");
+    desk.emit(gap("focus", 2));
+    desk.emit(taskEvent("main", "task_1"));
+    desk.selectedSnapshot.value = focus;
+    await desk.answer("read", focus);
+    await desk.answer("repair");
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), []);
+    assert.deepEqual(desk.asked("read"), ["focus", "focus"]);
   });
 
   it("applies held events in their order, over the read", async () => {

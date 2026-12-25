@@ -6,6 +6,7 @@ import {
   messageReferencesMissingThreadContext,
   removeSnapshotLiveActivitySession,
   removeSnapshotReasoningSession,
+  snapshotHasRoomId,
   snapshotMatchesRoom,
   upsertSnapshotGitHubEvent,
   upsertSnapshotLiveActivitySession,
@@ -50,9 +51,13 @@ export function createStreamEvents(
       activityUnread.receive(normalizeRoomIdentifier(identifier) || "", [event.event.id]);
     }
     if (held.room && event.type !== "open") {
-      if (held.holdsRoom(event.roomIdentifier)) {
-        held.bufferStreamEvent(event);
-      }
+      // The room may be open under another name (its code) than the server
+      // uses in its events. The room on screen knows both names.
+      const shown = options.selectedSnapshot.value;
+      if (
+        held.holdsRoom(event.roomIdentifier)
+        || (snapshotMatchesRoom(shown, held.room) && snapshotHasRoomId(shown, event.roomIdentifier))
+      ) held.bufferStreamEvent(event);
       return;
     }
 
