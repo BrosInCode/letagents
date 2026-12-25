@@ -517,7 +517,6 @@ import {
   X,
 } from "@lucide/vue";
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from "vue";
-import { normalizeRoomIdentifier } from "../../../domain/sidebar-rooms";
 import { isMacPlatform } from "../../../domain/room-switcher-shortcut";
 import { desktopUpdateSidebarPresentation } from "../../../domain/desktop-update-status";
 import {
@@ -537,6 +536,7 @@ import { useSidebarRoomSelection } from "../../../composables/useSidebarRoomSele
 import { useSidebarRoomReorder } from "../../../composables/useSidebarRoomReorder";
 import { useSidebarContextMenus } from "../../../composables/useSidebarContextMenus";
 import { useSidebarRoomReveal } from "../../../composables/useSidebarRoomReveal";
+import { useSidebarFocusRoomDraftRow } from "../../../composables/useSidebarFocusRoomDraftRow";
 import {
   canOpenRoomSwitcher,
   getRoomSwitcherAriaKeyShortcuts,
@@ -550,12 +550,7 @@ import SidebarRoomSwitcher from "./SidebarRoomSwitcher.vue";
 import SidebarChildRoom from "./SidebarChildRoom.vue";
 import { SidebarRoomOrderList } from "./SidebarRoomOrderList";
 import SidebarFocusRoomDraft from "./SidebarFocusRoomDraft.vue";
-import {
-  useSidebarFocusRoomDraft,
-  type SidebarFocusRoomCreated,
-  type SidebarFocusRoomDraft as SidebarFocusRoomDraftState,
-} from "../../../composables/useSidebarFocusRoomDraft";
-import { useDesktopActionToasts } from "../../../composables/useDesktopActionToasts";
+import type { SidebarFocusRoomCreated } from "../../../composables/useSidebarFocusRoomDraft";
 import SidebarRoomActivity from "./SidebarRoomActivity.vue";
 import SidebarActiveRoomDock from "./SidebarActiveRoomDock.vue";
 import { useSidebarActiveRoomDock } from "../../../composables/useSidebarActiveRoomDock";
@@ -569,7 +564,6 @@ import SidebarSelectionFooter from "./SidebarSelectionFooter.vue";
 import SidebarUpdateRow from "./SidebarUpdateRow.vue";
 import "../whats-new/whats-new.css";
 import type { ProjectGroup, SidebarEntry, SystemEntry, RoomEntry } from "../types";
-import { desktopIpc } from "../../../ipc/index.js";
 import type { DesktopAuthStatus, DesktopUpdateStatus } from "../../../../../electron/ipc-types";
 
 const props = defineProps<{
@@ -721,6 +715,10 @@ onBeforeUnmount(() => {
   cancelPendingSwitcherFocus?.();
 });
 
+const { sidebarRow, endStartupReveal } = useSidebarRoomReveal(props, { sidebarElement, roomSectionsElement, revealSearchResult });
+const { focusRoomDraft, focusRoomDraftFor, startFocusRoomDraft, escapeFocusRoomDraft } = useSidebarFocusRoomDraftRow(props, emit, {
+  sidebarElement, sidebarRow, revealSearchResult,
+});
 const {
   expandedProjectRoomLists, visibleProjectChildRooms, projectRowLayout,
   hasProjectRoomOverflow, projectRoomListExpanded, toggleProjectRoomOverflow, projectRoomOverflowLabel,
@@ -778,90 +776,6 @@ function projectChildRooms(project: ProjectGroup | null | undefined): RoomEntry[
 
 function projectChildListId(projectId: string): string {
   return `sidebar-project-children-${encodeURIComponent(projectId)}`;
-}
-
-const { sidebarRow, endStartupReveal } = useSidebarRoomReveal(props, { sidebarElement, roomSectionsElement, revealSearchResult });
-
-// "New focus room" opens a name field as the main room's first child row.
-const { pushActionToast } = useDesktopActionToasts();
-const focusRoomDraft = useSidebarFocusRoomDraft({
-  create: (parentRoomIdentifier, name) => desktopIpc.room.createAdHocFocusRoom(parentRoomIdentifier, name),
-  onCreated: (created) => emit("focus-room-created", created),
-  onLostFailure: (name, detail) => pushActionToast(`Focus room “${name}” was not created. ${detail}`, "error"),
-  reducedMotion: () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
-});
-
-function startFocusRoomDraft(entry: RoomEntry, projectId: string | null): void {
-  if (!projectId || !entry.roomIdentifier || props.selectionActive) return;
-  revealSearchResult(entry);
-  focusRoomDraft.start(projectId, entry);
-}
-
-function projectListsRoom(project: ProjectGroup, roomIdentifier: string): boolean {
-  const identifier = normalizeRoomIdentifier(roomIdentifier);
-  return projectChildRooms(project).some((room) => normalizeRoomIdentifier(room.roomIdentifier) === identifier);
-}
-
-/** The project's name field, until the room list holds the room it made. */
-function focusRoomDraftFor(project: ProjectGroup): SidebarFocusRoomDraftState | null {
-  const draft = focusRoomDraft.draft.value;
-  if (!draft || draft.projectId !== project.id) return null;
-  return draft.createdRoomIdentifier && projectListsRoom(project, draft.createdRoomIdentifier) ? null : draft;
-}
-
-watch(() => {
-  const draft = focusRoomDraft.draft.value;
-  if (!draft) return null;
-  const project = props.projectEntries.find((candidate) => candidate.id === draft.projectId);
-  if (!project) return "gone";
-  return draft.createdRoomIdentifier && projectListsRoom(project, draft.createdRoomIdentifier) ? "listed" : null;
-}, (state) => {
-  if (state === "listed") finishListedFocusRoomDraft();
-  else if (state === "gone") focusRoomDraft.discard();
-});
-watch(() => props.authStatus?.authenticated, (authenticated) => {
-  if (!authenticated) focusRoomDraft.discard();
-});
-
-// The real row takes the field's place. If the field still had the caret, the
-// new room's row takes it, so keyboard and screen reader users land on the room.
-function finishListedFocusRoomDraft(): void {
-  const draft = focusRoomDraft.draft.value;
-  const field = sidebarElement.value?.querySelector('[data-testid="sidebar-focus-room-draft"]');
-  const fieldHadFocus = Boolean(field && document.activeElement && field.contains(document.activeElement));
-  focusRoomDraft.finish();
-  const identifier = draft?.createdRoomIdentifier;
-  if (!fieldHadFocus || !identifier) return;
-  void nextTick(() => {
-    const project = props.projectEntries.find((candidate) => candidate.id === draft.projectId);
-    const normalized = normalizeRoomIdentifier(identifier);
-    const room = project && projectChildRooms(project).find((candidate) => normalizeRoomIdentifier(candidate.roomIdentifier) === normalized);
-    if (room) sidebarRow(room.id)?.focus({ preventScroll: true });
-  });
-}
-
-// The field went another way (the room list never brought the room, the room
-// left the sidebar) while it had the caret: its main room's row takes it, so
-// focus does not fall to the page. Paths that already moved focus are left alone.
-watch(() => focusRoomDraft.draft.value, (next, previous) => {
-  if (!previous || next) return;
-  const field = sidebarElement.value?.querySelector('[data-testid="sidebar-focus-room-draft"]');
-  if (!field || !document.activeElement || !field.contains(document.activeElement)) return;
-  const parentId = previous.parent.id;
-  void nextTick(() => {
-    // A main room with no other rooms closes its child list with a short leave
-    // animation, so the old field can still hold focus here: that counts as free.
-    const active = document.activeElement;
-    if (active && active !== document.body && !field.contains(active)) return;
-    sidebarRow(parentId)?.focus({ preventScroll: true });
-  });
-});
-
-// Escape: the field closes and its main room's row takes focus back. The field
-// may already be gone (reduced motion), so the row comes from cancel itself.
-function escapeFocusRoomDraft(): void {
-  const parent = focusRoomDraft.cancel();
-  if (parent) sidebarRow(parent.id)?.focus({ preventScroll: true });
 }
 
 function isSelectableRoom(entry: RoomEntry): boolean {

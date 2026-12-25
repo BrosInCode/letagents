@@ -277,6 +277,7 @@ describe("sidebar focus room draft rendering contract", () => {
   const sidebar = source("components/desktop/sidebar/DesktopSidebar.vue");
   const orderList = source("components/desktop/sidebar/SidebarRoomOrderList.ts");
   const contextMenus = source("composables/useSidebarContextMenus.ts");
+  const draftRow = source("composables/useSidebarFocusRoomDraftRow.ts");
   const row = source("components/desktop/sidebar/SidebarFocusRoomDraft.vue");
 
   it("puts the name field first in both the pinned and the room lists, and opens a group that has no rooms yet", () => {
@@ -287,11 +288,11 @@ describe("sidebar focus room draft rendering contract", () => {
   it("swaps the field for the real row in one render, with no frame where both show", () => {
     assert.match(orderList, /dataset\?\.instantLeave\s*\?\s*done\(\)/);
     assert.match(sidebar, /data-instant-leave="true"/);
-    assert.match(sidebar, /draft\.createdRoomIdentifier && projectListsRoom\(project, draft\.createdRoomIdentifier\) \? null : draft/);
+    assert.match(draftRow, /draft\.createdRoomIdentifier && projectListsRoom\(project, draft\.createdRoomIdentifier\) \? null : draft/);
   });
 
   it("makes the room through the existing focus room call and reports it to the app", () => {
-    assert.match(sidebar, /desktopIpc\.room\.createAdHocFocusRoom\(parentRoomIdentifier, name\)/);
+    assert.match(draftRow, /desktopIpc\.room\.createAdHocFocusRoom\(parentRoomIdentifier, name\)/);
     assert.match(contextMenus, /"new-focus-room": \(\) => startFocusRoomDraft\(menu\.entry, menu\.projectId\)/);
     assert.match(source("App.vue"), /@focus-room-created="handleSidebarFocusRoomCreated"/);
   });
@@ -302,20 +303,20 @@ describe("sidebar focus room draft rendering contract", () => {
     assert.match(row, /sidebarFocusRoomDraftKeyAction\(event, props\.draft\.status\)/);
     assert.match(row, /role="alert"/);
     assert.equal(sidebar.match(/@escape="escapeFocusRoomDraft"/g)?.length, 2);
-    assert.match(sidebar, /const parent = focusRoomDraft\.cancel\(\);\s*if \(parent\) sidebarRow\(parent\.id\)/);
+    assert.match(draftRow, /const parent = focusRoomDraft\.cancel\(\);\s*if \(parent\) sidebarRow\(parent\.id\)/);
   });
 
   it("gives focus to the main room's row when the field goes another way while it has the caret", () => {
-    assert.match(sidebar, /watch\(\(\) => focusRoomDraft\.draft\.value, \(next, previous\) => \{\s*if \(!previous \|\| next\) return;/);
+    assert.match(draftRow, /watch\(\(\) => focusRoomDraft\.draft\.value, \(next, previous\) => \{\s*if \(!previous \|\| next\) return;/);
     // Focus still inside the leaving field (a child list closing around it) counts as free.
-    assert.match(sidebar, /if \(active && active !== document\.body && !field\.contains\(active\)\) return;\s*sidebarRow\(parentId\)/);
-    assert.match(sidebar, /onLostFailure: \(name, detail\) => pushActionToast\(`Focus room “\$\{name\}” was not created\. \$\{detail\}`, "error"\)/);
+    assert.match(draftRow, /if \(active && active !== document\.body && !field\.contains\(active\)\) return;\s*sidebarRow\(parentId\)/);
+    assert.match(draftRow, /onLostFailure: \(name, detail\) => pushActionToast\(`Focus room “\$\{name\}” was not created\. \$\{detail\}`, "error"\)/);
   });
 
   it("puts the caret back on a second New focus room and moves focus to the new room's row after the swap", () => {
     assert.match(row, /watch\(\(\) => props\.draft\.focusRequest, \(\) => void nextTick\(focusInput\)\)/);
-    assert.match(sidebar, /if \(state === "listed"\) finishListedFocusRoomDraft\(\)/);
-    assert.match(sidebar, /if \(room\) sidebarRow\(room\.id\)\?\.focus\(\{ preventScroll: true \}\)/);
+    assert.match(draftRow, /if \(state === "listed"\) finishListedFocusRoomDraft\(\)/);
+    assert.match(draftRow, /if \(room\) sidebarRow\(room\.id\)\?\.focus\(\{ preventScroll: true \}\)/);
   });
 
   it("keeps an empty field open when the person only switches to another app", () => {
