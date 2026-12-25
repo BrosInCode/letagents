@@ -141,6 +141,9 @@ export async function openDesktopRoomStream(
     // long-poll so messages keep flowing via `after={lastMessageId}` while the
     // SSE reader reconnects on its existing exponential backoff.
     clearCatchUpRetry(stream);
+    // The wait for a handshake ends with its connection too: the next one has its own.
+    if (stream.handshakeTimer) clearTimeout(stream.handshakeTimer);
+    stream.handshakeTimer = null;
     startFallbackPoll(stream);
     // A failed SSE transport cannot provide room_sync. Unblock the initial
     // snapshot only after the durable long-poll fallback has been started.

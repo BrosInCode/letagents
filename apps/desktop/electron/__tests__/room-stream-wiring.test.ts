@@ -42,9 +42,13 @@ const clock = {
 const realTimers = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now };
 
 const emitted: DesktopRoomStreamEvent[] = [];
+/** Called for each event as it leaves main. */
+let onEmit: ((event: DesktopRoomStreamEvent) => void) | null = null;
 mock.module("../main/window.js", { namedExports: {
   emitToMainWindow: (channel: string, payload: unknown) => {
-    if (channel === "desktop:room:stream-event") emitted.push(payload as DesktopRoomStreamEvent);
+    if (channel !== "desktop:room:stream-event") return;
+    emitted.push(payload as DesktopRoomStreamEvent);
+    onEmit?.(payload as DesktopRoomStreamEvent);
   },
   getMainWindow: () => null,
   hasOpenWindows: () => false,
@@ -106,6 +110,7 @@ const {
   emitPersistedLocalRoomArtifactUpdate,
   setExecutionDelegationInvalidationHandler,
 } = await import("../main/room-stream.js");
+const { startRoomStreamGapRepair } = await import("../main/room-stream/gap-repair.js");
 const { subscribeRoomStreamPointers } = await import("../main/room-stream-pointers.js");
 const roomInfo = await import("../main/rooms/room-info.js");
 
@@ -208,6 +213,7 @@ async function connect(room: string, after: string | null = null, sync: Record<s
 
 test.beforeEach(() => {
   emitted.length = 0;
+  onEmit = null;
   requests.length = 0;
   clock.timers.clear();
   auth.token = null;
@@ -281,6 +287,11 @@ test("a stop releases every timer and request in each state of the stream", asyn
       assert.deepEqual(clock.pending(), [20_000, 30_000]);
       assert.deepEqual(held(), ["long-poll", "catch-up"], "the handshake repairs the messages that the catch-up did not");
     },
+    "waiting between two reads of an empty room": async (room) => {
+      void startDesktopRoomStream(room); await settle(); await newest("stream").json({}, 500);
+      await newest("latest").page([]);
+      assert.deepEqual(clock.pending(), [1_000, 1_500, 4_000, 30_000]);
+    },
     "waiting after a failed poll": async (room) => {
       void startDesktopRoomStream(room, "msg_1"); await settle(); await newest("stream").json({}, 500);
       await newest("long-poll").json({}, 500);
@@ -313,6 +324,19 @@ test("a stop that names another room leaves the stream alone", async () => {
   assert.equal(getActiveRoomIdentifier(), "kept-room");
   await sse.message("msg_1");
   assert.deepEqual(messageIds(), ["msg_1"]);
+});
+
+test("a frame that was read as the room closed reaches neither the renderer nor the cursor", async () => {
+  const sse = await connect("closing-room", null, { event_cursor: "c1" });
+  acknowledge("closing-room");
+  // The frame is on its way to the reader, and the room closes before the reader goes on.
+  const frame = sse.message("msg_late", "c_late");
+  await stopDesktopRoomStream();
+  await frame;
+  assert.deepEqual(messageIds(), []);
+  void startDesktopRoomStream("closing-room");
+  await settle();
+  assert.equal(newest("stream").headers.get("Last-Event-ID"), "c1");
 });
 
 test("a start for the open room moves its message cursor and opens no second connection", async () => {
@@ -485,6 +509,26 @@ test("a room without messages polls its latest page every 1.5 s until one comes"
   assert.equal(newest("long-poll").after, "msg_1");
 });
 
+test("a poll that was stopped during its 1.5 s wait never runs beside the next one", async () => {
+  void startDesktopRoomStream("empty-flapping-room");
+  await settle();
+  await newest("stream").json({}, 500);
+  await newest("latest").page([]);
+  // The stream comes back during that wait, brings the first message, and drops again before the wait ends.
+  await clock.advance(1_000);
+  const sse = await newest("stream").sse();
+  await sse.sync();
+  await sse.message("msg_1");
+  await sse.drop();
+  await clock.advance(500);
+  assert.deepEqual(held().filter((kind) => kind === "long-poll"), ["long-poll"], "one poll");
+  for (const poll of sent("long-poll")) await poll.page(["msg_2"]);
+  assert.deepEqual(messageIds(), ["msg_1", "msg_2"], "each message comes once");
+  await stopDesktopRoomStream();
+  await settle();
+  assert.deepEqual(held(), [], "no poll outlives the room");
+});
+
 test("a drop during the catch-up keeps that catch-up: the next connection waits for the same one", async () => {
   void startDesktopRoomStream("shared-catch-up", "msg_1");
   await settle();
@@ -575,6 +619,22 @@ test("a long catch-up sends the renderer its first pass, then one window", async
   assert.deepEqual(messageIds().slice(-2), ["msg_5", "msg_6"]);
 });
 
+test("the window that ends a long catch-up is sent once: the next catch-up sends its messages again", async () => {
+  void startDesktopRoomStream("after-window-room", "msg_0");
+  await settle();
+  const sse = await newest("stream").sse();
+  for (let page = 1; page <= 5; page += 1) await newest("catch-up").page([`msg_${page}`], page < 5);
+  await newest("latest").page(["msg_5"]);
+  assert.equal(types().at(-1), "message_window");
+  await sse.drop();
+  await clock.advance(1_000);
+  await newest("stream").sse();
+  await newest("catch-up").page(["msg_6"]);
+  assert.equal(sent("latest").length, 1, "no second window");
+  assert.equal(types().at(-1), "message_batch");
+  assert.equal(messageIds().at(-1), "msg_6");
+});
+
 // --- Gaps and cursors -----------------------------------------------------
 
 test("a gap's cursor is kept only when its messages and its room read are both done, in either order", async (t) => {
@@ -630,6 +690,39 @@ test("a newer gap replaces the one before it: the old answer closes nothing", as
   assert.equal(newest("stream").headers.get("Last-Event-ID"), "c1");
 });
 
+test("a catch-up that ends as a newer gap opens closes only its own gap", async () => {
+  // Between the end of a catch-up and the answer to those who wait for it lie
+  // a few microtasks. A newer gap can open in each of them.
+  let unanswered = 0;
+  for (let turns = 0; turns < 24; turns += 1) {
+    const room = `gap-at-turn-${turns}`;
+    const sse = await connect(room, "msg_1", { event_cursor: "c1" });
+    acknowledge(room);
+    await sse.sync({ gap: true, event_cursor: "c2" });
+    onEmit = (event) => {
+      if (event.type !== "message_batch") return;
+      onEmit = null;
+      void (async () => {
+        for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+        startRoomStreamGapRepair(room, { supersede: true });
+      })();
+    };
+    await newest("catch-up").page(["msg_2"]);
+    // At one turn the newer gap still joins the run that is ending, and sends no
+    // request of its own. Every other turn after the end leaves one unanswered.
+    if (held().includes("catch-up")) {
+      unanswered += 1;
+      acknowledge(room);
+      await sse.drop();
+      await clock.advance(1_000);
+      assert.equal(newest("stream").headers.get("Last-Event-ID"), "c1", `turn ${turns}: the newer gap still waits for its messages`);
+    }
+    await stopDesktopRoomStream();
+    await settle();
+  }
+  assert.ok(unanswered > 0, "some gap opened after the catch-up ended");
+});
+
 test("a damaged frame during an owed repair asks for its messages again, not for a second room read", async () => {
   const sse = await connect("damaged-room", "msg_1", { event_cursor: "c1" });
   assert.deepEqual(repairTokens(), [1]);
@@ -643,6 +736,65 @@ test("a damaged frame during an owed repair asks for its messages again, not for
   await sse.drop();
   await clock.advance(1_000);
   assert.equal(newest("stream").headers.get("Last-Event-ID"), "c1", "the damaged frames moved no cursor");
+});
+
+test("a refused join during an owed repair asks for no messages: only the room read is owed", async () => {
+  await connect("owed-room", "msg_1", { event_cursor: "c1" });
+  assert.deepEqual(repairTokens(), [1]);
+  await clock.advance(30_000);
+  await newest("join").json({ error: "gone" }, 404);
+  assert.deepEqual(repairTokens(), [1], "the room read that is owed shows why the room is closed");
+  assert.equal(sent("catch-up").length, 1, "the catch-up of the connect was enough");
+  assert.deepEqual(held(), [], "and no poll starts");
+});
+
+test("a gap that the server reports is repaired by the renderer, also in a room opened by its code", async (t) => {
+  // Loaded by address: the renderer has its own TypeScript project.
+  const { useDesktopAppData } = await import(new URL("../../renderer/src/composables/useDesktopAppData.ts", import.meta.url).href);
+  const { ref, computed } = await import("vue");
+  for (const [name, opened] of [["by its own id", "room_7"], ["by its code", "CODE-1234"]] as const) await t.test(name, async () => {
+    const reads: string[] = [];
+    const snapshot = {
+      roomIdentifier: "room_7", access: { status: "ready" }, room: { identifier: "room_7", code: "CODE-1234", name: "Seven" },
+      messages: [], tasks: [], focusRooms: [], participants: [], presence: [], reasoningSessions: [], recentActivity: [], roomArtifacts: [],
+    };
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { letagentsDesktop: { room: {
+      getSnapshot: async (room: string) => { reads.push(room); return snapshot; },
+      repairStreamDelivery: async (room: string, repair: { token: number }) => acknowledgeDesktopRoomStreamGapRepair(room, repair),
+    } } } });
+    try {
+      const renderer = useDesktopAppData({
+        ...Object.fromEntries(["appInfo", "authStatus", "diagnostics", "mcpInstallState", "repoStatus", "rootRoomSnapshot", "selectedRootRoomIdentifier"]
+          .map((key) => [key, ref(null)])),
+        ...Object.fromEntries(["accountRooms", "recentRootRooms", "selectedMcpTargetIds", "settingsAccountRooms", "workers"].map((key) => [key, ref([])])),
+        activeEntry: ref({ type: "room", kind: "parent", id: "room:parent:room_7", roomIdentifier: opened }),
+        currentParentRoom: computed(() => null),
+        loading: ref(false), sessionGeneration: ref(0), selectedSnapshot: ref(snapshot),
+        reconcileActiveEntry: () => undefined, rememberRootRoomSnapshot: () => undefined, scheduleLiveMetadataRefresh: () => undefined,
+        resolveSelectedRoomIdentifier: () => opened,
+        syncRoomStream: (room: string | null) => room ? startDesktopRoomStream(room) : stopDesktopRoomStream(),
+      });
+      onEmit = renderer.handleRoomStreamEvent;
+      void renderer.syncSelectedRoomStream(opened);
+      await settle();
+      const sse = await newest("stream").sse();
+      await sse.sync({ room_id: "room_7", event_cursor: "c1" });
+      assert.deepEqual(reads, [opened], "the start of the connection asks for one read");
+      emitted.length = 0;
+      await sse.sync({ room_id: "room_7", gap: true, event_cursor: "c2" });
+      assert.deepEqual(reads, [opened, opened], "the gap asks for one more");
+      assert.ok(emitted.some((event) => event.type === "open" && event.roomIdentifier === "room_7"), "pins, reactions and receipts are kept under the canonical id");
+      await sse.drop();
+      await clock.advance(1_000);
+      assert.equal(newest("stream").headers.get("Last-Event-ID"), "c2", "the repair closed");
+      await renderer.syncSelectedRoomStream(null);
+    } finally {
+      onEmit = null;
+      if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+      else delete (globalThis as { window?: unknown }).window;
+    }
+  });
 });
 
 test("frames that outgrow the queue, by number or by size, become one gap", async (t) => {
@@ -662,6 +814,31 @@ test("frames that outgrow the queue, by number or by size, become one gap", asyn
     acknowledge(room);
     await sse.frame("task_remove", { task_id: "after" }, "c_after");
     assert.equal(types().at(-1), "task_remove", "frames are handled again");
+    await stopDesktopRoomStream();
+  });
+});
+
+test("a queue that overflows keeps the room's canonical id, so later pointers are not damaged frames", async (t) => {
+  for (const [name, count, size] of [["number", 257, 0], ["size", 3, 400_000]] as const) await t.test(name, async () => {
+    const code = `CODE-${name}`;
+    void startDesktopRoomStream(code, "msg_1");
+    await settle();
+    const sse = await newest("stream").sse();
+    await sse.sync({ room_id: "room_canonical", event_cursor: "c1" });
+    for (let index = 0; index < count; index += 1) await sse.frame("task_remove", { task_id: `t${index}`, filler: "x".repeat(size) });
+    emitted.length = 0;
+    await newest("catch-up").page([]);
+    const gap = emitted.find((event): event is OpenEvent => event.type === "open");
+    assert.equal(gap?.roomIdentifier, code, "the renderer knows this room by the id it opened");
+    await newest("catch-up").page([]);
+    acknowledge(code);
+    const repairs = repairTokens().length;
+    await sse.frame("resource_invalidation_v1", { room_id: "room_canonical", resource: "message_pins" }, "c_pin");
+    assert.equal(types().at(-1), "resource_invalidation");
+    assert.equal(repairTokens().length, repairs, "no room read for a sound pointer");
+    await sse.drop();
+    await clock.advance(1_000);
+    assert.equal(newest("stream").headers.get("Last-Event-ID"), "c_pin");
     await stopDesktopRoomStream();
   });
 });
@@ -687,6 +864,20 @@ test("a connection without a handshake is reported once, and its late handshake 
   assert.deepEqual(types(), ["open", "open:gap", "open:gap"], "the ready limit and the handshake limit");
   await sse.sync({ event_cursor: "c1" });
   assert.deepEqual(types().slice(3), ["open:gap:verified", "open:verified"]);
+});
+
+test("a connection that dropped before its handshake reports no gap later", async () => {
+  const first = await connect("dropped-early", "msg_1", { event_cursor: "c1" });
+  await first.drop();
+  await clock.advance(1_000);
+  const second = await newest("stream").sse();
+  await newest("catch-up").page([]);
+  await second.drop();
+  emitted.length = 0;
+  await clock.advance(1_000);
+  assert.equal(held().includes("stream"), true, "the third connection waits for its answer");
+  await clock.advance(10_000);
+  assert.deepEqual(types(), [], "the handshake limit ended with its connection");
 });
 
 // --- Refusals -------------------------------------------------------------
