@@ -7,6 +7,7 @@ import {
   activeRoomStream,
   getActiveRoomIdentifier,
   isCurrentRoomStream,
+  markRoomStreamReady,
   replaceActiveRoomStream,
   stopActiveRoomStream,
 } from "./room-stream/active-stream.js";
@@ -60,8 +61,7 @@ export async function startDesktopRoomStream(
   startingStream.readyTimer = setTimeout(() => {
     startingStream.readyTimer = null;
     if (!isCurrentRoomStream(startingStream) || !startingStream.resolveReady) return;
-    startingStream.resolveReady();
-    startingStream.resolveReady = null;
+    markRoomStreamReady(startingStream);
     emitRoomStreamEvent({
       type: "open",
       roomIdentifier: startingStream.roomIdentifier,
@@ -75,8 +75,7 @@ export async function startDesktopRoomStream(
       type: "open",
       roomIdentifier: trimmedRoomIdentifier,
     });
-    startingStream.resolveReady?.();
-    startingStream.resolveReady = null;
+    markRoomStreamReady(startingStream);
     return;
   }
   let storage;
@@ -98,8 +97,7 @@ export async function startDesktopRoomStream(
       startingStream,
       startingStream.localRoomIdentifier,
     );
-    startingStream.resolveReady?.();
-    startingStream.resolveReady = null;
+    markRoomStreamReady(startingStream);
     return;
   }
   // Cloud rooms start with SSE only. The long-poll is now a fallback that

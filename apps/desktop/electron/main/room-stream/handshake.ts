@@ -2,7 +2,7 @@
  * The start of a connection: the server's `room_sync` says where the stream
  * continues, lets the first room read go, and shows whether events were missed.
  */
-import { activeRoomStream, isCurrentRoomStream, type RoomStream } from "./active-stream.js";
+import { activeRoomStream, isCurrentRoomStream, markRoomStreamReady, type RoomStream } from "./active-stream.js";
 import { emitRoomStreamEvent } from "./events.js";
 import { startRoomStreamGapRepair } from "./gap-repair.js";
 import { repairDurableMessagesAfterBrokerGap } from "./message-catch-up.js";
@@ -39,8 +39,7 @@ export function beginRoomStreamHandshake(stream: RoomStream, continuesFromOwnCur
       gap: true,
       verified: false,
     });
-    stream.resolveReady?.();
-    stream.resolveReady = null;
+    markRoomStreamReady(stream);
   }, roomSyncHandshakeTimeoutMs);
 }
 
@@ -113,8 +112,7 @@ export function handleRoomSyncFrame(
     activeRoomStream.handshakeReceived = true;
     if (activeRoomStream.handshakeTimer) clearTimeout(activeRoomStream.handshakeTimer);
     activeRoomStream.handshakeTimer = null;
-    activeRoomStream.resolveReady?.();
-    activeRoomStream.resolveReady = null;
+    markRoomStreamReady(activeRoomStream);
     if (activeRoomStream.readyTimer) clearTimeout(activeRoomStream.readyTimer);
     activeRoomStream.readyTimer = null;
   }

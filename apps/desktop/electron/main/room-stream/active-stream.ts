@@ -8,50 +8,47 @@ import {
   type ManagedMessageDeliveryTracker,
 } from "../room-stream-dedupe.js";
 
+/** Each group names the module that writes it. A stop ends all of them, in `stopActiveRoomStream`. */
 export interface RoomStream {
+  // This module.
   roomIdentifier: string;
-  canonicalRoomIdentifier: string | null;
   abortController: AbortController;
+  stopped: boolean;
+  /** Settles when the first room read may start. See `markRoomStreamReady`. */
+  readyPromise: Promise<void>;
+  resolveReady: (() => void) | null;
+
+  // startDesktopRoomStream. The handshake also ends the timer.
+  localRoomIdentifier: string | null;
+  readyTimer: NodeJS.Timeout | null;
+
+  // Every path that carries messages: the live frames, the message requests, the local poll and a new start.
+  lastMessageId: string | null;
+
+  // event-cursors.ts, and gap-repair.ts when a frame was lost.
+  lastEventCursor: string | null;
+
+  // connection.ts
   reconnectTimer: NodeJS.Timeout | null;
-  pollAbortController: AbortController | null;
   retryMs: number;
   /** The wait the server asked for (Retry-After) before the next connect, or 0. */
   retryLaterMs: number;
-  lastMessageId: string | null;
-  lastEventCursor: string | null;
-  localRoomIdentifier: string | null;
-  localUiMessageTracker: ManagedMessageDeliveryTracker;
-  messageRepairRequestedGeneration: number;
-  messageRepairCompletedGeneration: number;
-  messageRepairPromise: Promise<void> | null;
-  // Large catch-up suppresses intermediate renderer pages and finishes with
-  // one authoritative latest window. Keep this durable for the stream
-  // generation so a failed final window cannot be forgotten after the
-  // stream cursor has already advanced.
-  rendererWindowRefreshNeeded: boolean;
-  gapRepairGeneration: number;
-  pendingGapRepair: {
-    token: number;
-    cursorPresent: boolean;
-    cursor: string | null;
-    messagesRepaired: boolean;
-    snapshotRepaired: boolean;
-  } | null;
-  stopped: boolean;
-  // Cloud rooms deliver live messages over SSE. The HTTP long-poll is a
-  // *fallback* transport that only runs while SSE is disconnected; `pollActive`
-  // is the single flag that keeps that loop alive and lets the SSE-open path
-  // retire it. See `openDesktopRoomStream` for the full lifecycle.
-  pollActive: boolean;
-  // One-shot timer that re-runs a failed SSE-open catch-up while SSE is healthy
-  // but the fallback poll is still up, so a single failed catch-up cannot pin
-  // the duplicated-transport state for the rest of the room session.
-  catchUpRetryTimer: NodeJS.Timeout | null;
+
+  // handshake.ts
+  canonicalRoomIdentifier: string | null;
   handshakeTimer: NodeJS.Timeout | null;
   handshakeReceived: boolean;
-  readyPromise: Promise<void>;
-  resolveReady: (() => void) | null;
-  readyTimer: NodeJS.Timeout | null;
+  /** Whether a connection of this stream delivered its handshake before. */
+  syncedOnce: boolean;
+  /**
+   * A connection opened that could not continue from this stream's own event
+   * cursor, and no handshake has come since. See `repairUnprovenConnectionStart`.
+   */
+  connectGapPending: boolean;
+  /** The durable message catch-up of the current connection ended without an error. Set by connection.ts. */
+  connectCatchUpDone: boolean;
+
+  // deferred-frames.ts
   deferSseFrames: boolean;
   bufferedSseFrames: Array<{
     eventName: string;
@@ -61,17 +58,45 @@ export interface RoomStream {
   }>;
   bufferedSseFrameBytes: number;
   bufferedSseFrameOverflow: boolean;
+
+  // pending-gap-repair.ts
+  gapRepairGeneration: number;
+  pendingGapRepair: {
+    token: number;
+    cursorPresent: boolean;
+    cursor: string | null;
+    messagesRepaired: boolean;
+    snapshotRepaired: boolean;
+  } | null;
+
+  // message-catch-up.ts
+  messageRepairRequestedGeneration: number;
+  messageRepairCompletedGeneration: number;
+  messageRepairPromise: Promise<void> | null;
+  // Large catch-up suppresses intermediate renderer pages and finishes with
+  // one authoritative latest window. Keep this durable for the stream
+  // generation so a failed final window cannot be forgotten after the
+  // stream cursor has already advanced.
+  rendererWindowRefreshNeeded: boolean;
+  // One-shot timer that re-runs a failed SSE-open catch-up while SSE is healthy
+  // but the fallback poll is still up, so a single failed catch-up cannot pin
+  // the duplicated-transport state for the rest of the room session.
+  catchUpRetryTimer: NodeJS.Timeout | null;
+
+  // fallback-poll.ts
+  // Cloud rooms deliver live messages over SSE. The HTTP long-poll is a
+  // *fallback* transport that only runs while SSE is disconnected; `pollActive`
+  // is the single flag that keeps that loop alive and lets the SSE-open path
+  // retire it. See `openDesktopRoomStream` for the full lifecycle.
+  pollActive: boolean;
+  pollAbortController: AbortController | null;
+
+  // open-room-join.ts
   /** The next check of the open room's join (see `checkOpenRoomJoin`). */
   roomJoinTimer: NodeJS.Timeout | null;
-  /** Whether a connection of this stream delivered its handshake before. */
-  syncedOnce: boolean;
-  /**
-   * A connection opened that could not continue from this stream's own event
-   * cursor, and no handshake has come since. See `repairUnprovenConnectionStart`.
-   */
-  connectGapPending: boolean;
-  /** The durable message catch-up of the current connection ended without an error. */
-  connectCatchUpDone: boolean;
+
+  // local-room.ts
+  localUiMessageTracker: ManagedMessageDeliveryTracker;
 }
 
 export let activeRoomStream: RoomStream | null = null;
@@ -133,6 +158,12 @@ export function replaceActiveRoomStream(
   return activeRoomStream;
 }
 
+/** Lets every caller of `startDesktopRoomStream` go on. A later call does nothing. */
+export function markRoomStreamReady(stream: RoomStream): void {
+  stream.resolveReady?.();
+  stream.resolveReady = null;
+}
+
 export function stopActiveRoomStream(roomIdentifier?: string | null): void {
   if (!activeRoomStream) return;
   if (
@@ -142,8 +173,7 @@ export function stopActiveRoomStream(roomIdentifier?: string | null): void {
     return;
 
   activeRoomStream.stopped = true;
-  activeRoomStream.resolveReady?.();
-  activeRoomStream.resolveReady = null;
+  markRoomStreamReady(activeRoomStream);
   if (activeRoomStream.readyTimer) {
     clearTimeout(activeRoomStream.readyTimer);
     activeRoomStream.readyTimer = null;

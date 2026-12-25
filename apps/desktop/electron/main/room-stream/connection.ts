@@ -9,7 +9,7 @@ import {
   RoomStreamAccessRefusedError,
   RoomStreamRetryLaterError,
 } from "./access-refusal.js";
-import { clearCatchUpRetry, isCurrentRoomStream, type RoomStream } from "./active-stream.js";
+import { clearCatchUpRetry, isCurrentRoomStream, markRoomStreamReady, type RoomStream } from "./active-stream.js";
 import { deferSseFrames, finishDeferredSseFrames } from "./deferred-frames.js";
 import { emitRoomStreamEvent } from "./events.js";
 import { startFallbackPoll, stopFallbackPoll } from "./fallback-poll.js";
@@ -153,8 +153,7 @@ export async function openDesktopRoomStream(
         verified: false,
       });
     }
-    stream.resolveReady?.();
-    stream.resolveReady = null;
+    markRoomStreamReady(stream);
     const retryMs = roomStreamReconnectDelayMs(stream.retryMs, stream.retryLaterMs);
     stream.retryLaterMs = 0;
     stream.retryMs = Math.min(stream.retryMs * 2, 30_000);
