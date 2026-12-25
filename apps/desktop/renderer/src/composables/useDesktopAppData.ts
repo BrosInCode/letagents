@@ -11,8 +11,6 @@ import type { RoomEntry } from "../components/desktop/types";
 import { reuseUnchanged } from "../domain/reuse-unchanged";
 import {
   appendSnapshotMessage,
-  completeRoomSnapshot,
-  mergeRoomSnapshotMessages,
   messageReferencesMissingThreadContext,
   roomSnapshotsMatch,
   snapshotCoversRoomCopy,
@@ -36,6 +34,7 @@ import { createArtifactRefresh } from "./desktop-app-data/artifact-refresh";
 import { createDeliveryRepairs } from "./desktop-app-data/delivery-repairs";
 import { createStreamEvents } from "./desktop-app-data/stream-events";
 import { createStreamBarrier } from "./desktop-app-data/stream-barrier";
+import { createStreamReconciliation } from "./desktop-app-data/stream-reconciliation";
 
 export function useDesktopAppData(options: DesktopAppDataOptions) {
   watch([
@@ -45,7 +44,9 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   ], ([account, apiUrl, generation]) => {
     activityUnread.setScope(account ? JSON.stringify([apiUrl, account, generation]) : null);
   }, { immediate: true, flush: "sync" });
-  const { getRoomSnapshot, withSnapshotTimeout } = createSnapshotReads(options);
+
+  const reads = createSnapshotReads(options);
+  const { getRoomSnapshot, withSnapshotTimeout } = reads;
   const {
     loadRootRoomContext, recoverRootRoomSnapshot, rootPathForRoomIdentifier, selectedRootPath,
   } = createRootRoomContext(options, { getRoomSnapshot });
@@ -64,35 +65,44 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   const { refreshSelectedRoomArtifacts } = createArtifactRefresh(
     options, stream, held, (snapshot) => setSelectedSnapshot(snapshot),
   );
+  const store = createSelectedSnapshotStore(options);
   const {
     cachedSelectedSnapshots, clearSelectedSnapshotCache, dropCachedPaint, mergeFreshSelectedSnapshot,
     paintCachedSelectedSnapshot, rememberFreshSelectedSnapshot, setSelectedSnapshot, showsCachedPaint,
-  } = createSelectedSnapshotStore(options);
-  const {
-    dropQueuedFullRead, fullReadIsQueued, gapReadOptions, noteFullReadOnScreen, queueFullRead, roomReadUnderCurrentStream,
-  } = createFullReads(options, stream, { showsCachedPaint });
+  } = store;
+  const fullReads = createFullReads(options, stream, { showsCachedPaint });
+  const { fullReadIsQueued, noteFullReadOnScreen, roomReadUnderCurrentStream } = fullReads;
 
+  const repairs = createDeliveryRepairs(options, stream, (roomIdentifier) => scheduleRoomStreamReconciliation(roomIdentifier));
   const {
     acknowledgeStreamGapRepairFromSnapshot, clearPendingDeliveryRepairs, pendingRepairTokenFor,
-    schedulePendingDeliveryRepair, setPendingDeliveryRepair,
-  } = createDeliveryRepairs(options, stream, (roomIdentifier) => scheduleRoomStreamReconciliation(roomIdentifier));
+    setPendingDeliveryRepair,
+  } = repairs;
 
-  const { handleRoomStreamEvent, upsertSelectedTask } = createStreamEvents(options, stream, held, {
+  const events = createStreamEvents(options, stream, held, {
     setPendingDeliveryRepair,
     setSelectedSnapshot,
     refreshSelectedRoomArtifacts,
     reconcile: (roomIdentifier) => scheduleRoomStreamReconciliation(roomIdentifier),
   });
+  const { handleRoomStreamEvent, upsertSelectedTask } = events;
 
-  const {
-    beginRoomSnapshotBarrier, finishRoomSnapshotBarrier, queueRepairReadIfGapChanged,
-    queueSkippedRecoveryAfterFailedRead, syncSelectedRoomStream,
-  } = createStreamBarrier(options, stream, held, {
+  const barrier = createStreamBarrier(options, stream, held, {
     clearPendingDeliveryRepairs,
     pendingRepairTokenFor,
     fullReadIsQueued,
     handleRoomStreamEvent,
     reconcile: (roomIdentifier) => scheduleRoomStreamReconciliation(roomIdentifier),
+  });
+  const {
+    beginRoomSnapshotBarrier, finishRoomSnapshotBarrier, queueRepairReadIfGapChanged,
+    queueSkippedRecoveryAfterFailedRead, syncSelectedRoomStream,
+  } = barrier;
+
+  const {
+    readSelectedRoomThroughStream, reconcileRoomStreamSnapshot, scheduleRoomStreamReconciliation,
+  } = createStreamReconciliation(options, stream, held, {
+    barrier, events, fullReads, reads, repairs, store, refreshAccountRooms: () => refreshAccountRooms(),
   });
 
   function invalidateSession(): void {
@@ -315,32 +325,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     return mergeFreshSelectedSnapshot(root);
   }
 
-  /**
-   * A full read of the selected room for the explicit refresh (a board
-   * action, a tab that asks for fresh data, a missing thread). It goes
-   * through the stream's read barrier: the events that arrive while the read
-   * runs are held back and applied over it. Read on its own, the room went on
-   * screen without them, and the last event of a task or of a reasoning
-   * session stayed lost until the next read.
-   *
-   * False when no stream of this room runs: nothing can race the read then,
-   * and the caller reads on its own.
-   */
-  async function readSelectedRoomThroughStream(roomIdentifier: string): Promise<boolean> {
-    const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    if (!roomKey || !stream.isRoom(roomKey)) return false;
-    if (!snapshotMatchesRoom(options.selectedSnapshot.value, roomIdentifier)) return false;
-    if (held.room) {
-      if (!held.holdsRoom(roomKey)) return false;
-      // A read of this room holds the events back now, and it began before
-      // this request: one full read follows it.
-      queueFullRead(roomKey);
-      return true;
-    }
-    await reconcileRoomStreamSnapshot(roomIdentifier, false, true).catch(() => undefined);
-    return true;
-  }
-
   async function refreshSelectedSnapshotNow(
     baseRootSnapshot: DesktopRoomSnapshot | null,
     rootRead = false,
@@ -486,108 +470,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     clearCachedPaint();
     setSelectedSnapshot(createOptimisticSelectedSnapshot(entry, roomIdentifier, baseRootSnapshot), { cache: false });
     selectedSnapshotLoading.value = true;
-  }
-
-  async function reconcileRoomStreamSnapshot(
-    roomIdentifier: string,
-    replaceMessages = false,
-    fullRead = false,
-  ): Promise<void> {
-    const generation = held.hold(roomIdentifier);
-    const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    const deliveryRepairToken = pendingRepairTokenFor(roomKey);
-    const streamToken = stream.token;
-    // A full read that waited for an earlier read is this read: it begins now.
-    const refresh = fullRead || fullReadIsQueued(roomKey);
-    if (refresh) dropQueuedFullRead();
-    try {
-      // Content deletion replaces the room's messages and keeps the full read; so does an explicit refresh.
-      const read = await getRoomSnapshot(
-        roomIdentifier,
-        replaceMessages || refresh ? undefined : gapReadOptions(roomIdentifier),
-      );
-      if (
-        generation !== held.generation
-        || !roomKey
-        || !stream.isRoom(roomKey)
-      ) return;
-      // The sections a stream-fed read left out stay as the room shows them
-      // now, including what a metadata read changed while this read ran.
-      const snapshot = completeRoomSnapshot(options.selectedSnapshot.value, read);
-      // The room on screen could not give them (it changed under the read): read the whole room.
-      if (snapshot.unloadedSources?.length) options.scheduleLiveMetadataRefresh(0);
-      if (["ROOM_DELETED", "ROOM_NOT_FOUND"].includes(snapshot.access.code ?? "")) {
-        cachedSelectedSnapshots.noteFreshAccess(snapshot, [roomIdentifier]);
-        dropCachedPaint();
-        setSelectedSnapshot(snapshot);
-        if (snapshotMatchesRoom(options.rootRoomSnapshot.value, roomIdentifier)) options.rootRoomSnapshot.value = snapshot;
-        await syncSelectedRoomStream(null);
-        void refreshAccountRooms().catch(() => undefined);
-        return;
-      }
-      await acknowledgeStreamGapRepairFromSnapshot(
-        roomIdentifier,
-        snapshot,
-        deliveryRepairToken,
-      );
-      if (
-        generation !== held.generation
-        || !stream.isRoom(roomKey)
-      ) return;
-      cachedSelectedSnapshots.noteFreshAccess(snapshot, [roomIdentifier]);
-      const authoritativeMessages = (replaceMessages || deliveryRepairToken !== null) && snapshot.access.status === "ready"
-        && (!snapshot.sourceStates || snapshot.sourceStates.messages?.status === "ready");
-      if (authoritativeMessages) dropCachedPaint();
-      setSelectedSnapshot(authoritativeMessages ? snapshot : mergeFreshSelectedSnapshot(snapshot), { activitySnapshot: true });
-      rememberFreshSelectedSnapshot(snapshot, [roomIdentifier]);
-      // Only a read that asked for every source counts: `read`, not the completed `snapshot`.
-      noteFullReadOnScreen(read, streamToken);
-      // An explicit refresh also renews the kept copy of the room, as it always did.
-      if (refresh && options.rootRoomSnapshot.value && roomSnapshotsMatch(options.rootRoomSnapshot.value, snapshot)) {
-        options.rootRoomSnapshot.value = mergeRoomSnapshotMessages(options.rootRoomSnapshot.value, snapshot);
-      }
-      const { pending, overflowed } = held.release();
-      for (const buffered of pending) handleRoomStreamEvent(buffered);
-      if (overflowed) scheduleRoomStreamReconciliation(roomIdentifier);
-      if (roomKey) {
-        stream.settleRecoveries(roomKey);
-      }
-    } finally {
-      if (generation === held.generation) {
-        const { pending, overflowed } = held.release();
-        for (const buffered of pending) handleRoomStreamEvent(buffered);
-        if (
-          stream.isRoom(roomKey)
-          && (overflowed || fullReadIsQueued(roomKey))
-        ) {
-          scheduleRoomStreamReconciliation(roomIdentifier);
-        }
-      }
-      // A repair token this read could not close: one that arrived while the
-      // read ran, or the read's own token when its answer did not get through.
-      // A read that began with no token (an explicit refresh) is no
-      // exception: the token it met is newer than the read.
-      if (
-        roomKey
-        && stream.isRoom(roomKey)
-      ) {
-        const pendingToken = pendingRepairTokenFor(roomKey);
-        if (pendingToken !== null) {
-          if (pendingToken !== deliveryRepairToken) {
-            // With no token of its own, a read that a newer read replaced leaves the token to that read.
-            if (deliveryRepairToken !== null || generation === held.generation) {
-              scheduleRoomStreamReconciliation(roomIdentifier);
-            }
-          } else {
-            schedulePendingDeliveryRepair(roomIdentifier, deliveryRepairToken);
-          }
-        }
-      }
-    }
-  }
-
-  function scheduleRoomStreamReconciliation(roomIdentifier: string): void {
-    void reconcileRoomStreamSnapshot(roomIdentifier).catch(() => undefined);
   }
 
   function scheduleSelectedSnapshotRefresh(): void {
