@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { providerAcquisitionIdentity, providerAcquisitionEvidence } from "../../../shared/provider-acquisition-evidence.mjs";
 
 import { supervisedProviderLabel } from "./cloud-http.js";
@@ -48,10 +47,10 @@ import {
   loadVersionedEntry,
 } from "./provider-execution/current-entry.js";
 import { DispatchReservations } from "./provider-execution/dispatch-reservations.js";
+import { LaunchAdmissions } from "./provider-execution/launch-admission.js";
 import { LaunchNotices } from "./provider-execution/launch-notices.js";
 import type {
   ConvergenceRequestKind,
-  ProviderExecutionConfiguration,
   ProviderExecutionCoordinatorOptions,
 } from "./provider-execution/ports.js";
 import { ProviderAttach } from "./provider-execution/provider-attach.js";
@@ -108,7 +107,6 @@ const UNPROVEN_PREDECESSOR_CAUSE = "the earlier provider process is not proven g
 export class ProviderExecutionCoordinator {
   private readonly convergenceRequests = new Map<string, Promise<void>>();
   private readonly pendingReminders = new Map<string, symbol>();
-  private readonly failedLaunchAdmissions = new Map<string, string>();
   private readonly recoveryTimers: RecoveryTimers;
   /** When the wait for an ended runtime's last turn runs out, per runtime. */
   private readonly retirementDeadlines = new WeakMap<ProviderActionHandle, number>();
@@ -116,12 +114,14 @@ export class ProviderExecutionCoordinator {
   private readonly workspaceRepositoryRetries = new Map<string, number>();
   private readonly conflictRetryAttempts = new Map<string, number>();
   private readonly dispatches: DispatchReservations;
+  private readonly admissions: LaunchAdmissions;
   private readonly notices: LaunchNotices;
   private readonly births: ProviderBirthJournal;
   private readonly returnedProviders: ReturnedProviderFence;
   private readonly attachments: ProviderAttach;
 
   constructor(private readonly options: ProviderExecutionCoordinatorOptions) {
+    this.admissions = new LaunchAdmissions(options);
     this.notices = new LaunchNotices(options);
     this.dispatches = new DispatchReservations(options);
     this.births = new ProviderBirthJournal(options, this.dispatches);
@@ -260,7 +260,7 @@ export class ProviderExecutionCoordinator {
   detachConvergence(): void {
     this.convergenceRequests.clear();
     this.pendingReminders.clear();
-    this.failedLaunchAdmissions.clear();
+    this.admissions.forgetAll();
     this.conflictRetryAttempts.clear();
   }
 
@@ -318,12 +318,12 @@ export class ProviderExecutionCoordinator {
       return { ensureDelivery };
     }
     // Owned lifecycle/terminal/timer work can retry even identical launch inputs.
-    if (kind === "owned") this.failedLaunchAdmissions.delete(entryId);
+    if (kind === "owned") this.admissions.forget(entryId);
     await this.options.settleRuntimeApprovals(entryId);
     if (await this.options.store.pendingRuntimeRecovery(entryId)) return { ensureDelivery };
     const loaded = await loadVersionedEntry(this.options, entryId);
     if (!loaded) {
-      this.failedLaunchAdmissions.delete(entryId);
+      this.admissions.forget(entryId);
       this.workspaceRepositoryRetries.delete(entryId);
       this.conflictRetryAttempts.delete(entryId);
       return { ensureDelivery };
@@ -354,7 +354,7 @@ export class ProviderExecutionCoordinator {
     }
     try {
       await this.convergeStopped(entry, version);
-      this.failedLaunchAdmissions.delete(entryId);
+      this.admissions.forget(entryId);
       // A stopped agent starts its next attempt at the shortest wait.
       this.workspaceRepositoryRetries.delete(entryId);
       return { ensureDelivery };
@@ -471,10 +471,10 @@ export class ProviderExecutionCoordinator {
       await this.convergeAttachedHandle(entry, version, handle, markEnsureDelivery);
       return;
     }
-    if (kind === "rehydration" && this.failedLaunchAdmissions.has(entry.id)) {
+    if (kind === "rehydration" && this.admissions.failedIdentity(entry.id) !== undefined) {
       const configuration = await this.options.store.getAgentConfiguration(entry.id);
-      const admission = configuration && await this.launchAdmission(entry, launchControlEpoch, configuration);
-      if (admission && admission === this.failedLaunchAdmissions.get(entry.id)) return;
+      const admission = configuration && await this.admissions.identity(entry, launchControlEpoch, configuration);
+      if (admission && admission === this.admissions.failedIdentity(entry.id)) return;
     }
     try {
       await this.launchProvider(entry, version, launchControlEpoch, markEnsureDelivery);
@@ -484,35 +484,6 @@ export class ProviderExecutionCoordinator {
     } finally {
       launchProgress.settle(entry.id);
     }
-  }
-
-  private async launchAdmission(
-    entry: DaemonManifestEntry,
-    controlEpoch: number,
-    configuration: ProviderExecutionConfiguration,
-    grant = this.options.host.currentGrant(entry),
-    credential = entry.provider === "open-model"
-      ? this.options.host.currentOpenModelCredential(entry.id, this.options.authority.currentDaemonGeneration()) : null,
-  ): Promise<string | null> {
-    if (!entry.work_attempt_id || !Number.isSafeInteger(configuration.config_revision)) return null;
-    const cursor = entry.delivery_mode === "daemon_inbox" ? await this.options.inbox.cursor(entry.id) : null;
-    if (entry.delivery_mode === "daemon_inbox"
-      && (!cursor || cursor.agent_id !== entry.id || cursor.room_id !== entry.room_id)) return null;
-    if (await this.options.host.requiresGrant(entry) && !grant) return null;
-    if (entry.provider === "open-model" && !credential) return null;
-    // Process-local admission identity, never a persisted/logged credential or
-    // a cache of healthy convergence. Failed-generation/projection progress and
-    // routine inbox advancement do not create new native launch authority.
-    const { supervisorGrant: _secret, ...grantIdentity } = grant ?? { supervisorGrant: null };
-    return createHash("sha256").update(JSON.stringify({
-      entryId: entry.id, roomId: entry.room_id, provider: entry.provider,
-      deliveryMode: entry.delivery_mode ?? "daemon_inbox", desiredState: entry.desired_state,
-      daemonGeneration: this.options.authority.currentDaemonGeneration(), controlEpoch,
-      configurationRevision: configuration.config_revision,
-      workAttemptId: entry.work_attempt_id, workspace: entry.workspace_path,
-      providerRef: entry.provider_ref, grant: grant ? grantIdentity : null,
-      credential, cursor: cursor ? { agentId: cursor.agent_id, roomId: cursor.room_id } : null,
-    })).digest("hex");
   }
 
   private async convergeAttachedHandle(
@@ -1139,7 +1110,7 @@ export class ProviderExecutionCoordinator {
       launchProgress.mark(entry.id, "slot_wait");
       // Capture consumed inputs before the final existing authority check. No
       // new await is inserted between that check and native dispatch.
-      const admission = await this.launchAdmission(initialEntry, launchControlEpoch, launchConfiguration,
+      const admission = await this.admissions.identity(initialEntry, launchControlEpoch, launchConfiguration,
         mintedAuthorization?.authority.grant ?? this.options.host.currentGrant(entry), openModelCredential);
       if (!await launchEntryIfCurrent(this.options, entry.id, launchControlEpoch) || this.options.authority.isDispatchPaused?.()) {
         if (!reusesActiveCursorExecution) {
@@ -1167,12 +1138,12 @@ export class ProviderExecutionCoordinator {
             launchTiming?.markProcessReturned();
             launchProgress.markProcessReturned(entry.id);
           } catch (error) {
-            if (admission) this.failedLaunchAdmissions.set(entry.id, admission);
+            if (admission) this.admissions.recordFailure(entry.id, admission);
             throw error;
           } finally {
             releaseLaunchSlot();
           }
-          this.failedLaunchAdmissions.delete(entry.id);
+          this.admissions.forget(entry.id);
           providerDispatched = true;
           if (handle.appliedConfigurationRevision !== launchSnapshot.configurationRevision
             // A process started with its owner's setup must say so: that is what later ends it when the owner turns it off.
