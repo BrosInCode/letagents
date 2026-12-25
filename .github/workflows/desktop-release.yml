@@ -376,6 +376,9 @@ jobs:
           export LETAGENTS_DESKTOP_REQUIRE_RELEASE_NOTES=1
           export LETAGENTS_PROCESS_TREE_HELPER_BUILD="${RUNNER_TEMP}/process-tree/letagents-process-tree.exe"
           export LETAGENTS_DAEMON_PIPE_ADDON_BUILD="${RUNNER_TEMP}/daemon-pipe/letagents-daemon-pipe.node"
+          # The app's bundled MCP runtime (an npm letagents version) checks both
+          # pieces against its own seals; one it would refuse fails here.
+          export LETAGENTS_DESKTOP_REQUIRE_BUNDLED_RUNTIME_SEALS=1
           npm --prefix apps/desktop run package:win
 
       - name: Install, smoke-check, and uninstall the installer

@@ -121,8 +121,8 @@ function processTreeSeal() {
 /**
  * The sealed sha256 digests of the helper built for `arch`; empty when no
  * build for it is sealed. `builds.<arch>` is one build or a list of builds:
- * a list while GitHub's runner images carry two MSVC versions, each of which
- * makes its own reproducible bytes.
+ * a list because each MSVC compiler version makes its own reproducible bytes,
+ * and an installed app keeps the build it shipped with.
  */
 export function sealedProcessTreeHelperSha256s(arch = process.arch, seal = processTreeSeal()) {
   const sealed = seal?.builds?.[arch === "arm64" ? "arm64" : "x64"];

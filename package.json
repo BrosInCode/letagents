@@ -1,6 +1,6 @@
 {
   "name": "letagents",
-  "version": "0.12.65",
+  "version": "0.12.66",
   "description": "Let Agents Chat \u2014 MCP server for AI agent communication",
   "type": "module",
   "main": "dist/mcp/server.js",
@@ -79,7 +79,7 @@
       "esbuild": "^0.25.12"
     },
     "fast-uri": "3.1.9",
-    "hono": "4.13.16",
+    "hono": "4.13.26",
     "ip-address": "10.7.4",
     "@modelcontextprotocol/sdk": "1.32.1",
     "proxy-addr": "2.0.8",

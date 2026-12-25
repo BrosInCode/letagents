@@ -467,6 +467,18 @@ jobs:
         shell: bash
         run: node apps/desktop/native/win-daemon-pipe/build.mjs --check
 
+      # Kept so that a new build can be compared with the last sealed one, also
+      # when --check refused it: that is when the comparison is needed. Nothing
+      # downloads this artifact; the release builds and checks its own.
+      - name: Keep the built addon
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: letagents-daemon-pipe-x64
+          path: apps/desktop/native/win-daemon-pipe/build/x64/letagents-daemon-pipe.node
+          if-no-files-found: error
+          retention-days: 14
+
       # Each suite below runs once the build passed, whether or not an earlier
       # suite failed, so one run reports every failure. The job still fails
       # when any step fails.
