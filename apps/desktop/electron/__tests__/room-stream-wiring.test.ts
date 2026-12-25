@@ -739,6 +739,20 @@ test("a connection without a handshake is reported once, and its late handshake 
   assert.deepEqual(types().slice(3), ["open:gap:verified", "open:verified"]);
 });
 
+test("a connection that dropped before its handshake reports no gap later", async () => {
+  const first = await connect("dropped-early", "msg_1", { event_cursor: "c1" });
+  await first.drop();
+  await clock.advance(1_000);
+  const second = await newest("stream").sse();
+  await newest("catch-up").page([]);
+  await second.drop();
+  emitted.length = 0;
+  await clock.advance(1_000);
+  assert.equal(held().includes("stream"), true, "the third connection waits for its answer");
+  await clock.advance(10_000);
+  assert.deepEqual(types(), [], "the handshake limit ended with its connection");
+});
+
 // --- Refusals -------------------------------------------------------------
 
 test("a refusal on any request ends the stream once and forgets the join", async (t) => {
