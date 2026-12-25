@@ -289,7 +289,9 @@ export class ProviderActionPortRouter implements ProviderActionPort {
     // runtime. The adapter answers for it from the durable reference, as it
     // does for a daemon that never held the handle.
     const installed = remembered?.runtime ? remembered.boundary.inspectIfHeld(remembered.runtime) : null;
-    if (remembered && installed && !this.exits.get(installed.ref.runtimeId)?.exited) {
+    // A runtime whose exit this router cannot watch has no record, so it is
+    // not known to be alive and the adapter answers for it too.
+    if (remembered && installed && this.exits.get(installed.ref.runtimeId)?.exited === false) {
       const handle = installed;
       if (
         handle.providerContinuationId !== ref.providerContinuationId
@@ -1067,7 +1069,11 @@ export class ProviderActionPortRouter implements ProviderActionPort {
         this.forgetEnded(boundary, runtime);
       });
     }
-    catch { /* An adapter that cannot report this exit keeps the handle attachable, as before. */ }
+    catch {
+      // Without a report of its exit the runtime is not known to be alive. The next attach asks the adapter, and
+      // watches again if the adapter still has it.
+      this.exits.delete(runtime.runtimeId);
+    }
   }
 
   private required(handle: ProviderActionHandle): Installed {
