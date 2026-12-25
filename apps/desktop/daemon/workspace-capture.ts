@@ -12,8 +12,8 @@ export class WorkspaceCapture {
   private closed = false;
   private worker: Worker | null = null;
   private pending = 0;
-  private stopWaiting!: () => void;
-  private readonly closing = new Promise<null>(resolve => { this.stopWaiting = () => resolve(null); });
+  /** Ends one open wait for a remote. Each wait removes its own entry, so that no answer is kept after it was used. */
+  private readonly openWaits = new Set<() => void>();
 
   begin(...args: Parameters<typeof captureWorkspaceTree>): ReturnType<typeof captureWorkspaceTree> {
     return this.run("begin", args);
@@ -30,7 +30,7 @@ export class WorkspaceCapture {
     const { pair, pending } = await this.run<Awaited<ReturnType<typeof captureSettledTurn>>>("settle", [workspace, startingRevision, baseline, identity, startingHead]);
     if (pair) return pair;
     try {
-      return await this.run<SettledWorkspacePair>("compare", [pending, await Promise.race([answer, this.closing]), workSince]);
+      return await this.run<SettledWorkspacePair>("compare", [pending, await this.answerOrClose(answer), workSince]);
     } catch (error) {
       // A comparison that never ran did not release the pinned files.
       await releaseWorkspaceTree(workspace, `${identity}:settled`);
@@ -39,9 +39,20 @@ export class WorkspaceCapture {
     }
   }
 
+  /** The answer, or null as soon as this closes. `answer` never rejects. */
+  private answerOrClose<T>(answer: Promise<T>): Promise<T | null> {
+    if (this.closed) return Promise.resolve(null);
+    return new Promise(resolve => {
+      const finish = (value: T | null) => { this.openWaits.delete(end); resolve(value); };
+      const end = () => finish(null);
+      this.openWaits.add(end);
+      void answer.then(finish);
+    });
+  }
+
   close(): void {
     this.closed = true;
-    this.stopWaiting();
+    for (const end of this.openWaits) end();
     // Let the bounded Git calls finish their cleanup. Terminating a thread in
     // the middle of a child process would abandon its scratch index and refs.
   }

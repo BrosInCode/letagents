@@ -92,6 +92,29 @@ test("queue expiry and close never abandon active Git cleanup or start a queued 
   assert.deepEqual(refs(f), [], "active refs are cleaned and neither queued job ever captures a tree");
 });
 
+test("a wait for a remote leaves nothing behind when it ends, by an answer or by close", { timeout: 60_000 }, async t => {
+  // What the capture holds for its open waits. An entry that stayed would keep that turn's answer in memory.
+  const open = (f: Fixture) => (f.capture as unknown as { openWaits: Set<unknown> }).openWaits.size;
+  const waiting = async (f: Fixture) => {
+    for (let count = 0; open(f) === 0; count++) {
+      assert.ok(count < 1_000, "the settled turn should wait for its answer");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(open(f), 1);
+  };
+  const answered = await fixture(t), closed = await fixture(t);
+  const first = await waitingTurn(answered, "answered");
+  await waiting(answered);
+  first.answer(null);
+  assert.equal((await first.settled).contribution.changes.state, "ready");
+  assert.equal(open(answered), 0);
+  const second = await waitingTurn(closed, "closed");
+  await waiting(closed);
+  closed.capture.close();
+  assert.equal(open(closed), 0);
+  await assert.rejects(second.settled, /unavailable/);
+});
+
 test("close ends the wait for a silent remote and releases what the turn had pinned", { timeout: 60_000 }, async t => {
   const f = await fixture(t);
   const turn = await waitingTurn(f, "waiting");
