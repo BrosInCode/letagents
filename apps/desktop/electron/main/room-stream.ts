@@ -5,7 +5,6 @@ import type {
   DesktopRentalActivityEvent,
   DesktopRoomDeliveryRepair,
   DesktopRoomMessage,
-  DesktopRoomStreamEvent,
   DesktopTaskSummary,
 } from "../ipc-types.js";
 import { mapApiActivityEvent } from "../rental/api-mapper.js";
@@ -37,8 +36,6 @@ import {
   onJoinedRoomInfoChange,
   roomInfoCacheKey,
 } from "./rooms/room-info.js";
-import { invalidateInFlightRoomReads } from "./rooms/in-flight-reads.js";
-import { emitToMainWindow } from "./window.js";
 import {
   activeRoomStream,
   clearCatchUpRetry,
@@ -53,8 +50,10 @@ import {
   rememberedRoomEventCursor,
   rememberRoomEventCursor,
 } from "./room-stream/event-cursors.js";
+import { emitRoomStreamEvent } from "./room-stream/events.js";
+import { isValidStreamRoomIdentifier, pointerRoomIds } from "./room-stream/room-ids.js";
 
-export { getActiveRoomIdentifier };
+export { emitRoomStreamEvent, getActiveRoomIdentifier };
 
 const MAX_NATIVE_SSE_FRAME_BYTES = 1024 * 1024;
 const MAX_DEFERRED_SSE_FRAMES = 256;
@@ -182,25 +181,6 @@ function refuseRoomStream(
     code: refusal.code,
     httpStatus: refusal.httpStatus,
   });
-}
-
-/** The ids a pointer from this stream may name its room by: the stream's own and the server's canonical one. */
-function pointerRoomIds(...roomIds: string[]): string[] {
-  const ids = new Set(roomIds);
-  const stream = activeRoomStream;
-  if (stream && (ids.has(stream.roomIdentifier) || (stream.canonicalRoomIdentifier && ids.has(stream.canonicalRoomIdentifier)))) {
-    ids.add(stream.roomIdentifier);
-    if (stream.canonicalRoomIdentifier) ids.add(stream.canonicalRoomIdentifier);
-  }
-  return [...ids];
-}
-
-export function emitRoomStreamEvent(event: DesktopRoomStreamEvent): void {
-  invalidateInFlightRoomReads(event);
-  emitToMainWindow("desktop:room:stream-event", event);
-  // Every way the stream may have missed events (a room_sync gap, a malformed
-  // or overflowing frame, a failed transport) ends here: room pages read again.
-  if (event.type === "open" && event.gap) publishRoomStreamPointer({ roomIds: pointerRoomIds(event.roomIdentifier), gap: true });
 }
 
 type ExecutionDelegationInvalidationHandler = (roomId: string) => void | Promise<void>;
@@ -770,14 +750,6 @@ function handleRoomStreamFrame(
     return;
   }
   stageOrApplyRoomEventCursor(roomIdentifier, eventCursor !== null, eventCursor);
-}
-
-function isValidStreamRoomIdentifier(value: unknown): value is string {
-  return typeof value === "string"
-    && value.length > 0
-    && value.length <= 512
-    && value.trim() === value
-    && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
 function queueOrHandleRoomStreamFrame(
