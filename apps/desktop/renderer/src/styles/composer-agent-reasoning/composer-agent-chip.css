@@ -227,6 +227,8 @@
   z-index: 20;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  /* Rows keep their height under a max-height, so the menu scrolls instead of squashing its list. */
+  grid-auto-rows: max-content;
   gap: 2px;
   width: 300px;
   padding: 5px;
@@ -237,8 +239,9 @@
   backdrop-filter: blur(24px) saturate(170%);
   box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.6), 0 16px 40px rgba(0, 0, 0, 0.5);
   transform-origin: 20px 100%;
-  /* The menu never scrolls; when space is short, only its list does (fitMenu). */
-  overflow: visible;
+  /* When space is short its list scrolls first; the menu scrolls only when that is not enough (fitMenu). */
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .desktop-composer-agent-menu[data-animate] {
@@ -702,5 +705,4 @@
 /* fitMenu() caps this list when the menu would run past the top of the window. */
 .desktop-composer-agent-group[data-fit] {
   overflow-y: auto;
-  overscroll-behavior: contain;
 }

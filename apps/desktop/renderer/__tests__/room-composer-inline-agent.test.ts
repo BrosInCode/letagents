@@ -689,6 +689,46 @@ test('number keys choose a model without closing the popover; Escape closes it',
   assert.deepEqual(events.at(-1), ['dismiss']);
 });
 
+test('in a short window the whole agent menu stays under the top edge, in views with and without a list', async t => {
+  const { vm } = setup(Chip, reactive({ chip: { providerId: 'claude-code', model: null, effort: '', access: 'read_only', fellBack: false }, providerName: 'Claude', readiness: { state: 'ready' }, models: [], efforts: [], accessStops: [], worksIn: '', worktrees: [], repoRootPath: null, openModelHost: null, launching: false, coachVisible: false, wantedAccessLabel: null }), t);
+  const px = (value: string) => value ? Number.parseFloat(value) : Infinity;
+  const mountMenu = (fixedHeight: number, listHeight: number | null, chipTop: number) => {
+    const list = listHeight === null ? null : { style: { maxHeight: '' }, get offsetHeight() { return Math.min(listHeight, px(this.style.maxHeight)); } };
+    const menu = { style: { maxHeight: '' }, contains: () => false, querySelector: () => list, querySelectorAll: () => [],
+      get offsetHeight() { return Math.min(fixedHeight + (list?.offsetHeight ?? 0), px(this.style.maxHeight)); } };
+    vm.menu.value = menu;
+    vm.root.value = { parentElement: null, contains: () => true, getBoundingClientRect: () => ({ top: chipTop }) };
+    vm.fitMenu();
+    return { menu, list };
+  };
+
+  // 249px above the chip, less the 6px offset and the 12px margin, leaves 231px.
+  const short = mountMenu(254, 358, 249);
+  assert.equal(short.list!.offsetHeight, 96, 'the list keeps about three rows');
+  assert.equal(short.menu.offsetHeight, 231, 'the menu takes the space there is and scrolls');
+  assert.equal(mountMenu(236, null, 249).menu.offsetHeight, 231, 'Open Model before setup has no list to shrink');
+
+  const medium = mountMenu(254, 358, 469);
+  assert.equal(medium.list!.offsetHeight, 197, 'only the list gives up height while that is enough');
+  assert.equal(medium.menu.offsetHeight, 451);
+
+  const tall = mountMenu(254, 358, 669);
+  assert.equal(tall.list!.style.maxHeight, '', 'a tall window shows the full list');
+  assert.equal(tall.menu.offsetHeight, 612);
+});
+
+test('keyboard focus scrolls to every control of the agent menu, not only to rows in its list', async t => {
+  const { vm } = setup(Chip, reactive({ chip: { providerId: 'claude-code', model: null, effort: '', access: 'read_only', fellBack: false }, providerName: 'Claude', readiness: { state: 'ready' }, models: [], efforts: [], accessStops: [], worksIn: '', worktrees: [], repoRootPath: null, openModelHost: null, launching: false, coachVisible: false, wantedAccessLabel: null }), t);
+  const scrolled: any[] = [];
+  const outsideList = { dataset: { item: 'where' }, focus() {}, closest: () => null, scrollIntoView: (options: unknown) => scrolled.push(options) };
+  vm.menu.value = { querySelectorAll: () => [outsideList] };
+  vm.handleMenuKey(key('End'));
+  assert.deepEqual(scrolled, [{ block: 'nearest' }]);
+
+  const css = readFileSync(new URL('../src/styles/composer-agent-reasoning/composer-agent-chip.css', import.meta.url), 'utf8');
+  assert.match(css, /\.desktop-composer-agent-menu \{[^}]*grid-auto-rows: max-content;[^}]*overflow-y: auto;/);
+});
+
 /* ---------- composer wiring ---------- */
 
 let sequence = 0;

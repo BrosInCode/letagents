@@ -388,16 +388,21 @@ function showMain(from: string): void {
 /**
  * The menu opens upward from the chip. When it is taller than the space above
  * (a short window, a long model list), the list scrolls instead of being cut off.
+ * The list keeps about three rows; past that the whole menu scrolls.
  */
 function fitMenu(): void {
   const element = menu.value;
   if (typeof element?.querySelector !== "function" || !root.value) return;
   const list = element.querySelector<HTMLElement>("[data-fit]");
-  if (!list) return;
-  list.style.maxHeight = "";
+  element.style.maxHeight = "";
+  if (list) list.style.maxHeight = "";
   const room = root.value.getBoundingClientRect().top - 6 - clipTop(root.value) - 12;
   const over = element.offsetHeight - room;
-  if (over > 0) list.style.maxHeight = `${Math.max(96, list.offsetHeight - over)}px`;
+  if (list && over > 0) list.style.maxHeight = `${Math.max(96, list.offsetHeight - over)}px`;
+  // Always set, so a note that appears later cannot push the top out either.
+  element.style.maxHeight = `${Math.max(0, room)}px`;
+  // Measuring put the scroll back to the top; keep the focused row in view.
+  if (typeof document !== "undefined" && element.contains?.(document.activeElement)) revealItem(document.activeElement);
 }
 
 /** The lowest top edge of the window or of an ancestor that clips its overflow. */
@@ -423,8 +428,12 @@ function checkedOrFirst(): HTMLElement | null {
 function focusItem(item: HTMLElement | null): void {
   if (!item || typeof document === "undefined" || document.activeElement === item) return;
   item.focus({ preventScroll: true });
-  // Only the fitted list scrolls; bring a row in it into view.
-  if (item.closest?.("[data-fit]")) item.scrollIntoView?.({ block: "nearest" });
+  revealItem(item);
+}
+
+/** The fitted list scrolls, and in a very short window the menu does too. */
+function revealItem(item: Element | null): void {
+  item?.scrollIntoView?.({ block: "nearest" });
 }
 
 // The pointer moves the one highlight; it never opens or closes anything.
