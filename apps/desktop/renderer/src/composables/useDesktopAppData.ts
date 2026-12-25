@@ -50,6 +50,7 @@ import {
 } from "../domain/sidebar-rooms";
 import { sessionIsCurrent, type DesktopAppDataOptions } from "./desktop-app-data/options";
 import { createOptimisticSelectedSnapshot } from "./desktop-app-data/optimistic-snapshot";
+import { createSnapshotReads } from "./desktop-app-data/snapshot-reads";
 
 // One snapshot is about 90-190 KB; 8 rooms stay under about 1.5 MB and cover
 // the set of rooms a person moves between in one session.
@@ -57,7 +58,6 @@ const selectedSnapshotCacheLimit = 8;
 // A snapshot read returns the newest 150 messages plus thread ancestors, and
 // live messages are appended to it. Keep only the newest page of a room.
 const selectedSnapshotCacheMaxMessages = 200;
-const defaultRoomSnapshotTimeoutMs = 15_000;
 /** How long a room that has arrived waits for its folder's Git status before it shows without it. */
 const repoStatusGraceMs = 1_500;
 
@@ -87,6 +87,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   ], ([account, apiUrl, generation]) => {
     activityUnread.setScope(account ? JSON.stringify([apiUrl, account, generation]) : null);
   }, { immediate: true, flush: "sync" });
+  const { getRoomSnapshot, withSnapshotTimeout } = createSnapshotReads(options);
   let selectedSnapshotRequestId = 0;
   const selectedSnapshotLoading = ref(false);
   const cachedSelectedSnapshots = new SelectedRoomSnapshotCache(
@@ -953,16 +954,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     }
   }
 
-  function getRoomSnapshot(
-    roomIdentifier: string | null,
-    snapshotOptions?: DesktopRoomSnapshotOptions,
-  ): Promise<DesktopRoomSnapshot> {
-    return withSnapshotTimeout(
-      snapshotOptions ? desktopIpc.room.getSnapshot(roomIdentifier, snapshotOptions) : desktopIpc.room.getSnapshot(roomIdentifier),
-      roomIdentifier || "workspace room",
-    );
-  }
-
   /**
    * What a read after a stream gap asks for. A gap can leave only the
    * stream-fed sections behind (messages, tasks, reasoning, live activity,
@@ -981,23 +972,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     if (cachedPaint && snapshotMatchesRoom(shown, cachedPaint.roomIdentifier)) return undefined;
     if (fullReadStreamToken !== activeStreamToken) return undefined;
     return { sources: "stream_fed" };
-  }
-
-  function withSnapshotTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
-    const timeoutMs = options.snapshotTimeoutMs ?? defaultRoomSnapshotTimeoutMs;
-    return new Promise<T>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error(`${label} snapshot timed out`)), timeoutMs);
-      promise.then(
-        (value) => {
-          clearTimeout(timeout);
-          resolve(value);
-        },
-        (error) => {
-          clearTimeout(timeout);
-          reject(error);
-        },
-      );
-    });
   }
 
   function publishOptimisticSelectedSnapshot(
