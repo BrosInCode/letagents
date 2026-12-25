@@ -1,12 +1,8 @@
 import { activityUnread } from '../../../../../shared/ui/activity/unread';
 import { isFolderDerivedLocalRoomId, SERVER_LIST_PENDING_MESSAGE } from "../../../../../shared/local-room-identity.mjs";
-import { computed, getCurrentScope, onScopeDispose, ref, toRaw, watch, type ComputedRef, type Ref } from "vue";
+import { computed, getCurrentScope, onScopeDispose, ref, toRaw, watch } from "vue";
 import type {
   DesktopAccountRoomEntry,
-  DesktopAppInfo,
-  DesktopAuthStatus,
-  DesktopMcpInstallState,
-  DesktopMcpInstallTargetId,
   DesktopRepoRoomSelection,
   DesktopRoomInfo,
   DesktopRoomMessage,
@@ -14,11 +10,9 @@ import type {
   DesktopRoomSnapshotOptions,
   DesktopRoomStreamEvent,
   DesktopTaskSummary,
-  DiagnosticsSnapshot,
   RepoStatus,
-  WorkerSnapshot,
 } from "../../../electron/ipc-types";
-import type { RoomEntry, SidebarEntry } from "../components/desktop/types";
+import type { RoomEntry } from "../components/desktop/types";
 import { reuseUnchanged } from "../domain/reuse-unchanged";
 import {
   ALL_SNAPSHOT_SOURCES,
@@ -54,49 +48,8 @@ import { desktopIpc } from "../ipc/index.js";
 import {
   normalizeRoomIdentifier,
   resolveAccountRoomAliasIdentifier,
-  type RecentRootRoom,
-  type RecentRootRoomKind,
 } from "../domain/sidebar-rooms";
-
-interface RememberRootRoomOptions {
-  aliasIdentifiers?: readonly (string | null | undefined)[];
-  displayName?: string | null;
-  kind?: RecentRootRoomKind | null;
-  rootPath?: string | null;
-  meta?: string | null;
-}
-
-interface DesktopAppDataOptions {
-  accountRooms: Ref<DesktopAccountRoomEntry[]>;
-  activeEntry: Ref<SidebarEntry>;
-  appInfo: Ref<DesktopAppInfo | null>;
-  authStatus: Ref<DesktopAuthStatus | null>;
-  currentParentRoom: ComputedRef<RoomEntry>;
-  diagnostics: Ref<DiagnosticsSnapshot | null>;
-  loading: Ref<boolean>;
-  mcpInstallState: Ref<DesktopMcpInstallState | null>;
-  reconcileActiveEntry: () => void;
-  rememberRootRoomSnapshot: (
-    snapshot: DesktopRoomSnapshot,
-    options?: RememberRootRoomOptions,
-  ) => void;
-  recentRootRooms: Ref<RecentRootRoom[]>;
-  repoStatus: Ref<RepoStatus | null>;
-  resolveSelectedRoomIdentifier: (baseRootSnapshot: DesktopRoomSnapshot | null) => string | null;
-  rootRoomSnapshot: Ref<DesktopRoomSnapshot | null>;
-  scheduleLiveMetadataRefresh: (delayMs?: number) => void;
-  sessionGeneration: Ref<number>;
-  selectedMcpTargetIds: Ref<DesktopMcpInstallTargetId[]>;
-  selectedRootRoomIdentifier: Ref<string | null>;
-  selectedSnapshot: Ref<DesktopRoomSnapshot | null>;
-  settingsAccountRooms: Ref<DesktopAccountRoomEntry[]>;
-  deliveryRepairRetryMs?: number;
-  streamBufferMaxBytes?: number;
-  streamBufferMaxEvents?: number;
-  snapshotTimeoutMs?: number;
-  syncRoomStream: (roomIdentifier: string | null, afterMessageId?: string | null) => Promise<void>;
-  workers: Ref<WorkerSnapshot[]>;
-}
+import { sessionIsCurrent, type DesktopAppDataOptions } from "./desktop-app-data/options";
 
 // One snapshot is about 90-190 KB; 8 rooms stay under about 1.5 MB and cover
 // the set of rooms a person moves between in one session.
@@ -224,10 +177,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     artifactRefreshDisposed = true;
     invalidateArtifactRefresh();
   });
-
-  function sessionIsCurrent(generation: number): boolean {
-    return generation === options.sessionGeneration.value;
-  }
 
   function invalidateSession(): void {
     options.sessionGeneration.value += 1;
@@ -376,14 +325,14 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       const preloadedRepoStatus = requestedRootRoomIdentifier
         ? null
         : await desktopIpc.repos.getStatus(requestedRootPath);
-      if (!sessionIsCurrent(sessionGeneration)) return;
+      if (!sessionIsCurrent(options, sessionGeneration)) return;
       const barrierRoomIdentifier = requestedRootRoomIdentifier || preloadedRepoStatus?.roomIdentifier || null;
       if (barrierRoomIdentifier) {
         rootBarrierToken = await beginRoomSnapshotBarrier(barrierRoomIdentifier);
       }
       const rootRepairToken = pendingRepairTokenFor(barrierRoomIdentifier);
       const rootStreamToken = rootBarrierToken === null ? null : activeStreamToken;
-      if (!sessionIsCurrent(sessionGeneration)) return;
+      if (!sessionIsCurrent(options, sessionGeneration)) return;
       const [
         nextAppInfo,
         loadedRootRoomContext,
@@ -407,14 +356,14 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
         // feeds the sidebar and the full list feeds Settings.
         desktopIpc.room.listAccountRooms?.({ includeArchived: true, limit: 100 }).catch(() => []),
       ]), "root room refresh");
-      if (!sessionIsCurrent(sessionGeneration)) return;
+      if (!sessionIsCurrent(options, sessionGeneration)) return;
       const nextAccountRooms = (nextSettingsAccountRooms || []).filter((room) => !room.archived);
       const nextRootRoomSnapshot = await recoverRootRoomSnapshot(
         requestedRootRoomIdentifier,
         loadedRootRoomContext.snapshot,
         nextAccountRooms || nextSettingsAccountRooms || [],
       );
-      if (!sessionIsCurrent(sessionGeneration)) return;
+      if (!sessionIsCurrent(options, sessionGeneration)) return;
       const rootReadMatchesBarrier = Boolean(barrierRoomIdentifier)
         && normalizeRoomIdentifier(nextRootRoomSnapshot.roomIdentifier) === normalizeRoomIdentifier(barrierRoomIdentifier);
       await acknowledgeStreamGapRepairFromSnapshot(
@@ -422,7 +371,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
         nextRootRoomSnapshot,
         rootReadMatchesBarrier ? rootRepairToken : null,
       );
-      if (!sessionIsCurrent(sessionGeneration)) return;
+      if (!sessionIsCurrent(options, sessionGeneration)) return;
       cachedSelectedSnapshots.noteFreshAccess(nextRootRoomSnapshot);
       const recoveredAlias = recoveredRootRoomAlias(requestedRootRoomIdentifier, nextRootRoomSnapshot);
       options.appInfo.value = nextAppInfo;
@@ -463,7 +412,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       }
       await selection;
       // The root read above is fresh; when it is the room shown, it may be kept.
-      if (sessionIsCurrent(sessionGeneration)) {
+      if (sessionIsCurrent(options, sessionGeneration)) {
         rememberFreshSelectedSnapshot(nextRootRoomSnapshot, [requestedRootRoomIdentifier]);
         noteFullReadOnScreen(nextRootRoomSnapshot, rootReadMatchesBarrier ? rootStreamToken : null);
       }
@@ -555,7 +504,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     const repoStatus = await settleWithin(statusRequest, pendingStatus ? 0 : repoStatusGraceMs);
     if (repoStatus === undefined) {
       void statusRequest.then((late) => {
-        if (!late || !sessionIsCurrent(generation)) return;
+        if (!late || !sessionIsCurrent(options, generation)) return;
         const rootRoom = normalizeRoomIdentifier(options.selectedRootRoomIdentifier.value);
         if (rootRoom && rootRoom === normalizeRoomIdentifier(snapshot.roomIdentifier)) options.repoStatus.value = late;
       });
@@ -578,7 +527,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     const sessionGeneration = options.sessionGeneration.value;
     const allAccountRooms =
       (await desktopIpc.room.listAccountRooms?.({ includeArchived: true, limit: 100 }).catch(() => [])) || [];
-    if (!sessionIsCurrent(sessionGeneration)) return;
+    if (!sessionIsCurrent(options, sessionGeneration)) return;
     // The two lists are separate arrays; their room objects are shared only
     // when unchanged. Never mutate a room entry in place.
     // An unchanged poll keeps the previous references, so the sidebar and
