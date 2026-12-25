@@ -561,7 +561,7 @@ import DesktopContextMenu, { type DesktopContextMenuItem } from "../controls/Des
 import RoomMutedIcon from "./RoomMutedIcon.vue";
 import { roomNotificationPreferences, roomNotificationState, roomNotificationsMuted } from "../../../composables/useRoomNotificationPreferences";
 import { roomNotificationMenuItems, roomNotificationMenuChange } from "../../../domain/room-notification-menu";
-import { sidebarProjectForEntry } from "../../../domain/sidebar-zen-mode";
+import { useSidebarProjectGroups } from "../../../composables/useSidebarProjectGroups";
 import {
   canOpenRoomSwitcher,
   getRoomSwitcherAriaKeyShortcuts,
@@ -685,38 +685,20 @@ const backgroundContextMenu = ref<{ x: number; y: number } | null>(null);
 const sidebarElement = ref<HTMLElement | null>(null);
 /** The scrolled list of pinned rooms and rooms. */
 const roomSectionsElement = ref<HTMLElement | null>(null);
-const zenMode = ref(false);
-const zenProjectId = ref<string | null>(null);
-const zenCollapsedProjects = ref<Record<string, boolean>>({});
 const switcherOpen = ref(false);
-const activeProject = computed(() => sidebarProjectForEntry(props.projectEntries, props.activeEntry.id));
-const zenProject = computed(() => activeProject.value
-  || props.projectEntries.find((project) => project.id === zenProjectId.value)
-  || null);
-const displayedProjects = computed(() => zenMode.value
-  ? zenProject.value ? [zenProject.value] : []
-  : props.projectEntries);
+const {
+  zenMode, activeProject, zenProject, displayedProjects, pinnedProjectEntries, roomProjectEntries,
+  projectIsCollapsed, toggleProject, toggleZenMode, allProjectsCollapsed, toggleAllProjects, revealSearchResult,
+} = useSidebarProjectGroups(props, emit, {
+  beforeZenToggle: () => {
+    cancelSidebarDrag();
+    closeRoomContextMenu();
+    closeBackgroundContextMenu();
+  },
+  onZenProjectGone: () => { switcherOpen.value = false; },
+});
 const switchShortcutLabel = getRoomSwitcherShortcutLabel();
 const switchAriaKeyShortcuts = getRoomSwitcherAriaKeyShortcuts();
-
-watch(activeProject, (project, previous) => {
-  if (!project || project.id === previous?.id) return;
-  zenProjectId.value = project.id;
-  if (zenMode.value) {
-    zenCollapsedProjects.value[project.id] = false;
-    if (props.selectionActive && !props.batchActionBusy) emit("cancel-selection");
-  }
-});
-watch(zenProject, (project) => {
-  if (zenMode.value && !project) {
-    zenMode.value = false;
-    switcherOpen.value = false;
-  }
-});
-
-function projectIsCollapsed(projectId: string): boolean {
-  return Boolean(zenMode.value ? zenCollapsedProjects.value[projectId] : props.collapsedProjects[projectId]);
-}
 
 /** Collapsed, the parent row totals the group; expanded, it shows only its own room. */
 function projectUnreadBadge(project: ProjectGroup): UnreadBadgeProps {
@@ -734,24 +716,6 @@ type UnreadBadgeProps = { count: number; mentionCount: number; markedUnread: boo
 
 function unreadBadgeProps(unread: SidebarUnreadTotal): UnreadBadgeProps {
   return { count: unread.count, mentionCount: unread.mentionCount, markedUnread: unread.markedUnread, label: describeSidebarUnreadTotal(unread) || undefined };
-}
-function toggleProject(projectId: string): void {
-  if (zenMode.value) zenCollapsedProjects.value[projectId] = !projectIsCollapsed(projectId);
-  else emit("toggle-project", projectId);
-}
-function toggleZenMode(): void {
-  if (props.batchActionBusy || props.selectionActive) return;
-  if (!zenMode.value && !activeProject.value) return;
-  cancelSidebarDrag();
-  closeRoomContextMenu();
-  closeBackgroundContextMenu();
-  zenMode.value = !zenMode.value;
-  if (zenMode.value) {
-    zenProjectId.value = activeProject.value!.id;
-    zenCollapsedProjects.value = {};
-  } else if (props.activeEntry.type === "room") {
-    revealSearchResult(props.activeEntry);
-  }
 }
 function openRoomSwitcher(): void {
   if (props.batchActionBusy) return;
@@ -834,8 +798,6 @@ const roomReorderEnabled = computed(() => isSidebarRoomReorderEnabled(
   Boolean(props.batchActionBusy),
 ));
 const parentReorderEnabled = computed(() => roomReorderEnabled.value && !zenMode.value);
-const pinnedProjectEntries = computed(() => zenMode.value ? [] : props.projectEntries.filter((project) => project.parent.pinned));
-const roomProjectEntries = computed(() => zenMode.value ? displayedProjects.value : props.projectEntries.filter((project) => !project.parent.pinned));
 const selectedEntryIdSet = computed(() => new Set(props.selectedEntryIds));
 const selectedEntries = computed(() => displayedProjects.value
   .flatMap((project) => [project.parent, ...projectChildRooms(project)])
@@ -942,12 +904,6 @@ const backgroundMenuIcons: Record<SidebarBackgroundMenuActionId, Component> = {
   "set-projects-collapsed": ChevronRight,
 };
 
-const allProjectsCollapsed = computed(() =>
-  displayedProjects.value.every((project) =>
-    !projectChildRooms(project).length || projectIsCollapsed(project.id)
-  )
-);
-
 const backgroundContextMenuItemGroups = computed<DesktopContextMenuItem[][]>(() =>
   buildSidebarBackgroundMenuItems({
     hasProjects: displayedProjects.value.some((project) => projectChildRooms(project).length > 0),
@@ -1038,9 +994,7 @@ function handleBackgroundContextMenuSelect(item: DesktopContextMenuItem): void {
     return;
   }
   if (item.id === "set-projects-collapsed") {
-    if (zenMode.value && zenProject.value) {
-      zenCollapsedProjects.value[zenProject.value.id] = !allProjectsCollapsed.value;
-    } else emit("set-projects-collapsed", !allProjectsCollapsed.value);
+    toggleAllProjects();
   }
 }
 
@@ -1532,21 +1486,6 @@ function toggleVisibleSelection(): void {
 
 function handleSidebarEscape(): void {
   if (props.selectionActive && !props.batchActionBusy) emit("cancel-selection");
-}
-
-function revealSearchResult(entry: RoomEntry): void {
-  const project = props.projectEntries.find((candidate) =>
-    candidate.parent.id === entry.id
-    || projectChildRooms(candidate).some((room) => room.id === entry.id)
-  );
-  if (!project) return;
-  if (zenMode.value) {
-    zenCollapsedProjects.value[project.id] = false;
-    return;
-  }
-  if (project.parent.pinned && props.pinnedCollapsed) emit("toggle-pinned-collapsed");
-  if (!project.parent.pinned && props.roomsCollapsed) emit("toggle-rooms-collapsed");
-  if (projectIsCollapsed(project.id)) emit("toggle-project", project.id);
 }
 
 // Opening a room from anywhere (the switcher, Inbox, a mention, a
