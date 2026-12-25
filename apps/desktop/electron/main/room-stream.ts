@@ -2,7 +2,6 @@ import { ROOM_TYPING, parseTypingSignal } from "../../../../shared/room-typing.m
 import { ROOM_JOIN_REQUEST_EVENT, parseRoomJoinRequestEvent } from "../../../../shared/room-join-requests.mjs";
 import type {
   DesktopRentalActivityEvent,
-  DesktopRoomDeliveryRepair,
   DesktopTaskSummary,
 } from "../ipc-types.js";
 import { mapApiActivityEvent } from "../rental/api-mapper.js";
@@ -42,11 +41,6 @@ import {
   stopActiveRoomStream,
   type RoomStream,
 } from "./room-stream/active-stream.js";
-import {
-  clearRoomEventCursor,
-  rememberedRoomEventCursor,
-  rememberRoomEventCursor,
-} from "./room-stream/event-cursors.js";
 import { emitRoomStreamEvent } from "./room-stream/events.js";
 import { isValidStreamRoomIdentifier, pointerRoomIds } from "./room-stream/room-ids.js";
 import {
@@ -61,8 +55,15 @@ import {
   MAX_CATCH_UP_BYTES_PER_PASS,
 } from "./room-stream/message-pages.js";
 import { startFallbackPoll, stopFallbackPoll } from "./room-stream/fallback-poll.js";
+import { clearRoomEventCursor, rememberedRoomEventCursor } from "./room-stream/event-cursors.js";
+import {
+  acknowledgeDesktopRoomStreamGapRepair,
+  beginGapRepair,
+  markGapMessagesRepaired,
+  stageOrApplyRoomEventCursor,
+} from "./room-stream/pending-gap-repair.js";
 
-export { emitRoomStreamEvent, getActiveRoomIdentifier };
+export { acknowledgeDesktopRoomStreamGapRepair, emitRoomStreamEvent, getActiveRoomIdentifier };
 
 const MAX_NATIVE_SSE_FRAME_BYTES = 1024 * 1024;
 const MAX_DEFERRED_SSE_FRAMES = 256;
@@ -70,25 +71,6 @@ const MAX_DEFERRED_SSE_FRAME_BYTES = 1024 * 1024;
 const MAX_CATCH_UP_PAGES_PER_PASS = 4;
 const MAX_CATCH_UP_MESSAGES_PER_PASS = 400;
 const MAX_CATCH_UP_WORK_MS_PER_PASS = 100;
-
-function stageOrApplyRoomEventCursor(
-  roomIdentifier: string,
-  cursorPresent: boolean,
-  cursor: string | null,
-): void {
-  if (!cursorPresent) return;
-  const stream = activeRoomStream;
-  if (stream?.roomIdentifier === roomIdentifier && stream.pendingGapRepair) {
-    // Keep advancing the staged boundary while the authoritative message and
-    // task repair runs. Committing any later live cursor first would make a
-    // reconnect skip the still-unrepaired broker gap.
-    stream.pendingGapRepair.cursorPresent = true;
-    stream.pendingGapRepair.cursor = cursor;
-    return;
-  }
-  if (cursor) rememberRoomEventCursor(roomIdentifier, cursor);
-  else clearRoomEventCursor(roomIdentifier);
-}
 
 // Retry cadence for a failed SSE-open catch-up (see `openDesktopRoomStream`).
 // Read once at module evaluation, like `apiUrl`; the env override exists so
@@ -140,33 +122,6 @@ export function emitPersistedLocalRoomArtifactUpdate(
     artifactIdentityKey: artifact.identityKey,
     artifact,
   });
-}
-
-/**
- * Acknowledges the renderer's authoritative gap snapshot. The renderer owns UI
- * reconciliation and the daemon owns agent delivery, so the only work left
- * here is to let the stream's event cursor advance once the snapshot landed.
- */
-export function acknowledgeDesktopRoomStreamGapRepair(
-  roomIdentifier: string,
-  repair: DesktopRoomDeliveryRepair,
-): void {
-  const stream = activeRoomStream;
-  if (!stream || !isCurrentRoomStream(stream) || stream.roomIdentifier !== roomIdentifier.trim()) return;
-  if (stream.pendingGapRepair?.token === repair.token) {
-    stream.pendingGapRepair.snapshotRepaired = true;
-    commitCompletedGapRepair(stream);
-  }
-}
-
-function commitCompletedGapRepair(stream: RoomStream): void {
-  const repair = stream.pendingGapRepair;
-  if (!repair?.messagesRepaired || !repair.snapshotRepaired) return;
-  if (repair.cursorPresent) {
-    if (repair.cursor) rememberRoomEventCursor(stream.roomIdentifier, repair.cursor);
-    else clearRoomEventCursor(stream.roomIdentifier);
-  }
-  if (stream.pendingGapRepair === repair) stream.pendingGapRepair = null;
 }
 
 function mapRoomStreamTaskPayload(task: {
@@ -256,14 +211,11 @@ function startRoomStreamGapRepair(
     if (!messagesRepaired) repairDurableMessagesAfterBrokerGap(stream, owed.token);
     return;
   }
-  const gapRepairToken = ++stream.gapRepairGeneration;
-  stream.pendingGapRepair = {
-    token: gapRepairToken,
+  const gapRepairToken = beginGapRepair(stream, {
     cursorPresent: owed?.cursorPresent ?? false,
     cursor: owed?.cursor ?? null,
     messagesRepaired,
-    snapshotRepaired: false,
-  };
+  });
   emitRoomStreamEvent({
     type: "open",
     roomIdentifier,
@@ -387,7 +339,7 @@ function handleRoomStreamFrame(
         ? null
         : eventCursor;
     const gapRepairToken = payload.gap === true && activeRoomStream?.roomIdentifier === roomIdentifier
-      ? ++activeRoomStream.gapRepairGeneration
+      ? beginGapRepair(activeRoomStream, { cursorPresent, cursor: syncCursor, messagesRepaired: false })
       : null;
     if (gapRepairToken === null && cursorPresent) {
       stageOrApplyRoomEventCursor(roomIdentifier, true, syncCursor);
@@ -405,16 +357,6 @@ function handleRoomStreamFrame(
       && activeRoomStream?.roomIdentifier === roomIdentifier
       ? activeRoomStream
       : null;
-    if (gapRepairStream) {
-      const activeGapRepairToken = gapRepairToken as number;
-      gapRepairStream.pendingGapRepair = {
-        token: activeGapRepairToken,
-        cursorPresent,
-        cursor: syncCursor,
-        messagesRepaired: false,
-        snapshotRepaired: false,
-      };
-    }
     emitRoomStreamEvent({
       type: "open",
       roomIdentifier: eventRoomIdentifier,
@@ -818,10 +760,7 @@ function repairDurableMessagesAfterBrokerGap(
   startFallbackPoll(stream);
   void requestDurableMessageRepair(stream).then(() => {
     if (!isCurrentRoomStream(stream)) return;
-    if (stream.pendingGapRepair?.token === gapRepairToken) {
-      stream.pendingGapRepair.messagesRepaired = true;
-      commitCompletedGapRepair(stream);
-    }
+    if (stream.pendingGapRepair?.token === gapRepairToken) markGapMessagesRepaired(stream);
     stopFallbackPoll(stream);
   }).catch((error: unknown) => {
     if (error instanceof RoomStreamAccessRefusedError) {
@@ -850,10 +789,7 @@ function scheduleCatchUpRetry(
       try {
         await requestDurableMessageRepair(stream);
         if (!isCurrentRoomStream(stream)) return;
-        if (stream.pendingGapRepair) {
-          stream.pendingGapRepair.messagesRepaired = true;
-          commitCompletedGapRepair(stream);
-        }
+        markGapMessagesRepaired(stream);
         stopFallbackPoll(stream);
       } catch (error) {
         if (!isCurrentRoomStream(stream) || stream.abortController.signal.aborted)
@@ -1005,14 +941,7 @@ async function readDesktopRoomStreamBody(
       // not reconnect with a cursor that may have skipped its hidden event.
       stream.lastEventCursor = null;
       clearRoomEventCursor(stream.roomIdentifier);
-      const gapRepairToken = ++stream.gapRepairGeneration;
-      stream.pendingGapRepair = {
-        token: gapRepairToken,
-        cursorPresent: false,
-        cursor: null,
-        messagesRepaired: false,
-        snapshotRepaired: false,
-      };
+      const gapRepairToken = beginGapRepair(stream, { cursorPresent: false, cursor: null, messagesRepaired: false });
       emitRoomStreamEvent({
         type: "open",
         roomIdentifier: stream.roomIdentifier,
@@ -1132,10 +1061,7 @@ async function openDesktopRoomStream(
       await requestDurableMessageRepair(stream);
       if (!isCurrentRoomStream(stream)) return;
       stream.connectCatchUpDone = true;
-      if (stream.pendingGapRepair) {
-        stream.pendingGapRepair.messagesRepaired = true;
-        commitCompletedGapRepair(stream);
-      }
+      markGapMessagesRepaired(stream);
       stopFallbackPoll(stream);
     } catch (error) {
       if (!isCurrentRoomStream(stream) || stream.abortController.signal.aborted)
