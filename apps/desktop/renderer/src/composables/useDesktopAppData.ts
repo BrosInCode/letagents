@@ -43,14 +43,7 @@ import { createHeldStreamEvents } from "./desktop-app-data/held-stream-events";
 import { createFollowedStream } from "./desktop-app-data/followed-stream";
 import { createFullReads } from "./desktop-app-data/full-reads";
 import { createArtifactRefresh } from "./desktop-app-data/artifact-refresh";
-
-const defaultDeliveryRepairRetryMs = 500;
-const maxDeliveryRepairRetryMs = 5_000;
-interface PendingDeliveryRepairState {
-  token: number;
-  retryDelayMs: number;
-  retryTimer: ReturnType<typeof setTimeout> | null;
-}
+import { createDeliveryRepairs } from "./desktop-app-data/delivery-repairs";
 
 export function useDesktopAppData(options: DesktopAppDataOptions) {
   watch([
@@ -68,7 +61,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   const held = createHeldStreamEvents(options);
   let selectedSnapshotRequestId = 0;
   const selectedSnapshotLoading = ref(false);
-  const pendingDeliveryRepairs = new Map<string, PendingDeliveryRepairState>();
   let sameTaskSelectionRefresh: {
     key: string;
     base: DesktopRoomSnapshot | null;
@@ -88,97 +80,16 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     dropQueuedFullRead, fullReadIsQueued, gapReadOptions, noteFullReadOnScreen, queueFullRead, roomReadUnderCurrentStream,
   } = createFullReads(options, stream, { showsCachedPaint });
 
+  const {
+    acknowledgeStreamGapRepairFromSnapshot, clearPendingDeliveryRepairs, pendingRepairTokenFor,
+    schedulePendingDeliveryRepair, setPendingDeliveryRepair,
+  } = createDeliveryRepairs(options, stream, (roomIdentifier) => scheduleRoomStreamReconciliation(roomIdentifier));
+
   function invalidateSession(): void {
     options.sessionGeneration.value += 1;
     selectedSnapshotRequestId += 1;
     clearSelectedSnapshotCache();
     clearPendingDeliveryRepairs();
-  }
-
-  function clearPendingDeliveryRepair(roomKey: string): void {
-    const pending = pendingDeliveryRepairs.get(roomKey);
-    if (pending?.retryTimer) clearTimeout(pending.retryTimer);
-    pendingDeliveryRepairs.delete(roomKey);
-  }
-
-  function clearPendingDeliveryRepairs(): void {
-    for (const roomKey of pendingDeliveryRepairs.keys()) clearPendingDeliveryRepair(roomKey);
-  }
-
-  function setPendingDeliveryRepair(roomIdentifier: string, token: number): void {
-    const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    if (!roomKey) return;
-    const existing = pendingDeliveryRepairs.get(roomKey);
-    if (existing?.token === token) return;
-    clearPendingDeliveryRepair(roomKey);
-    pendingDeliveryRepairs.set(roomKey, {
-      token,
-      retryDelayMs: options.deliveryRepairRetryMs ?? defaultDeliveryRepairRetryMs,
-      retryTimer: null,
-    });
-  }
-
-  function schedulePendingDeliveryRepair(roomIdentifier: string, token: number): void {
-    const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    const pending = roomKey ? pendingDeliveryRepairs.get(roomKey) : null;
-    if (
-      !roomKey
-      || !pending
-      || pending.token !== token
-      || pending.retryTimer
-      || !stream.isRoom(roomKey)
-    ) return;
-    const delayMs = pending.retryDelayMs;
-    pending.retryTimer = setTimeout(() => {
-      pending.retryTimer = null;
-      if (
-        pendingDeliveryRepairs.get(roomKey) === pending
-        && stream.isRoom(roomKey)
-      ) scheduleRoomStreamReconciliation(roomIdentifier);
-    }, delayMs);
-    pending.retryDelayMs = Math.min(delayMs * 2, maxDeliveryRepairRetryMs);
-  }
-
-  /**
-   * Tells the main process that this authoritative snapshot closed a live gap,
-   * so the stream's event cursor may advance. The acknowledgement waits until
-   * the snapshot's messages and tasks loaded; a cursor that moved past a gap
-   * the UI never showed would lose those messages.
-   */
-  async function acknowledgeStreamGapRepairFromSnapshot(
-    roomIdentifier: string,
-    repairedSnapshot: DesktopRoomSnapshot,
-    token: number | null,
-  ): Promise<boolean> {
-    const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    const pending = roomKey ? pendingDeliveryRepairs.get(roomKey) : null;
-    if (
-      !roomKey
-      || token === null
-      || !pending
-      || pending.token !== token
-    ) return true;
-    const deliverySourcesReady = repairedSnapshot.access.status === "ready" && (!repairedSnapshot.sourceStates
-      || (
-        repairedSnapshot.sourceStates.messages?.status === "ready"
-        && repairedSnapshot.sourceStates.tasks?.status === "ready"
-      ));
-    if (!deliverySourcesReady || !desktopIpc.room.repairStreamDelivery) {
-      schedulePendingDeliveryRepair(roomIdentifier, token);
-      return false;
-    }
-    try {
-      await desktopIpc.room.repairStreamDelivery(roomIdentifier, { token });
-      if (pendingDeliveryRepairs.get(roomKey) === pending) {
-        clearPendingDeliveryRepair(roomKey);
-      }
-      return true;
-    } catch {
-      // Keep the broker cursor uncommitted and retry this same repair token;
-      // the main process ignores an acknowledgement whose token is stale.
-      schedulePendingDeliveryRepair(roomIdentifier, token);
-      return false;
-    }
   }
 
   async function refresh(): Promise<void> {
@@ -565,12 +476,6 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     }
   }
 
-  /** The repair token the stream reported so far; read it right before a barrier read starts. */
-  function pendingRepairTokenFor(roomIdentifier: string | null | undefined): number | null {
-    const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    return roomKey ? pendingDeliveryRepairs.get(roomKey)?.token ?? null : null;
-  }
-
   /**
    * A barrier read closes only the gap whose token was pending when the read
    * started. If the stream reported a newer gap while the read ran, ask the
@@ -581,8 +486,8 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     if (!roomKey || !stream.isRoom(roomKey)) return;
     // This read completed after the boundary whose recovery was skipped.
     stream.forgetSkippedRecovery(roomKey);
-    const pendingToken = pendingDeliveryRepairs.get(roomKey)?.token;
-    if (pendingToken === undefined || pendingToken === tokenAtReadStart) return;
+    const pendingToken = pendingRepairTokenFor(roomKey);
+    if (pendingToken === null || pendingToken === tokenAtReadStart) return;
     stream.queueRecovery(roomKey);
   }
 
@@ -844,9 +749,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   ): Promise<void> {
     const generation = held.hold(roomIdentifier);
     const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    const deliveryRepairToken = roomKey
-      ? pendingDeliveryRepairs.get(roomKey)?.token ?? null
-      : null;
+    const deliveryRepairToken = pendingRepairTokenFor(roomKey);
     const streamToken = stream.token;
     // A full read that waited for an earlier read is this read: it begins now.
     const refresh = fullRead || fullReadIsQueued(roomKey);
@@ -920,11 +823,10 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
       // exception: the token it met is newer than the read.
       if (
         roomKey
-        && pendingDeliveryRepairs.has(roomKey)
         && stream.isRoom(roomKey)
       ) {
-        const pendingToken = pendingDeliveryRepairs.get(roomKey)?.token;
-        if (pendingToken !== undefined) {
+        const pendingToken = pendingRepairTokenFor(roomKey);
+        if (pendingToken !== null) {
           if (pendingToken !== deliveryRepairToken) {
             // With no token of its own, a read that a newer read replaced leaves the token to that read.
             if (deliveryRepairToken !== null || generation === held.generation) {
