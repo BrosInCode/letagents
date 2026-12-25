@@ -412,86 +412,19 @@
       />
     </div>
 
-    <div v-if="selectionActive" class="sidebar-footer sidebar-selection-footer">
-      <div class="sidebar-selection-heading">
-        <div class="sidebar-selection-summary" aria-live="polite">
-          <ListChecks aria-hidden="true" />
-          <strong>{{ selectedEntryIds.length }}</strong>
-          <span>selected</span>
-        </div>
-        <button
-          class="sidebar-topbar-action"
-          type="button"
-          aria-label="Finish selecting rooms"
-          title="Finish selecting rooms"
-          data-testid="sidebar-selection-close"
-          :disabled="Boolean(batchActionBusy)"
-          @click="$emit('cancel-selection')"
-        >
-          <X aria-hidden="true" />
-        </button>
-      </div>
-      <button
-        class="sidebar-selection-scope"
-        type="button"
-        :disabled="!visibleSelectableEntries.length || Boolean(batchActionBusy)"
-        data-testid="sidebar-select-visible"
-        @click="toggleVisibleSelection"
-      >
-        <span class="sidebar-selection-scope-icon" :data-selected="allVisibleSelected" aria-hidden="true">
-          <Check v-if="allVisibleSelected" />
-        </span>
-        <span>{{ allVisibleSelected ? "Clear visible" : "Select visible" }}</span>
-        <small>{{ visibleSelectableEntries.length }}</small>
-      </button>
-      <div class="sidebar-selection-toolbar" role="toolbar" aria-label="Selected room actions">
-        <button
-          type="button"
-          :disabled="Boolean(batchActionBusy) || !readResolution.targets.length"
-          :aria-label="batchActionLabel(readResolution.label, readResolution.targets.length)"
-          data-testid="sidebar-batch-mark-read"
-          @click="$emit('batch-action', 'mark-read')"
-        >
-          <Check aria-hidden="true" />
-          <span>{{ readResolution.label }}</span>
-          <small>{{ readResolution.targets.length }}</small>
-        </button>
-        <button
-          type="button"
-          :disabled="Boolean(batchActionBusy) || !pinResolution.targets.length"
-          :aria-label="batchActionLabel(pinResolution.label, pinResolution.targets.length)"
-          data-testid="sidebar-batch-pin"
-          @click="$emit('batch-action', 'pin')"
-        >
-          <PinOff v-if="pinResolution.pinned === false" aria-hidden="true" />
-          <Pin v-else aria-hidden="true" />
-          <span>{{ pinResolution.label }}</span>
-          <small>{{ pinResolution.targets.length }}</small>
-        </button>
-        <button
-          type="button"
-          :disabled="Boolean(batchActionBusy) || !concludeResolution.targets.length"
-          :aria-label="batchActionLabel(concludeResolution.label, concludeResolution.targets.length)"
-          data-testid="sidebar-batch-conclude"
-          @click="$emit('batch-action', 'conclude')"
-        >
-          <CheckCircle2 aria-hidden="true" />
-          <span>{{ concludeResolution.label }}</span>
-          <small>{{ concludeResolution.targets.length }}</small>
-        </button>
-        <button
-          type="button"
-          :disabled="Boolean(batchActionBusy) || !hideResolution.targets.length"
-          :aria-label="batchActionLabel(hideResolution.label, hideResolution.targets.length)"
-          data-testid="sidebar-batch-hide"
-          @click="$emit('batch-action', 'hide')"
-        >
-          <Archive aria-hidden="true" />
-          <span>{{ hideResolution.label }}</span>
-          <small>{{ hideResolution.targets.length }}</small>
-        </button>
-      </div>
-    </div>
+    <SidebarSelectionFooter
+      v-if="selectionActive"
+      :selected-entries="selectedEntries"
+      :selected-entry-ids="selectedEntryIds"
+      :visible-selectable-entries="visibleSelectableEntries"
+      :all-visible-selected="allVisibleSelected"
+      :primary-room="primaryRoom"
+      :auth-status="authStatus"
+      :batch-action-busy="batchActionBusy"
+      @cancel-selection="$emit('cancel-selection')"
+      @toggle-visible-selection="toggleVisibleSelection"
+      @batch-action="$emit('batch-action', $event)"
+    />
     <div v-else class="sidebar-footer">
       <div class="sidebar-footer-controls">
         <button class="sidebar-zen-toggle" type="button" :aria-pressed="zenMode" :disabled="!zenMode && !activeProject"
@@ -615,7 +548,6 @@ import {
 } from "../../../domain/sidebar-room-order";
 import {
   isSidebarRoomSelectable,
-  resolveSidebarRoomBatchAction,
   type SidebarRoomBatchActionId,
 } from "../../../domain/sidebar-room-selection";
 import {
@@ -659,6 +591,7 @@ import type { DesktopOrganizationGitHubPage } from "../../../../../electron/ipc-
 import type { FirstRunCompanyStepState } from "../setup/types";
 import SidebarAccountMenu from "./SidebarAccountMenu.vue";
 import WhatsNewMark from "../whats-new/WhatsNewMark.vue";
+import SidebarSelectionFooter from "./SidebarSelectionFooter.vue";
 import SidebarUpdateRow from "./SidebarUpdateRow.vue";
 import "../whats-new/whats-new.css";
 import type { ProjectGroup, SidebarEntry, SystemEntry, RoomEntry } from "../types";
@@ -935,11 +868,6 @@ const allVisibleSelected = computed(() =>
   Boolean(visibleSelectableEntries.value.length)
   && visibleSelectableEntries.value.every((entry) => selectedEntryIdSet.value.has(entry.id))
 );
-const readResolution = computed(() => batchResolution("mark-read"));
-const pinResolution = computed(() => batchResolution("pin"));
-const concludeResolution = computed(() => batchResolution("conclude"));
-const hideResolution = computed(() => batchResolution("hide"));
-
 watch(() => props.selectionActive, (selectionActive) => {
   if (selectionActive) {
     cancelSidebarDrag();
@@ -1538,24 +1466,6 @@ function selectOrToggleProject(project: ProjectGroup): void {
   if (projectChildRooms(project).length) {
     toggleProject(project.id);
   }
-}
-
-function batchResolution(action: SidebarRoomBatchActionId) {
-  const resolution = resolveSidebarRoomBatchAction({
-    action,
-    entries: selectedEntries.value,
-    primaryRoomId: props.primaryRoom.id,
-  });
-  if (!props.authStatus?.authenticated && action !== "mark-read") {
-    return { ...resolution, targets: [] };
-  }
-  return resolution;
-}
-
-function batchActionLabel(label: string, targetCount: number): string {
-  const selectedCount = props.selectedEntryIds.length;
-  if (!targetCount) return `${label}: unavailable for the selected rooms`;
-  return `${label} ${targetCount} of ${selectedCount} selected ${selectedCount === 1 ? "room" : "rooms"}`;
 }
 
 function startSelection(entry?: RoomEntry): void {
