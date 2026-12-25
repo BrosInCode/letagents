@@ -516,7 +516,7 @@ import {
   Search,
   X,
 } from "@lucide/vue";
-import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { isMacPlatform } from "../../../domain/room-switcher-shortcut";
 import { desktopUpdateSidebarPresentation } from "../../../domain/desktop-update-status";
 import {
@@ -538,6 +538,7 @@ import { useSidebarContextMenus } from "../../../composables/useSidebarContextMe
 import { useSidebarRoomReveal } from "../../../composables/useSidebarRoomReveal";
 import { useSidebarFocusRoomDraftRow } from "../../../composables/useSidebarFocusRoomDraftRow";
 import { useSidebarRoomSwitcher } from "../../../composables/useSidebarRoomSwitcher";
+import { useSidebarFocusOnResize } from "../../../composables/useSidebarFocusOnResize";
 import SidebarRoomSwitcher from "./SidebarRoomSwitcher.vue";
 import SidebarChildRoom from "./SidebarChildRoom.vue";
 import { SidebarRoomOrderList } from "./SidebarRoomOrderList";
@@ -640,30 +641,6 @@ const {
   zenMode, activeProject, zenProject, pinnedProjectEntries, roomProjectEntries,
   projectIsCollapsed, toggleProject, toggleZenMode, revealSearchResult,
 } = projectGroups;
-let navigationHeightQuery: MediaQueryList | null = null;
-let navigationFocusFrame = 0;
-function revealFocusedNavigationItem(): void {
-  cancelAnimationFrame(navigationFocusFrame);
-  navigationFocusFrame = requestAnimationFrame(() => {
-    navigationFocusFrame = 0;
-    const sidebar = sidebarElement.value;
-    const focused = document.activeElement;
-    if (!sidebar || sidebar.closest("[inert]") || !(focused instanceof HTMLElement)
-      || !sidebar.contains(focused) || !focused.closest(".sidebar-navigation")
-      || !focused.getClientRects().length) return;
-    // Switching scrolling ancestors must not leave keyboard focus offscreen.
-    focused.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-  });
-}
-onMounted(() => {
-  navigationHeightQuery = window.matchMedia("(max-height: 640px)");
-  navigationHeightQuery.addEventListener("change", revealFocusedNavigationItem);
-});
-onBeforeUnmount(() => {
-  navigationHeightQuery?.removeEventListener("change", revealFocusedNavigationItem);
-  cancelAnimationFrame(navigationFocusFrame);
-});
-
 const { sidebarRow, endStartupReveal } = useSidebarRoomReveal(props, { sidebarElement, roomSectionsElement, revealSearchResult });
 const { focusRoomDraft, focusRoomDraftFor, startFocusRoomDraft, escapeFocusRoomDraft } = useSidebarFocusRoomDraftRow(props, emit, {
   sidebarElement, sidebarRow, revealSearchResult,
@@ -697,6 +674,7 @@ const {
 const { switcherOpen, switchShortcutLabel, switchAriaKeyShortcuts, openRoomSwitcher, selectSwitchedRoom } = useSidebarRoomSwitcher(props, emit, {
   closeRoomContextMenu, closeBackgroundContextMenu,
 });
+useSidebarFocusOnResize(sidebarElement);
 const updatePresentation = computed(() => desktopUpdateSidebarPresentation(props.updateStatus));
 
 function handleSettingsRowClick(): void {
