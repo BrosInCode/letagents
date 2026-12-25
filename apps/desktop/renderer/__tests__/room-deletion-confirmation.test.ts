@@ -94,3 +94,31 @@ test("successful parent deletion navigates away, while a failed deletion keeps t
     assert.equal(state.pendingRoomDeletion.value, null);
   } finally { globalThis.window = oldWindow; globalThis.localStorage = oldStorage; }
 });
+
+test("a room that was left or deleted leaves both lists before the list is read again", async (t) => {
+  const oldWindow = globalThis.window, oldStorage = globalThis.localStorage;
+  globalThis.window = { confirm: () => true, letagentsDesktop: { room: { deleteAccountRoom: async () => {}, leaveAccountRoom: async () => {} } } } as never;
+  globalThis.localStorage = { setItem() {} } as never;
+  t.after(() => { globalThis.window = oldWindow; globalThis.localStorage = oldStorage; });
+  const entry = (roomIdentifier: string, focusRooms: string[] = []) =>
+    ({ roomIdentifier, displayName: roomIdentifier, focusRooms: focusRooms.map((id) => ({ roomIdentifier: id })) });
+  for (const [action, gone, expected] of [
+    ["leave", "parent", [["other", []]]], ["delete", "parent", [["other", []]]],
+    ["delete", "focus", [["parent", ["keep"]], ["other", []]]],
+  ] as const) {
+    const lists = [ref([entry("parent", ["focus", "keep"]), entry("other")]), ref([entry("parent", ["focus", "keep"]), entry("other")])] as const;
+    const shown = () => lists.map((list) => list.value.map((room) => [room.roomIdentifier, room.focusRooms.map((focus) => focus.roomIdentifier)]));
+    let atRefresh: unknown = null;
+    const state = useDesktopAccountRoomSettings({
+      accountRooms: lists[0] as never, settingsAccountRooms: lists[1] as never, activeEntry: ref({} as never), loading: ref(false),
+      recentRootRooms: ref([]), recentRootRoomsStorageKey: "test", rootRoomSnapshot: ref(null), selectedRootRoomIdentifier: ref(null), selectedSnapshot: ref(null), settingsEntry: {} as never,
+      openRoomSnapshot() {}, refresh: async () => {}, refreshAccountRooms: async () => { atRefresh = shown(); },
+    });
+    if (action === "leave") await state.leaveAccountRoom(entry(gone) as never);
+    else {
+      state.deleteAccountRoom(entry(gone));
+      await state.confirmRoomDeletion(gone);
+    }
+    assert.deepEqual(atRefresh, [expected, expected], `${action} ${gone}`);
+  }
+});

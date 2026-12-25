@@ -5,6 +5,7 @@ import {
   snapshotMatchesRoom,
 } from "../../domain/desktop-room-snapshots";
 import { normalizeRoomIdentifier } from "../../domain/sidebar-rooms";
+import type { AccountRoomLists } from "./account-room-lists";
 import type { DeliveryRepairs } from "./delivery-repairs";
 import type { FollowedStream } from "./followed-stream";
 import type { FullReads } from "./full-reads";
@@ -19,6 +20,7 @@ interface StreamReconciliationParts {
   barrier: Pick<StreamBarrier, "syncSelectedRoomStream">;
   events: Pick<ReturnType<typeof createStreamEvents>, "handleRoomStreamEvent">;
   fullReads: Pick<FullReads, "dropQueuedFullRead" | "fullReadIsQueued" | "gapReadOptions" | "noteFullReadOnScreen" | "queueFullRead">;
+  lists: Pick<AccountRoomLists, "forgetRoom">;
   reads: Pick<SnapshotReads, "getRoomSnapshot">;
   repairs: Pick<DeliveryRepairs,
     "acknowledgeStreamGapRepairFromSnapshot" | "pendingRepairTokenFor" | "schedulePendingDeliveryRepair">;
@@ -38,6 +40,7 @@ export function createStreamReconciliation(
   const { syncSelectedRoomStream } = parts.barrier;
   const { handleRoomStreamEvent } = parts.events;
   const { dropQueuedFullRead, fullReadIsQueued, gapReadOptions, noteFullReadOnScreen, queueFullRead } = parts.fullReads;
+  const { forgetRoom } = parts.lists;
   const { getRoomSnapshot } = parts.reads;
   const { acknowledgeStreamGapRepairFromSnapshot, pendingRepairTokenFor, schedulePendingDeliveryRepair } = parts.repairs;
   const {
@@ -78,6 +81,7 @@ export function createStreamReconciliation(
         dropCachedPaint();
         setSelectedSnapshot(snapshot);
         if (snapshotMatchesRoom(options.rootRoomSnapshot.value, roomIdentifier)) options.rootRoomSnapshot.value = snapshot;
+        forgetRoom(roomIdentifier);
         await syncSelectedRoomStream(null);
         void refreshAccountRooms().catch(() => undefined);
         return;

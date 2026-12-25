@@ -214,6 +214,22 @@ test("a cloud outage retains unpublished local rooms without treating cloud mirr
     const rooms = await listDesktopAccountRooms({ includeArchived: false });
     assert.ok(rooms.some(room => room.roomIdentifier === local.roomIdentifier));
     assert.ok(!rooms.some(room => [mirrored.roomIdentifier, "room_offline_mirror"].includes(room.roomIdentifier)));
+    assert.ok(rooms.every(room => room.serverListFailed === true), "the answer says that the server's rooms are missing");
+    // The server answered, or refused the account: this device's rooms are the whole list, not a part of it.
+    for (const answer of [
+      () => new Response(JSON.stringify({ rooms: [cloudRoomPayload("room_back")] })),
+      () => new Response("{}", { status: 401 }),
+      () => new Response("{}", { status: 403 }),
+    ]) {
+      globalThis.fetch = async () => answer();
+      const complete = await listDesktopAccountRooms({ includeArchived: false });
+      assert.ok(complete.some(room => room.roomIdentifier === local.roomIdentifier));
+      assert.ok(complete.every(room => room.serverListFailed === undefined));
+    }
+    for (const status of [429, 503]) {
+      globalThis.fetch = async () => new Response("{}", { status });
+      assert.ok((await listDesktopAccountRooms({ includeArchived: false })).every(room => room.serverListFailed === true));
+    }
   } finally { globalThis.fetch = previous; }
 });
 
