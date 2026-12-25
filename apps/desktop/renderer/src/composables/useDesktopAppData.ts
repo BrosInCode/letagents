@@ -1,21 +1,18 @@
 import { activityUnread } from '../../../../../shared/ui/activity/unread';
-import { SERVER_LIST_PENDING_MESSAGE } from "../../../../../shared/local-room-identity.mjs";
-import { computed, toRaw, watch } from "vue";
+import { computed, watch } from "vue";
 import type {
   DesktopRoomInfo,
   DesktopRoomMessage,
   DesktopRoomSnapshot,
   RepoStatus,
 } from "../../../electron/ipc-types";
-import { reuseUnchanged } from "../domain/reuse-unchanged";
 import {
   appendSnapshotMessage,
   messageReferencesMissingThreadContext,
   roomSnapshotsMatch,
   snapshotMatchesRoom,
 } from "../domain/desktop-room-snapshots";
-import { desktopIpc } from "../ipc/index.js";
-import { sessionIsCurrent, type DesktopAppDataOptions } from "./desktop-app-data/options";
+import type { DesktopAppDataOptions } from "./desktop-app-data/options";
 import { createSnapshotReads } from "./desktop-app-data/snapshot-reads";
 import { createRootRoomContext } from "./desktop-app-data/root-room-context";
 import { createSelectedSnapshotStore } from "./desktop-app-data/selected-snapshot-store";
@@ -29,6 +26,7 @@ import { createStreamBarrier } from "./desktop-app-data/stream-barrier";
 import { createStreamReconciliation } from "./desktop-app-data/stream-reconciliation";
 import { createSelectedRoomRefresh } from "./desktop-app-data/selected-room-refresh";
 import { createFullLoad } from "./desktop-app-data/full-load";
+import { createAccountRoomsRefresh } from "./desktop-app-data/account-rooms-refresh";
 
 export function useDesktopAppData(options: DesktopAppDataOptions) {
   watch([
@@ -85,41 +83,13 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     barrier, context, fullReads, reads, repairs, store, selection,
   });
 
+  const { refreshAccountRooms } = createAccountRoomsRefresh(options, { refresh, refreshSelectedSnapshot });
+
   function invalidateSession(): void {
     options.sessionGeneration.value += 1;
     dropSelectedSnapshotRequest();
     clearSelectedSnapshotCache();
     clearPendingDeliveryRepairs();
-  }
-
-  async function refreshAccountRooms(): Promise<void> {
-    // A single `include_archived=true` fetch covers both consumers: the sidebar
-    // uses the non-archived subset while Settings needs the full list. This
-    // replaces the previous pair of `/account/rooms` requests per refresh tick.
-    const sessionGeneration = options.sessionGeneration.value;
-    const allAccountRooms =
-      (await desktopIpc.room.listAccountRooms?.({ includeArchived: true, limit: 100 }).catch(() => [])) || [];
-    if (!sessionIsCurrent(options, sessionGeneration)) return;
-    // The two lists are separate arrays; their room objects are shared only
-    // when unchanged. Never mutate a room entry in place.
-    // An unchanged poll keeps the previous references, so the sidebar and
-    // Settings do not recompute when the room list did not change.
-    options.settingsAccountRooms.value = reuseUnchanged(toRaw(options.settingsAccountRooms.value), allAccountRooms);
-    options.accountRooms.value = reuseUnchanged(
-      toRaw(options.accountRooms.value),
-      allAccountRooms.filter((room) => !room.archived),
-    );
-    // A room read while the list was unknown shows "waiting for your room list".
-    // A server list is here, so read that room once more (once per list answer).
-    // Offline, the answer holds only this device's rooms (`source: "local"`): the server list is still unknown.
-    if (!allAccountRooms.some((room) => room.source !== "local")) return;
-    const waiting = (snapshot: DesktopRoomSnapshot | null) => Boolean(snapshot
-      && snapshot.access.status === "unavailable" && !snapshot.access.httpStatus
-      && snapshot.access.message === SERVER_LIST_PENDING_MESSAGE);
-    if (waiting(options.rootRoomSnapshot.value)) await refresh();
-    else if (waiting(options.selectedSnapshot.value)) {
-      await refreshSelectedSnapshot(options.rootRoomSnapshot.value, { fresh: true });
-    }
   }
 
   function scheduleSelectedSnapshotRefresh(): void {
