@@ -1,6 +1,5 @@
 import { ROOM_TYPING, parseTypingSignal } from "../../../../shared/room-typing.mjs";
 import { ROOM_JOIN_REQUEST_EVENT, parseRoomJoinRequestEvent } from "../../../../shared/room-join-requests.mjs";
-import { roomAccessRefusal } from "../../../../shared/room-membership.mjs";
 import type {
   DesktopRentalActivityEvent,
   DesktopRoomDeliveryRepair,
@@ -30,7 +29,6 @@ import {
 } from "./rooms.js";
 import { mapRoomArtifactPayload } from "./rooms/snapshot/mappers.js";
 import {
-  forgetJoinedRoomInfo,
   getJoinedRoomInfo,
   joinedRoomInfoRemainingMs,
   onJoinedRoomInfoChange,
@@ -52,6 +50,12 @@ import {
 } from "./room-stream/event-cursors.js";
 import { emitRoomStreamEvent } from "./room-stream/events.js";
 import { isValidStreamRoomIdentifier, pointerRoomIds } from "./room-stream/room-ids.js";
+import {
+  readRoomStreamRefusal,
+  refuseRoomStream,
+  RoomStreamAccessRefusedError,
+  RoomStreamRetryLaterError,
+} from "./room-stream/access-refusal.js";
 
 export { emitRoomStreamEvent, getActiveRoomIdentifier };
 
@@ -94,31 +98,6 @@ const roomSyncHandshakeTimeoutMs =
     ? Number(process.env.LETAGENTS_ROOM_SYNC_HANDSHAKE_TIMEOUT_MS)
     : 4_000;
 
-/**
- * A 403 that a retry cannot fix: the account is not a member, has no role on
- * the repository, or the room is on a host that is not GitHub. Only these
- * codes stop the stream; any other failure keeps the usual reconnect.
- */
-class RoomStreamAccessRefusedError extends Error {
-  constructor(readonly httpStatus: number, readonly code: string) {
-    super(`Room stream refused with HTTP ${httpStatus} (${code}).`);
-    this.name = "RoomStreamAccessRefusedError";
-  }
-}
-
-/**
- * A 503 because GitHub gave no answer to the repository role check. It is not
- * a refusal: the stream keeps trying, but waits as long as the server asks.
- */
-class RoomStreamRetryLaterError extends Error {
-  constructor(readonly retryMs: number) {
-    super("GitHub did not answer the repository access check.");
-    this.name = "RoomStreamRetryLaterError";
-  }
-}
-
-const REPO_ACCESS_RETRY_DEFAULT_MS = 30_000;
-
 /** The wait before an SSE reconnect: the usual backoff (at most 30 s), or the server's Retry-After when longer. */
 export function roomStreamReconnectDelayMs(backoffMs: number, retryLaterMs: number): number {
   return Math.max(Math.min(backoffMs, 30_000), retryLaterMs);
@@ -134,52 +113,6 @@ function waitUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
     };
     const timer = setTimeout(done, ms);
     signal.addEventListener("abort", done, { once: true });
-  });
-}
-
-function retryAfterMs(response: Response): number {
-  const seconds = Number(response.headers.get("retry-after"));
-  if (!Number.isFinite(seconds) || seconds <= 0) return REPO_ACCESS_RETRY_DEFAULT_MS;
-  return Math.min(Math.max(seconds * 1000, 5_000), 5 * 60_000);
-}
-
-async function readRoomStreamRefusal(
-  response: Response,
-): Promise<RoomStreamAccessRefusedError | RoomStreamRetryLaterError | null> {
-  if (![403, 404, 410, 503].includes(response.status)) return null;
-  let body: unknown = null;
-  try {
-    body = await response.json();
-  } catch {
-    return null;
-  }
-  const code = body && typeof body === "object" ? (body as { code?: unknown }).code : null;
-  if (code === "ROOM_DELETED" || code === "ROOM_NOT_FOUND") return new RoomStreamAccessRefusedError(response.status, code);
-  if (response.status === 503) {
-    return code === "REPO_ACCESS_UNAVAILABLE" ? new RoomStreamRetryLaterError(retryAfterMs(response)) : null;
-  }
-  const refusal = roomAccessRefusal(body);
-  if (refusal === "membership_required") return new RoomStreamAccessRefusedError(403, "ROOM_MEMBERSHIP_REQUIRED");
-  if (refusal === "repo_collaborator_required") return new RoomStreamAccessRefusedError(403, "REPO_COLLABORATOR_REQUIRED");
-  if (code === "UNSUPPORTED_REPO_PROVIDER") return new RoomStreamAccessRefusedError(403, code);
-  return null;
-}
-
-/** Stop for good and tell the app, which checks the room again; it starts a new stream when access returns. */
-function refuseRoomStream(
-  stream: RoomStream,
-  refusal: RoomStreamAccessRefusedError,
-): void {
-  if (!isCurrentRoomStream(stream)) return;
-  stopActiveRoomStream(stream.roomIdentifier);
-  // The app checks the room next; a remembered join must not answer for the server.
-  forgetJoinedRoomInfo(stream.roomIdentifier);
-  forgetJoinedRoomInfo(stream.canonicalRoomIdentifier);
-  emitRoomStreamEvent({
-    type: "access_refused",
-    roomIdentifier: stream.roomIdentifier,
-    code: refusal.code,
-    httpStatus: refusal.httpStatus,
   });
 }
 
