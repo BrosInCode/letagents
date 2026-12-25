@@ -53,10 +53,10 @@ import {
   roomSyncHandshakeTimeoutMs,
 } from "./room-stream/handshake.js";
 import {
-  handleRoomStreamFrame,
   MAX_NATIVE_SSE_FRAME_BYTES,
   setExecutionDelegationInvalidationHandler,
 } from "./room-stream/stream-frames.js";
+import { deferSseFrames, finishDeferredSseFrames, queueOrHandleRoomStreamFrame } from "./room-stream/deferred-frames.js";
 
 export {
   acknowledgeDesktopRoomStreamGapRepair,
@@ -64,9 +64,6 @@ export {
   getActiveRoomIdentifier,
   setExecutionDelegationInvalidationHandler,
 };
-
-const MAX_DEFERRED_SSE_FRAMES = 256;
-const MAX_DEFERRED_SSE_FRAME_BYTES = 1024 * 1024;
 
 /** The wait before an SSE reconnect: the usual backoff (at most 30 s), or the server's Retry-After when longer. */
 export function roomStreamReconnectDelayMs(backoffMs: number, retryLaterMs: number): number {
@@ -96,64 +93,6 @@ export function emitPersistedLocalRoomArtifactUpdate(
     artifactIdentityKey: artifact.identityKey,
     artifact,
   });
-}
-
-function queueOrHandleRoomStreamFrame(
-  stream: RoomStream,
-  eventName: string,
-  data: string,
-  eventCursor: string | null,
-): void {
-  if (eventName === ROOM_TYPING || !stream.deferSseFrames) {
-    handleRoomStreamFrame(stream.roomIdentifier, eventName, data, eventCursor);
-    return;
-  }
-  if (stream.bufferedSseFrameOverflow) return;
-  const bytes = Buffer.byteLength(eventName) + Buffer.byteLength(data)
-    + (eventCursor ? Buffer.byteLength(eventCursor) : 0);
-  if (
-    stream.bufferedSseFrames.length >= MAX_DEFERRED_SSE_FRAMES
-    || stream.bufferedSseFrameBytes + bytes > MAX_DEFERRED_SSE_FRAME_BYTES
-  ) {
-    // Release potentially large payload strings immediately. The durable
-    // message cursor plus the renderer snapshot are the authoritative repair.
-    stream.bufferedSseFrames = [];
-    stream.bufferedSseFrameBytes = 0;
-    stream.bufferedSseFrameOverflow = true;
-    return;
-  }
-  stream.bufferedSseFrames.push({ eventName, data, eventCursor, bytes });
-  stream.bufferedSseFrameBytes += bytes;
-}
-
-function finishDeferredSseFrames(
-  stream: RoomStream,
-): void {
-  stream.deferSseFrames = false;
-  const overflowed = stream.bufferedSseFrameOverflow;
-  const frames = stream.bufferedSseFrames;
-  stream.bufferedSseFrames = [];
-  stream.bufferedSseFrameBytes = 0;
-  stream.bufferedSseFrameOverflow = false;
-  if (!isCurrentRoomStream(stream)) return;
-  if (overflowed) {
-    handleRoomStreamFrame(
-      stream.roomIdentifier,
-      "room_sync",
-      JSON.stringify({ gap: true, event_cursor: stream.lastEventCursor }),
-      stream.lastEventCursor,
-    );
-    return;
-  }
-  for (const frame of frames) {
-    if (!isCurrentRoomStream(stream)) return;
-    handleRoomStreamFrame(
-      stream.roomIdentifier,
-      frame.eventName,
-      frame.data,
-      frame.eventCursor,
-    );
-  }
 }
 
 const localPollFallbackQueryMs = 10_000;
@@ -338,10 +277,7 @@ async function openDesktopRoomStream(
     // multiple pages, so leaving the body unread can overflow transport/server
     // buffers. Frames are held in a bounded local queue until catch-up closes
     // the older history gap, then replayed in wire order.
-    stream.deferSseFrames = true;
-    stream.bufferedSseFrames = [];
-    stream.bufferedSseFrameBytes = 0;
-    stream.bufferedSseFrameOverflow = false;
+    deferSseFrames(stream);
     const readerOutcome = readDesktopRoomStreamBody(stream, response.body).then(
       () => null,
       (error: unknown) => error,
