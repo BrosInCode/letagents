@@ -2,13 +2,13 @@ import {
   CONVERGENCE_CONFLICT_RETRY_LIMIT,
   RETIREMENT_SETTLEMENT_WAIT_MS,
   evaluateFailedRestartGate,
-  shouldScheduleConflictRetry,
 } from "./convergence-policy.js";
 import { ProviderStopError } from "./daemon-error-policy.js";
 import { launchProgress } from "./launch-progress.js";
 import { ManifestConflictError } from "./manifest-store.js";
 import type { ProviderActionHandle, ProviderActionRef } from "./provider-action-port.js";
 import { AttachedProviderConvergence } from "./provider-execution/attached-provider.js";
+import { ConvergenceRequests } from "./provider-execution/convergence-requests.js";
 import { launchVersionedEntryIfCurrent, loadVersionedEntry } from "./provider-execution/current-entry.js";
 import { DispatchReservations } from "./provider-execution/dispatch-reservations.js";
 import { LaunchAdmissions } from "./provider-execution/launch-admission.js";
@@ -27,6 +27,7 @@ import { assertSupervisedRentalPermissionProfileAvailable } from "./supervised-p
 import type { DaemonManifestEntry } from "./types.js";
 
 export { CONVERGENCE_CONFLICT_RETRY_LIMIT, RETIREMENT_SETTLEMENT_WAIT_MS };
+export { ConvergenceConflictExhaustedError } from "./provider-execution/convergence-requests.js";
 export type {
   ConvergenceRequestKind,
   ProviderExecutionConfiguration,
@@ -37,37 +38,15 @@ export type {
 } from "./provider-execution/ports.js";
 
 /**
- * Raised when repeated snapshot-to-commit `ManifestConflictError` retries hit
- * `CONVERGENCE_CONFLICT_RETRY_LIMIT` instead of looping indefinitely.
- */
-export class ConvergenceConflictExhaustedError extends Error {
-  readonly code = "convergence_conflict_exhausted" as const;
-
-  constructor(
-    readonly entryId: string,
-    readonly attempts: number,
-    cause: ManifestConflictError,
-  ) {
-    super(
-      `Convergence conflict retry limit (${attempts}) exhausted for ${entryId}: ${cause.message}`,
-      { cause },
-    );
-    this.name = "ConvergenceConflictExhaustedError";
-  }
-}
-
-/**
  * Owns provider execution identity from convergence admission through exact
  * dispatch persistence, attach/install, terminal fencing, and recovery retry.
  */
 export class ProviderExecutionCoordinator {
-  private readonly convergenceRequests = new Map<string, Promise<void>>();
-  private readonly pendingReminders = new Map<string, symbol>();
+  private readonly requests: ConvergenceRequests;
   private readonly recoveryTimers: RecoveryTimers;
   private readonly attached: AttachedProviderConvergence;
   private readonly launches: ProviderLaunch;
   private readonly stops: StopConvergence;
-  private readonly conflictRetryAttempts = new Map<string, number>();
   private readonly dispatches: DispatchReservations;
   private readonly admissions: LaunchAdmissions;
   private readonly notices: LaunchNotices;
@@ -81,6 +60,9 @@ export class ProviderExecutionCoordinator {
     this.births = new ProviderBirthJournal(options, this.dispatches);
     this.attachments = new ProviderAttach(options, this.dispatches, this.notices);
     this.recoveryTimers = new RecoveryTimers(options, (entryId) => this.request(entryId));
+    this.requests = new ConvergenceRequests(
+      options, this.recoveryTimers, this.notices, (entryId, kind) => this.convergeLocked(entryId, kind),
+    );
     this.attached = new AttachedProviderConvergence(options, this.recoveryTimers, this.notices);
     this.launches = new ProviderLaunch(options, {
       recovery: this.recoveryTimers,
@@ -104,95 +86,17 @@ export class ProviderExecutionCoordinator {
   }
 
   request(entryId: string, kind: ConvergenceRequestKind = "owned"): void {
-    if (this.options.authority.isHandoffScheduled() || this.options.authority.isDispatchPaused?.() || !this.options.autoConverge) return;
-    if (kind === "rehydration" && this.pendingReminders.has(entryId)) return;
-    const reminder = kind === "rehydration" ? Symbol() : null;
-    if (reminder) this.pendingReminders.set(entryId, reminder);
-    let ensureDelivery = false;
-    const previous = this.convergenceRequests.get(entryId) ?? Promise.resolve();
-    const next = previous
-      .catch(() => undefined)
-      .then(() => this.options.concurrency.serializeEntry(
-        entryId,
-        async () => {
-          if (reminder && this.pendingReminders.get(entryId) === reminder) this.pendingReminders.delete(entryId);
-          ({ ensureDelivery } = await this.convergeLocked(entryId, kind));
-        },
-      ))
-      .then(async () => {
-        if (ensureDelivery
-          && !this.options.authority.isHandoffScheduled()
-          && !this.options.authority.isDispatchPaused?.()) {
-          // Run delivery/room-move admission after releasing `serializeEntry` so
-          // pending room-move reconciliation can enter `entryConcurrency.runRoomMove`
-          // without deadlocking behind this convergence pass.
-          await this.options.delivery.start(entryId, "ensure");
-        }
-        if (!this.options.authority.isDispatchPaused?.()) {
-          const pending = await this.options.refreshManagedRuntime?.(entryId);
-          if (pending) {
-            // The agent is still to be replaced. It is tried again from here, so
-            // a turn held back for the replacement never waits on another event.
-            this.scheduleRecovery(entryId, pending.retryAfterMs);
-            if (pending.notice) await this.notices.record(entryId, [pending.notice]);
-          }
-        }
-        this.conflictRetryAttempts.delete(entryId);
-      })
-      .catch(async (error) => {
-        if (error instanceof ManifestConflictError) {
-          const attempts = (this.conflictRetryAttempts.get(entryId) ?? 0) + 1;
-          if (shouldScheduleConflictRetry(attempts)) {
-            if (!this.options.authority.isHandoffScheduled()
-              && !this.options.authority.isDispatchPaused?.()
-              && this.options.autoConverge) {
-              this.conflictRetryAttempts.set(entryId, attempts);
-              console.warn("[provider_execution] convergence_conflict_retry", JSON.stringify({
-                entryId,
-                kind,
-                attempt: attempts,
-                limit: CONVERGENCE_CONFLICT_RETRY_LIMIT,
-                error: error.message,
-              }));
-              // Queue the retry before `next` settles so `drainConvergence()`
-              // waits for it and the retry runs under `serializeEntry`.
-              this.request(entryId, kind);
-            } else {
-              this.conflictRetryAttempts.delete(entryId);
-            }
-            return;
-          }
-          this.conflictRetryAttempts.delete(entryId);
-          const exhausted = new ConvergenceConflictExhaustedError(
-            entryId,
-            CONVERGENCE_CONFLICT_RETRY_LIMIT,
-            error,
-          );
-          const current = await this.options.store.getEntry(entryId, "summary").catch(() => undefined);
-          const failure = current?.desired_state === "stopped"
-            ? new ProviderStopError(exhausted)
-            : exhausted;
-          await this.options.recordSchedulerFailure(
-            entryId,
-            failure,
-            "daemon-convergence",
-          ).catch(() => undefined);
-          return;
-        }
-        this.conflictRetryAttempts.delete(entryId);
-        await this.options.recordSchedulerFailure(
-          entryId,
-          error,
-          "daemon-convergence",
-        ).catch(() => undefined);
-      })
-      .finally(() => {
-        if (reminder && this.pendingReminders.get(entryId) === reminder) this.pendingReminders.delete(entryId);
-        if (this.convergenceRequests.get(entryId) === next) {
-          this.convergenceRequests.delete(entryId);
-        }
-      });
-    this.convergenceRequests.set(entryId, next);
+    this.requests.request(entryId, kind);
+  }
+
+  drainConvergence(): Promise<void> {
+    return this.requests.drain();
+  }
+
+  /** In-flight convergence is authority-fenced; handoff never waits on its transport. */
+  detachConvergence(): void {
+    this.requests.detach();
+    this.admissions.forgetAll();
   }
 
   scheduleRecovery(entryId: string, delayMs: number): void {
@@ -211,20 +115,6 @@ export class ProviderExecutionCoordinator {
 
   drainDispatches(entryIds?: readonly string[]): Promise<void> {
     return this.dispatches.drain(entryIds);
-  }
-
-  async drainConvergence(): Promise<void> {
-    while (this.convergenceRequests.size > 0) {
-      await Promise.all([...this.convergenceRequests.values()]);
-    }
-  }
-
-  /** In-flight convergence is authority-fenced; handoff never waits on its transport. */
-  detachConvergence(): void {
-    this.convergenceRequests.clear();
-    this.pendingReminders.clear();
-    this.admissions.forgetAll();
-    this.conflictRetryAttempts.clear();
   }
 
   noteRecordStopped(entryId: string): void {
@@ -288,7 +178,7 @@ export class ProviderExecutionCoordinator {
     if (!loaded) {
       this.admissions.forget(entryId);
       this.launches.forgetWorkspaceRetries(entryId);
-      this.conflictRetryAttempts.delete(entryId);
+      this.requests.forgetConflicts(entryId);
       return { ensureDelivery };
     }
     let { entry, version } = loaded;
@@ -448,5 +338,4 @@ export class ProviderExecutionCoordinator {
       launchProgress.settle(entry.id);
     }
   }
-
 }
