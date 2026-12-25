@@ -7,14 +7,12 @@ import { ExecutionProtocolError } from "./execution-protocol.js";
 import { ManifestConflictError } from "./manifest-store.js";
 import {
   validatedNativeRuntimeDeath,
-  sameProviderActionConnectionSnapshot,
   type ProviderActionHandle,
   type ProviderActionRef,
   type ProviderActionSpawn,
   type ProviderActionTerminal,
 } from "./provider-action-port.js";
 import { deriveProviderConfigurationSnapshot, entryLaunchPolicy } from "./provider-configuration.js";
-import { isCursorChildConnection } from "./provider-state-policy.js";
 import { DaemonFenceLostError } from "./singleton.js";
 import {
   assertSupervisedPermissionProfileAvailable,
@@ -35,12 +33,12 @@ import {
   WORKSPACE_REPOSITORY_RETRY_MS,
   computeCappedBackoffMs,
   evaluateFailedRestartGate,
-  evaluateRetirementHold,
   recordedProcessState,
   shouldScheduleConflictRetry,
 } from "./convergence-policy.js";
 import { launchProgress } from "./launch-progress.js";
 import { turnStartLatency } from "./turn-start-latency.js";
+import { AttachedProviderConvergence } from "./provider-execution/attached-provider.js";
 import {
   launchEntryIfCurrent,
   launchVersionedEntryIfCurrent,
@@ -108,8 +106,7 @@ export class ProviderExecutionCoordinator {
   private readonly convergenceRequests = new Map<string, Promise<void>>();
   private readonly pendingReminders = new Map<string, symbol>();
   private readonly recoveryTimers: RecoveryTimers;
-  /** When the wait for an ended runtime's last turn runs out, per runtime. */
-  private readonly retirementDeadlines = new WeakMap<ProviderActionHandle, number>();
+  private readonly attached: AttachedProviderConvergence;
   private readonly unattachableRechecks = new Map<string, number>();
   private readonly workspaceRepositoryRetries = new Map<string, number>();
   private readonly conflictRetryAttempts = new Map<string, number>();
@@ -128,6 +125,7 @@ export class ProviderExecutionCoordinator {
     this.returnedProviders = new ReturnedProviderFence(options);
     this.attachments = new ProviderAttach(options, this.dispatches, this.notices);
     this.recoveryTimers = new RecoveryTimers(options, (entryId) => this.request(entryId));
+    this.attached = new AttachedProviderConvergence(options, this.recoveryTimers, this.notices);
   }
 
   /** See `provider-execution/provider-refs.ts`. */
@@ -468,7 +466,7 @@ export class ProviderExecutionCoordinator {
       version = afterAttach.version;
     }
     if (handle) {
-      await this.convergeAttachedHandle(entry, version, handle, markEnsureDelivery);
+      await this.attached.converge(entry, version, handle, markEnsureDelivery);
       return;
     }
     if (kind === "rehydration" && this.admissions.failedIdentity(entry.id) !== undefined) {
@@ -484,239 +482,6 @@ export class ProviderExecutionCoordinator {
     } finally {
       launchProgress.settle(entry.id);
     }
-  }
-
-  private async convergeAttachedHandle(
-    initialEntry: DaemonManifestEntry,
-    initialVersion: number,
-    handle: ProviderActionHandle,
-    markEnsureDelivery: () => void,
-  ): Promise<void> {
-    let entry = initialEntry;
-    let version = initialVersion;
-    const grant = this.options.host.currentGrant(entry);
-    const daemonGeneration = this.options.authority.currentDaemonGeneration();
-    const controlEpoch = this.options.concurrency.currentControlEpoch(entry.id);
-    const requiresGrant = await this.options.host.requiresGrant(entry);
-    if (requiresGrant) {
-      if (!grant) return;
-      const binding = await this.options.bindings.get(entry.id);
-      const exactBinding = await this.hasExactHostBinding(entry, handle);
-      const supervisedSession = binding
-        ? await this.options.bindings.supervisedWorkerSession(entry.id)
-        : null;
-      const expiring = binding
-        ? await this.options.host.bearerNeedsRotation(entry, binding)
-        : false;
-      let minted: BoundWorkerAuthorization | null = null;
-      if ((!exactBinding || expiring) && entry.provider_ref?.execution_generation_id) {
-        const executionGenerationId = entry.provider_ref.execution_generation_id;
-        try {
-          minted = await this.options.host.mintSession(entry, executionGenerationId);
-          if (minted) {
-            await this.options.host.bindMintedSession(entry.id, minted);
-            const refreshed = await loadVersionedEntry(this.options, entry.id);
-            if (!refreshed) return;
-            entry = refreshed.entry;
-            version = refreshed.version;
-          }
-        } catch (error) {
-          if (this.options.authority.isHandoffScheduled()
-            || this.options.authority.currentDaemonGeneration() !== daemonGeneration
-            || this.options.concurrency.currentControlEpoch(entry.id) !== controlEpoch
-            || this.options.host.currentGrant(entry) !== grant) return;
-          const bearerExpiry = supervisedSession?.expires_at
-            ? Date.parse(supervisedSession.expires_at)
-            : Number.NaN;
-          if (binding && Number.isFinite(bearerExpiry) && bearerExpiry <= this.options.nowMs()) {
-            await this.options.host.blockExpiredAuthority(
-              entry,
-              `Worker bearer rotation failed after expiry: ${error instanceof Error ? error.message : "unknown error"}`,
-            );
-          }
-          // Rotation failures need the same durable, visible recovery path as
-          // a missing binding, even while the previous bearer is still valid.
-          await this.options.host.recordBindingRecoveryFailure(
-            entry.id,
-            executionGenerationId,
-            error,
-          );
-          return;
-        }
-      } else if (entry.provider_ref?.execution_generation_id
-        && this.options.host.awaitsBindingConfirmation(entry.id, entry.provider_ref.execution_generation_id)) {
-        // A bind that failed after saving its binding leaves that binding
-        // exact, so this retry has nothing to mint. Skipping the bind would
-        // also skip the bookkeeping that clears the bind's recovery latch.
-        const executionGenerationId = entry.provider_ref.execution_generation_id;
-        try {
-          await this.options.host.confirmExactBinding(entry.id, () => !this.options.authority.isHandoffScheduled()
-            && this.options.concurrency.currentControlEpoch(entry.id) === controlEpoch);
-          const refreshed = await loadVersionedEntry(this.options, entry.id);
-          if (!refreshed) return;
-          entry = refreshed.entry;
-          version = refreshed.version;
-        } catch (error) {
-          if (this.options.authority.isHandoffScheduled()
-            || this.options.authority.currentDaemonGeneration() !== daemonGeneration
-            || this.options.concurrency.currentControlEpoch(entry.id) !== controlEpoch
-            || this.options.host.currentGrant(entry) !== grant) return;
-          await this.options.host.recordBindingRecoveryFailure(entry.id, executionGenerationId, error);
-          return;
-        }
-      }
-      if (this.options.authority.isHandoffScheduled()
-        || this.options.authority.currentDaemonGeneration() !== daemonGeneration
-        || this.options.concurrency.currentControlEpoch(entry.id) !== controlEpoch
-        || this.options.host.currentGrant(entry) !== grant) return;
-      if (!await this.hasExactHostBinding(entry, handle, minted ?? undefined)) {
-        if (entry.provider_ref?.execution_generation_id) {
-          await this.options.host.recordBindingRecoveryFailure(entry.id,
-            entry.provider_ref.execution_generation_id,
-            new Error("Provider is running; its exact worker authority is not yet bound."));
-        }
-        return;
-      }
-    }
-    const installation = this.options.streams.currentInstallation(entry.id);
-    const typed = entry.delivery_mode === "daemon_inbox"
-      && installation?.handle === handle
-      && installation.authorityMode === "typed";
-    if (!typed && entry.observed_state !== handle.observedState) {
-      await this.options.transition(
-        entry.id,
-        handle.observedState,
-        entry.condition,
-        "reattached durable provider handle",
-        "daemon-convergence",
-        undefined,
-        version,
-      );
-    }
-    // A typed lane takes its state from execution facts, not from the handle.
-    // The one exception runs toward failure only: no turn can run on a handle
-    // that itself reports failed or stopped, and the fact that should have
-    // failed the entry can be lost, which left the agent looking alive and
-    // receiving nothing. Cursor is excluded: its handle ends only with a
-    // committed terminal, which the exit path already owns.
-    const typedHandleEnded = typed && entry.provider !== "cursor"
-      && ["failed", "stopped"].includes(handle.observedState);
-    const terminal = (typed && (["failed", "stopped"].includes(entry.observed_state) || typedHandleEnded))
-      || (!typed && (["failed", "stopped"].includes(handle.observedState)
-        || (handle.observedState === "idle" && !requiresGrant)));
-    if (terminal) {
-      if (await this.holdsRetirement(entry, handle, typedHandleEnded)) return;
-      await this.options.streams.fenceTerminalOnce(
-        handle,
-        `manifest:${entry.id}:reattached-terminal:${entry.provider_ref?.execution_generation_id ?? "unknown"}`,
-      );
-      return;
-    }
-    if (entry.desired_state === "running" && entry.delivery_mode === "daemon_inbox") {
-      // A turn an earlier runtime left open, once its message is settled, would
-      // refuse the next turn of this one. It is archived as soon as it is seen.
-      await this.notices.archiveExitedRuntimes(entry.id);
-      markEnsureDelivery();
-    }
-  }
-
-  /**
-   * Retiring a runtime stops its process, and two things can make that the
-   * wrong moment.
-   *
-   * Its message is still in flight: the inbox head has a turn started and no
-   * result saved. A stop now would land before the provider finished the turn,
-   * and the next message would wait behind a turn nobody can finish. Leave the
-   * runtime until the result is saved; delivery wakes convergence when it
-   * records one. The inbox is asked rather than the delivery lane, because a
-   * lane that lost its turn (a newly minted session takes its authority to
-   * record it) holds nothing while the provider is still working. The wait is
-   * bounded: a runtime that never reports the result is retired anyway, and
-   * the turn is then recovered from the provider's own record, never run
-   * again.
-   *
-   * The room refuses this agent's bearer: a handle that ended while its entry
-   * did not is left as it is. Replacing it is not what the room's answer asks
-   * for, and the daemon cannot tell an expired bearer from a session a room
-   * admin ended. A bearer that is due is still rotated above, on its
-   * schedule, and an entry that itself ended is still replaced, as both were
-   * before.
-   */
-  private async holdsRetirement(
-    entry: DaemonManifestEntry,
-    handle: ProviderActionHandle,
-    typedHandleEnded: boolean,
-  ): Promise<boolean> {
-    const head = await this.options.inbox.head(entry.id);
-    const decision = evaluateRetirementHold({
-      head,
-      nowMs: this.options.nowMs(),
-      existingDeadlineMs: this.retirementDeadlines.get(handle),
-      typedHandleEnded,
-      observedState: entry.observed_state,
-      roomRefusesAccess: this.options.delivery.roomRefusesAccess?.(entry.id) === true,
-    });
-    if (decision.deadlineMs !== undefined) this.retirementDeadlines.set(handle, decision.deadlineMs);
-    if (decision.hold && decision.delayMs !== undefined) {
-      this.scheduleRecovery(entry.id, decision.delayMs);
-    }
-    return decision.hold;
-  }
-
-  /** Delivery readiness comes from durable worker authority, never provider polling output. */
-  private async hasExactHostBinding(
-    entry: DaemonManifestEntry,
-    handle: ProviderActionHandle,
-    minted?: BoundWorkerAuthorization,
-  ): Promise<boolean> {
-    const ref = entry.provider_ref;
-    const grant = this.options.host.currentGrant(entry);
-    const daemonGeneration = this.options.authority.currentDaemonGeneration();
-    const controlEpoch = this.options.concurrency.currentControlEpoch(entry.id);
-    const cursorChildConnectionIsVolatile = entry.provider === "cursor"
-      && entry.delivery_mode === "daemon_inbox"
-      && isCursorChildConnection(ref?.provider_connection)
-      && isCursorChildConnection(handle.providerConnection)
-      && handle.pid === handle.providerConnection.pid;
-    if (!ref || !grant || entry.work_attempt_id !== ref.work_attempt_id
-      || this.options.streams.get(entry.id) !== handle
-      || handle.workAttemptId !== ref.work_attempt_id
-      || handle.providerContinuationId !== ref.provider_continuation_id
-      || (!cursorChildConnectionIsVolatile
-        && !sameProviderActionConnectionSnapshot(ref.provider_connection, handle.providerConnection))) return false;
-    const binding = await this.options.bindings.get(entry.id);
-    if (!binding || binding.entry_id !== entry.id || binding.room_id !== entry.room_id
-      || binding.work_attempt_id !== ref.work_attempt_id
-      || binding.execution_generation_id !== ref.execution_generation_id
-      || binding.api_url !== grant.apiUrl) return false;
-    const credential = await this.options.bindings.credentialFor(binding);
-    if (!credential || (minted && (binding.agent_session_id !== minted.agentSessionId
-      || binding.credential_ref !== minted.bearerId || credential !== minted.bearer))) return false;
-    const attempt = await this.options.durability.getAttempt(ref.work_attempt_id);
-    if (!attempt.execution_generations.some((candidate) =>
-      candidate.execution_generation_id === ref.execution_generation_id && !candidate.terminal)) return false;
-    if (entry.delivery_mode === "daemon_inbox") {
-      const cursor = await this.options.inbox.cursor(entry.id);
-      if (!cursor || cursor.agent_id !== entry.id || cursor.room_id !== entry.room_id) return false;
-    } else if (!await this.options.host.requiresGrant(entry) || !binding.room_cursor) return false;
-    if (!await this.options.authority.ownsDaemonGeneration(daemonGeneration)) return false;
-    const current = await this.options.store.getEntry(entry.id, "summary");
-    return Boolean(current && current.desired_state === "running"
-      && current.delivery_mode === entry.delivery_mode && current.room_id === entry.room_id
-      && current.work_attempt_id === ref.work_attempt_id
-      && current.provider_ref?.work_attempt_id === ref.work_attempt_id
-      && current.provider_ref.execution_generation_id === ref.execution_generation_id
-      && current.provider_ref.provider_continuation_id === ref.provider_continuation_id
-      && sameProviderActionConnectionSnapshot(current.provider_ref.provider_connection, ref.provider_connection)
-      && handle.workAttemptId === ref.work_attempt_id
-      && handle.providerContinuationId === ref.provider_continuation_id
-      && (sameProviderActionConnectionSnapshot(handle.providerConnection, ref.provider_connection)
-        || (cursorChildConnectionIsVolatile
-          && isCursorChildConnection(handle.providerConnection)
-          && handle.pid === handle.providerConnection.pid))
-      && this.options.streams.get(entry.id) === handle
-      && this.options.host.currentGrant(current) === grant
-      && this.options.concurrency.currentControlEpoch(entry.id) === controlEpoch);
   }
 
   /**
@@ -1345,7 +1110,7 @@ export class ProviderExecutionCoordinator {
     this.options.host.clearSuccessfulRecovery(entry.id);
     if (requiresGrant) {
       const current = await loadVersionedEntry(this.options, entry.id);
-      if (current) await this.convergeAttachedHandle(current.entry, current.version, handle, markEnsureDelivery);
+      if (current) await this.attached.converge(current.entry, current.version, handle, markEnsureDelivery);
       return;
     }
     const currentAfterLaunch = await loadVersionedEntry(this.options, entry.id);
