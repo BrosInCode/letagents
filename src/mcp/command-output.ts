@@ -18,8 +18,9 @@ export class CommandTimeoutError extends Error {
 /**
  * Runs a synchronous read that has a time limit and returns its text. When the
  * limit passes, a command that had already finished keeps its result: exit
- * code 0 returns its output, any other code throws as usual. Only a command
- * that was still running throws CommandTimeoutError.
+ * code 0 returns its output, any other code throws as usual. A command that
+ * was still running throws CommandTimeoutError. So does code 0 with no output:
+ * a command that ends right at the limit may have written text not read yet.
  */
 export function finishedCommandOutput(run: () => string): string {
   try {
@@ -27,7 +28,8 @@ export function finishedCommandOutput(run: () => string): string {
   } catch (error) {
     const failure = error as { code?: unknown; status?: unknown; stdout?: unknown };
     if (failure?.code !== "ETIMEDOUT" || (typeof failure.status === "number" && failure.status !== 0)) throw error;
-    if (failure.status === 0) return String(failure.stdout ?? "");
+    const output = failure.status === 0 ? String(failure.stdout ?? "") : "";
+    if (output.trim()) return output;
     throw new CommandTimeoutError({ cause: error });
   }
 }

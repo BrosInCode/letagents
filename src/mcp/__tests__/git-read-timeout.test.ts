@@ -47,14 +47,22 @@ const named = (command: string) => command.includes("user.name") ? "Git Person\n
 const unanswered = () => { throw timedOut(null, ""); };
 const heldPipe = (command: string) => { throw timedOut(0, named(command)); };
 
-test.after(() => rmSync(tempDir, { recursive: true, force: true }));
+test.after(() => {
+  try {
+    rmSync(tempDir, { recursive: true, force: true });
+  } catch (error) {
+    // Windows keeps the open local chat database locked until this process exits
+    // (EBUSY); the runner's temp directory is cleaned up with the job.
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EBUSY") throw error;
+  }
+});
 
 test("a finished command's output is returned while another process still holds its pipe", () => {
   const script = join(tempDir, "command.cjs");
   const pidFile = join(tempDir, "holder.pid");
-  // The holder outlives the read, however slow the machine is; the test ends it.
+  // The holder outlives the 15-second read; the test ends it, or it ends by itself.
   writeFileSync(script, `
-    const holder = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], {
+    const holder = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
       cwd: require("node:os").tmpdir(), detached: true, stdio: ["ignore", "inherit", "ignore"], windowsHide: true,
     });
     require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(holder.pid));
@@ -82,11 +90,17 @@ test("a command that failed while its pipe was held has no value either", async 
   await withGit(() => { throw timedOut(1, ""); }, async () => assert.equal(readCommandOutput("git config"), null));
 });
 
+test("a command that ended at the limit with nothing read is a timeout, not an empty answer", async () => {
+  await withGit(() => { throw timedOut(0, ""); }, async () => {
+    assert.throws(() => readCommandOutput("git config"), CommandTimeoutError);
+  });
+});
+
 test("a git that does not answer saves no worker, and the next try finds the right owner and the same worker", async () => {
   const input = { roomId: "room_local", registrationKey: "chat-key", displayName: "Tester" };
 
   await withGit(unanswered, async () => {
-    await assert.rejects(registerMcpWorker(input), /Git did not answer in time.*Try again/);
+    await assert.rejects(registerMcpWorker(input), /Git did not answer in time.*Try again.*start_device_auth.*LETAGENTS_AGENT_OWNER_LABEL/);
     await assert.rejects(ensureAgentIdentity(), /Try again/);
     await assert.rejects(ensureLocalWorkerAgentSession("room_local"), /Try again/);
     const passing = await ensureAgentIdentity({ allowUnconfirmed: true });

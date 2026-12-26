@@ -140,7 +140,9 @@ export async function resolveOwnerContext(
     if (!options.allowUnconfirmed) {
       throw new Error(
         "Git did not answer in time, so your local identity could not be confirmed. "
-        + "Try again with the same arguments. Saved identities have not been changed.",
+        + "Try again with the same arguments. Saved identities have not been changed. "
+        + "If git is always this slow here, sign in with start_device_auth, or set LETAGENTS_AGENT_OWNER_LABEL "
+        + "to your git user.name in this MCP server's environment and restart it; the same name keeps your saved workers.",
         { cause: error },
       );
     }
