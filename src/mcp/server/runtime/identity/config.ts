@@ -25,6 +25,14 @@ export const AGENT_OWNER_LABEL = (
 ).trim();
 export const EXPLICIT_AGENT_IDENTITY_KEY = getExplicitAgentIdentityStorageKey();
 
+/**
+ * A synchronous read ends when the command's output pipe closes, not when the
+ * command exits. On Windows another program that this process starts at the
+ * same moment (the permissions reader's PowerShell, from its worker thread)
+ * can inherit that pipe and hold it open for good, so the wait needs an end.
+ */
+const COMMAND_TIMEOUT_MS = 5_000;
+
 export function readCommandOutput(command: string, cwd = process.cwd()): string | null {
   // A remote session never runs programs on the API server.
   if (currentSessionScope()) return null;
@@ -34,6 +42,7 @@ export function readCommandOutput(command: string, cwd = process.cwd()): string 
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       encoding: "utf-8",
+      timeout: COMMAND_TIMEOUT_MS,
     }).trim();
     return output || null;
   } catch {

@@ -11,6 +11,8 @@ const readGitTopLevel: GitTopLevelReader = (dir) =>
     cwd: dir,
     stdio: ["pipe", "pipe", "pipe"],
     encoding: "utf-8",
+    // Without an end this can wait for good on Windows (see readCommandOutput).
+    timeout: 5_000,
   });
 
 export function resolveGitRoot(dir: string, readTopLevel: GitTopLevelReader = readGitTopLevel): string | null {

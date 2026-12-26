@@ -503,6 +503,9 @@ jobs:
       - name: Test MCP helpers
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
+        # The step takes under two minutes. A test file that hangs is ended and
+        # named after five (--test-timeout in test:mcp); this limit is the backstop.
+        timeout-minutes: 10
         run: npm run test:mcp
 
       # The build gate above has just built this checkout; the test packs it
