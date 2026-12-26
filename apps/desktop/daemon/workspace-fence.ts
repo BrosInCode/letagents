@@ -23,6 +23,14 @@ export type WorkspaceFenceHandle = {
 type FenceRecord = { owner: string; generation: number; pid: number; workspace_path: string; mode: WorkspaceFenceMode; scope: WorkspaceFenceScope; created_at: string };
 const MUTATION_LOCK_WAIT_MS = 5_000;
 const MUTATION_LOCK_RETRY_MS = 5;
+// Counted in reads, not time: a process that was stalled has not watched the lock.
+const UNWRITTEN_LOCK_READS = 100;
+// Windows answers an exclusive create with EPERM, not EEXIST, while the lock's
+// previous holder is deleting it (the name stays until that delete closes), and
+// with EBUSY or EACCES while a scanner has it open. The create made no file, so
+// waiting and trying again keeps the lock exclusive. On POSIX these codes mean a
+// lasting permission problem and are thrown at once.
+const WINDOWS_BUSY_LOCK_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 // A repository worktree root is the smallest namespace in which a worktree
 // can be substituted for another valid managed worktree.  Scoping here keeps
@@ -48,30 +56,67 @@ async function readRecord(path: string): Promise<FenceRecord | null> {
   } catch { return null; }
 }
 
-async function withMutationLock<T>(directory: string, operation: () => Promise<T>): Promise<T> {
+/** What the lock uses from its host; tests replace a part of it. */
+type MutationLockHost = { platform?: NodeJS.Platform; open?: typeof open; waitMs?: number };
+
+/**
+ * True when the lock file in the way has no owner any more. A lock that names a
+ * dead process is abandoned. One that cannot be read yet is different on
+ * Windows: its owner may be between creating it and writing its pid, or may be
+ * deleting it, so it is abandoned only when UNWRITTEN_LOCK_READS reads in a row
+ * find no pid in it. POSIX removes it at once, as before.
+ */
+async function lockAbandoned(lock: string, windows: boolean, unwritten: { reads: number }): Promise<boolean> {
+  let raw: string;
+  try { raw = await readFile(lock, "utf8"); }
+  catch { unwritten.reads = 0; return !windows; }
+  let value: unknown;
+  try { value = JSON.parse(raw); }
+  catch {
+    if (!windows) return true;
+    unwritten.reads += 1;
+    return unwritten.reads >= UNWRITTEN_LOCK_READS;
+  }
+  unwritten.reads = 0;
+  const pid = value && typeof value === "object" ? (value as { pid?: unknown }).pid : undefined;
+  if (typeof pid !== "number") return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error: unknown) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+}
+
+/** Runs `operation` as the only holder of the directory's lock. Exported for its tests. */
+export async function withMutationLock<T>(directory: string, operation: () => Promise<T>, host: MutationLockHost = {}): Promise<T> {
+  const windows = (host.platform ?? process.platform) === "win32";
+  const openLock = host.open ?? open;
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const lock = join(directory, ".mutation.lock");
-  const deadline = Date.now() + MUTATION_LOCK_WAIT_MS;
+  const deadline = Date.now() + (host.waitMs ?? MUTATION_LOCK_WAIT_MS);
+  const unwritten = { reads: 0 };
+  let refused: unknown = null;
   while (Date.now() < deadline) {
-    try {
-      const handle = await open(lock, "wx", 0o600);
-      try { await handle.writeFile(JSON.stringify({ pid: process.pid })); await handle.sync(); return await operation(); }
-      finally { await handle.close(); await rm(lock, { force: true }); }
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      try {
-        const value: unknown = JSON.parse(await readFile(lock, "utf8"));
-        const pid = value && typeof value === "object" ? (value as { pid?: unknown }).pid : undefined;
-        if (typeof pid === "number") { try { process.kill(pid, 0); } catch (inner: unknown) { if ((inner as NodeJS.ErrnoException).code === "ESRCH") { await rm(lock, { force: true }); continue; } } }
-      } catch { await rm(lock, { force: true }); continue; }
+    let handle: Awaited<ReturnType<typeof open>>;
+    try { handle = await openLock(lock, "wx", 0o600); }
+    catch (error: unknown) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      const busy = windows && WINDOWS_BUSY_LOCK_CODES.has(code);
+      if (code !== "EEXIST" && !busy) throw error;
+      refused = busy ? error : null;
+      if (busy) unwritten.reads = 0;
+      if (!busy && await lockAbandoned(lock, windows, unwritten)) { await rm(lock, { force: true }); continue; }
       // Fence transitions fsync their authority record while holding this lock.
       // A loaded filesystem can legitimately take longer than the predecessor's
       // fixed 64 ms retry window, especially when sibling workspaces start at
       // once. Keep the wait bounded, but size it for storage contention rather
       // than scheduler tick count.
       await new Promise((resolve) => setTimeout(resolve, MUTATION_LOCK_RETRY_MS));
+      continue;
     }
+    // Only the open above is tried again: an error from the operation is its own.
+    try { await handle.writeFile(JSON.stringify({ pid: process.pid })); await handle.sync(); return await operation(); }
+    finally { await handle.close(); await rm(lock, { force: true }); }
   }
+  // Still refused at the deadline: a lasting permission problem, reported as such.
+  if (refused) throw refused;
   throw new WorkspaceFenceError("Could not acquire workspace-fence mutation lock.");
 }
 
