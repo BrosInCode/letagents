@@ -783,7 +783,7 @@ for (const mode of ORIGIN_MODES) test(`rows added after the first pin keep their
  * `known` state only the read sites are compared: the separate admin lookup
  * reads a 503 as "not admin" but throws on a network failure.
  */
-test("every room access call site answers a network failure as it answers a 503", { skip, concurrency: false }, async () => {
+test("every room access call site answers a network failure as it answers a 503, but no stored admin row decides", { skip, concurrency: false }, async () => {
   originMode = "stored";
   const readSites: readonly CallSite[] = [
     "participant", "participant_fresh", "participant_strict", "live_recheck", "live_demo",
@@ -794,6 +794,7 @@ test("every room access call site answers a network failure as it answers a 503"
     timeout: () => new DOMException("The operation was aborted due to timeout", "TimeoutError"),
   };
   const differences: string[] = [];
+  const storedRowAnswers: string[] = [];
   for (const memory of ["cold", "known"] as const) {
     for (const roomKind of REPO_ROOM_KINDS) {
       for (const principal of PRINCIPALS) {
@@ -811,8 +812,11 @@ test("every room access call site answers a network failure as it answers a 503"
               githubUnreachable = failure;
               try { return await call(); } finally { githubUnreachable = null; }
             });
+            if (site === "tracker_admin_stored_row" && actual === "true") storedRowAnswers.push(`${roomKind} ${principal} ${name}`);
             // Authority revalidation throws on any network failure, so doubt never revokes.
             if (site === "participant_strict" && actual === "throw") continue;
+            // The stored admin row has no age limit: it decides during a 503, never while GitHub cannot be reached.
+            if (site === "tracker_admin_stored_row" && actual === "throw:GitHubAccessUnavailableError") continue;
             if (actual !== expected) differences.push(`${memory} ${roomKind} ${principal} ${site}: 503=${expected} ${name}=${actual}`);
           }
         }
@@ -820,6 +824,7 @@ test("every room access call site answers a network failure as it answers a 503"
     }
   }
   assert.deepEqual(differences, []);
+  assert.deepEqual(storedRowAnswers, [], "no stored admin row decided while GitHub could not be reached");
 });
 
 // ------------------------------------------------ gap fix A: activity stream

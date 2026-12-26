@@ -888,7 +888,8 @@ export async function isGitHubRepoCollaborator(input: {
 
 /** GitHub gave no answer to a role check: an outage, a rate limit or an expired token. */
 export class GitHubAccessUnavailableError extends Error {
-  constructor(status: number | null) {
+  /** The HTTP status, or null when no response arrived. */
+  constructor(readonly status: number | null) {
     super(`GitHub did not answer the repository role check${status ? ` (${status})` : ""}.`);
     this.name = "GitHubAccessUnavailableError";
   }
@@ -906,6 +907,11 @@ function isGitHubUnanswered(error: unknown): boolean {
   if (error.name === "TimeoutError") return true;
   if (!(error instanceof TypeError) || (error.message !== "fetch failed" && error.message !== "terminated")) return false;
   return error.cause === undefined || typeof (error.cause as { code?: unknown } | null)?.code === "string";
+}
+
+/** An unanswered check where no HTTP response arrived at all (not a 503 or a rate limit). */
+function isGitHubUnreachable(error: unknown): boolean {
+  return isGitHubUnanswered(error) && !(error instanceof GitHubAccessUnavailableError && error.status !== null);
 }
 
 /**
@@ -1149,6 +1155,8 @@ export async function resolveGitHubRepoRoomAccessDecision(input: {
   sessionAccount: RepoRoomAccessIdentity | null | undefined;
   freshCollaboratorCheck?: boolean;
   throwOnIndeterminate?: boolean;
+  /** Throw GitHubAccessUnavailableError when GitHub cannot be reached; a 503 still answers `repo_access_unavailable`. */
+  throwOnUnreachable?: boolean;
 }, deps: RepoRoomAccessDecisionDeps = {
   getVisibility: getGitHubRepoVisibility,
   isCollaborator: isGitHubRepoCollaborator,
@@ -1200,6 +1208,7 @@ export async function resolveGitHubRepoRoomAccessDecision(input: {
     // The request to GitHub failed: "unknown", as after a 503. Authority
     // revalidation keeps its throw.
     if (input.throwOnIndeterminate || !isGitHubUnanswered(error)) throw error;
+    if (input.throwOnUnreachable) throw new GitHubAccessUnavailableError(null);
     visibility = "unknown";
     visibilityUnanswered = true;
   }
@@ -1232,6 +1241,7 @@ export async function resolveGitHubRepoRoomAccessDecision(input: {
     } catch (error) {
       // Authority revalidation keeps its grant on an outage, by the throw.
       if (input.throwOnIndeterminate || !isGitHubUnanswered(error)) throw error;
+      if (input.throwOnUnreachable && isGitHubUnreachable(error)) throw new GitHubAccessUnavailableError(null);
       return { kind: "repo_access_unavailable" };
     }
     return allowed ? { kind: "allow" } : { kind: "repo_collaborator_required" };
@@ -1263,6 +1273,7 @@ export async function resolveGitHubRepoRoomAccessDecision(input: {
     // A GitHub outage is a retry, not "no access"; a dead or blocked token
     // came back as false above. Authority revalidation keeps its throw.
     if (input.throwOnIndeterminate || !isGitHubUnanswered(error)) throw error;
+    if (input.throwOnUnreachable && isGitHubUnreachable(error)) throw new GitHubAccessUnavailableError(null);
     return { kind: "repo_access_unavailable" };
   }
 

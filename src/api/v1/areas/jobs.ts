@@ -22,7 +22,8 @@ export const routes: readonly ApiRoute[] = [
     roomId: room.id,
     id,
     actor,
-    // A stored admin row decides when GitHub does not answer: cancelling stops work, it grants nothing.
+    // A stored admin row decides when GitHub answers with an error: cancelling
+    // stops work, it grants nothing. When GitHub cannot be reached: a retryable error.
     isRoomAdmin: async () => Boolean(account) && (await decideRoomAdmin({
       project: room, principal: roomAccessPrincipal(account), target: access, outage: "stored_row",
     })).role === "admin",
