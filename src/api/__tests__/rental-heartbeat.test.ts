@@ -25,6 +25,10 @@ import type {
   SessionRecord,
 } from "../rental/heartbeat.js";
 
+// The route tests import product code that needs DB_URL at import time. No
+// test here opens a connection, so the address points at a closed port.
+process.env.DB_URL ??= "postgresql://test:test@127.0.0.1:1/test";
+
 // ===== Mock session factory =====
 
 function makeSession(overrides: Record<string, unknown> = {}): SessionRecord & Record<string, unknown> {
@@ -414,7 +418,8 @@ describe("heartbeat route handler (p1.5)", () => {
     );
 
     await new Promise<void>((resolve) => {
-      server = app.listen(0, () => {
+      // Loopback only: see the same note in rental-budget-orchestrator.test.ts.
+      server = app.listen(0, "127.0.0.1", () => {
         const addr = server.address() as import("net").AddressInfo;
         baseUrl = `http://127.0.0.1:${addr.port}`;
         resolve();

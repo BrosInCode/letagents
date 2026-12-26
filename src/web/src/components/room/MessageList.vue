@@ -112,6 +112,7 @@ import { messageMatchesSearch } from './chat-message/formatting'
 import MessageInfoSurface from './MessageInfoSurface.vue'
 import { mergeMessageArrivalIds, watchMessageListGrowth } from './messageArrival'
 import { buildMessageThreadSummaries, messageThreadParentId, type MessageThreadSummary } from './messageThreading'
+import { compareMessages } from './messageOrder'
 import { createReadEvidenceReporter } from './readEvidence'
 import { injectRoomMessageLinkPreviews } from '@/composables/roomMessageLinkPreviews'
 import { injectRoomMessageReactions } from '@/composables/roomMessageReactions'
@@ -271,7 +272,7 @@ const loadedThreadRoots = ref(new Map<string, RoomMessage>())
 const openingThreadId = ref<string | null>(null)
 const threadOpenError = ref('')
 let threadRoomRevision = 0
-const allRootMessages = computed(() => [...new Map([...loadedThreadRoots.value.values(), ...props.messages].map(message => [message.id, message])).values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp) || Number(a.id.slice(4)) - Number(b.id.slice(4))))
+const allRootMessages = computed(() => [...new Map([...loadedThreadRoots.value.values(), ...props.messages].map(message => [message.id, message])).values()].sort(compareMessages))
 const openedThreads = ref(new Set<string>())
 const loadedThreadMessages = ref(new Map<string, RoomMessage[]>())
 function rememberThreadMessages(id: string, messages: RoomMessage[]) {

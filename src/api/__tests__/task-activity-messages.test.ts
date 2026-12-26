@@ -3,7 +3,12 @@ import test from "node:test";
 
 import type { AgentPromptKind } from "../../shared/room-agent-prompts.js";
 import type { Message, Project } from "../db.js";
-import { createTaskActivityMessageEmitters } from "../tasks/activity-messages.js";
+
+// The emitters' imports need DB_URL at import time, so they are imported after
+// this line. No test here opens a connection; the address is a closed port.
+process.env.DB_URL ??= "postgresql://test:test@127.0.0.1:1/test";
+
+const { createTaskActivityMessageEmitters } = await import("../tasks/activity-messages.js");
 
 interface EmittedMessage {
   projectId: string;
@@ -12,6 +17,7 @@ interface EmittedMessage {
   options?: {
     source?: string;
     agent_prompt_kind?: AgentPromptKind | null;
+    client_message_id?: string | null;
     notify_github_users?: Array<{ login: string; github_user_id: string | null }>;
   };
 }
@@ -100,7 +106,7 @@ test("emitTaskAnchoredMessage falls back to parent room without active focus", a
       projectId: "parent",
       sender: "letagents",
       text: "hello",
-      options: { source: undefined, agent_prompt_kind: "auto" },
+      options: { source: undefined, agent_prompt_kind: "auto", client_message_id: null },
     },
   ]);
 });
@@ -168,6 +174,26 @@ test("emitTaskAnchoredMessage passes notify_github_users to the parent-room mess
   assert.equal(emitted.length, 1);
   assert.equal(emitted[0]?.projectId, "parent");
   assert.deepEqual(emitted[0]?.options?.notify_github_users, notify);
+});
+
+test("emitTaskAnchoredMessage gives the message and its parent anchor their own client message ids", async () => {
+  const ids = { client_message_id: "event:1", parent_client_message_id: "event:1:parent" };
+
+  const focused = createHarness({
+    activeFocusRoom: makeFocusRoom({ focus_parent_visibility: "major_activity" }),
+  });
+  await focused.emitters.emitTaskAnchoredMessage("parent", "github", "update", task, ids);
+  assert.deepEqual(
+    focused.emitted.map((entry) => [entry.projectId, entry.options?.client_message_id]),
+    [["focus_1", "event:1"], ["parent", "event:1:parent"]]
+  );
+
+  const unfocused = createHarness();
+  await unfocused.emitters.emitTaskAnchoredMessage("parent", "github", "update", task, ids);
+  assert.deepEqual(
+    unfocused.emitted.map((entry) => [entry.projectId, entry.options?.client_message_id]),
+    [["parent", "event:1"]]
+  );
 });
 
 test("emitTaskLifecycleStatusMessage reuses task status formatting", async () => {
