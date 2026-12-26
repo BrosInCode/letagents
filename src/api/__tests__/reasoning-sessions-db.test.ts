@@ -164,7 +164,8 @@ test(
     assert.equal(appended?.session.latest_payload.blocker, "waiting on contract confirmation");
     assert.equal(appended?.session.status, "working");
 
-    const closedAt = new Date().toISOString();
+    // A past time, so that a store that puts its own time here is caught.
+    const closedAt = "2026-01-02T03:04:05.678Z";
     const closed = await updateReasoningSession({
       room_id: room.id,
       session_id: created.session.id,
