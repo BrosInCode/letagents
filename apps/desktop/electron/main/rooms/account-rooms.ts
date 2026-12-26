@@ -264,7 +264,10 @@ export async function listDesktopAccountRooms(
     // mirrors retain server authority and are not an offline account list.
     const localOnly = await listLocalRoomEntries({ includeArchived: options.includeArchived, unpublishedOnly: true });
     if (!localOnly.length) throw error;
-    return mergeDesktopAccountRoomEntries([], localOnly, options);
+    const deviceRooms = mergeDesktopAccountRoomEntries([], localOnly, options);
+    // The server refused the account: no server rooms is then the answer, not a missing part of it.
+    if (error instanceof DesktopApiError && error.status === 403) return deviceRooms;
+    return deviceRooms.map((room) => ({ ...room, serverListFailed: true }));
   }
   const localRooms = await listLocalRoomEntries({
     includeArchived: options.includeArchived,

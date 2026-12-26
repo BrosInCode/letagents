@@ -121,14 +121,10 @@ export function createStreamBarrier(
     const { pending, overflowed } = held.release();
     for (const buffered of pending) handleRoomStreamEvent(buffered);
     const roomKey = normalizeRoomIdentifier(roomIdentifier);
-    if (reconcilePending && (
-      roomKey
-      && stream.isRoom(roomKey)
-      && (stream.recoveryIsQueued(roomKey) || fullReadIsQueued(roomKey))
+    // One read covers every reason for it.
+    if (roomKey && stream.isRoom(roomKey) && (
+      overflowed || (reconcilePending && (stream.recoveryIsQueued(roomKey) || fullReadIsQueued(roomKey)))
     )) {
-      reconcile(roomIdentifier);
-    }
-    if (overflowed && stream.isRoom(roomKey)) {
       reconcile(roomIdentifier);
     }
   }

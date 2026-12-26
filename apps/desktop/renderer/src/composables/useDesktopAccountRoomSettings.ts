@@ -3,6 +3,7 @@ import type { DesktopAccountRoomEntry, DesktopRoomInfo, DesktopRoomSnapshot } fr
 import type { RoomEntry, SidebarEntry } from "../components/desktop/types";
 import { desktopIpc } from "../ipc/index.js";
 import type { FocusRoomConclusionInput } from "../domain/focus-room-conclusion";
+import { withoutAccountRoom } from "../domain/account-rooms";
 import { safeUserVisibleErrorDetail } from "../domain/user-visible-error";
 import {
   buildRoomPinMutation,
@@ -105,6 +106,7 @@ export function useDesktopAccountRoomSettings(options: DesktopAccountRoomSetting
     try {
       await desktopIpc.room.leaveAccountRoom(room.roomIdentifier);
       forgetRecentRootRoom(room.roomIdentifier);
+      removeFromLists(room.roomIdentifier);
       await options.refreshAccountRooms();
       settingsFeedback.value = { message: `Left ${room.displayName}.`, state: "success" };
     } catch (error) {
@@ -467,12 +469,7 @@ export function useDesktopAccountRoomSettings(options: DesktopAccountRoomSetting
       await desktopIpc.room.deleteAccountRoom(room.roomIdentifier, confirmation);
       committed = true;
       forgetRecentRootRoom(room.roomIdentifier);
-      options.accountRooms.value = options.accountRooms.value.filter(
-        (entry) => normalizeRoomIdentifier(entry.roomIdentifier) !== normalizeRoomIdentifier(room.roomIdentifier)
-      );
-      options.settingsAccountRooms.value = options.settingsAccountRooms.value.filter(
-        (entry) => normalizeRoomIdentifier(entry.roomIdentifier) !== normalizeRoomIdentifier(room.roomIdentifier)
-      );
+      removeFromLists(room.roomIdentifier);
 
       const deletedIdentifier = normalizeRoomIdentifier(room.roomIdentifier);
       const root = options.rootRoomSnapshot.value;
@@ -518,6 +515,12 @@ export function useDesktopAccountRoomSettings(options: DesktopAccountRoomSetting
 
   function settingsRoomActionKey(action: "delete" | "leave" | "pin" | "restore", room: Pick<DesktopAccountRoomEntry, "roomIdentifier">): string {
     return `${action}:${room.roomIdentifier}`;
+  }
+
+  /** The room is gone. The next list may fail to load, and a failed list keeps the rooms on screen. */
+  function removeFromLists(roomIdentifier: string): void {
+    options.accountRooms.value = withoutAccountRoom(options.accountRooms.value, roomIdentifier);
+    options.settingsAccountRooms.value = withoutAccountRoom(options.settingsAccountRooms.value, roomIdentifier);
   }
 
   function forgetRecentRootRoom(

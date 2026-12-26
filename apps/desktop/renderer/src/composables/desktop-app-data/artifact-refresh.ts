@@ -1,18 +1,18 @@
 import { getCurrentScope, onScopeDispose, watch } from "vue";
+import type { DesktopRoomSnapshot } from "../../../../electron/ipc-types";
 import { replaceSnapshotRoomArtifacts, snapshotMatchesRoom } from "../../domain/desktop-room-snapshots";
 import { normalizeRoomIdentifier } from "../../domain/sidebar-rooms";
 import { desktopIpc } from "../../ipc/index.js";
 import type { FollowedStream } from "./followed-stream";
 import type { HeldStreamEvents } from "./held-stream-events";
 import type { DesktopAppDataOptions } from "./options";
-import type { SelectedSnapshotStore } from "./selected-snapshot-store";
 
 /** Reads the room's artifacts again after an event about them, one read at a time. */
 export function createArtifactRefresh(
   options: Pick<DesktopAppDataOptions, "activeEntry" | "authStatus" | "selectedSnapshot" | "sessionGeneration">,
   stream: Pick<FollowedStream, "token">,
   held: Pick<HeldStreamEvents, "generation">,
-  setSelectedSnapshot: SelectedSnapshotStore["setSelectedSnapshot"],
+  setSelectedSnapshot: (snapshot: DesktopRoomSnapshot | null) => void,
 ) {
   let artifactRefreshContext = 0;
   let artifactRefreshDisposed = false;

@@ -277,6 +277,8 @@ export function createSelectedRoomRefresh(
   /** Whatever is being read for the selected room no longer goes on screen. */
   function dropSelectedSnapshotRequest(): void {
     selectedSnapshotRequestId += 1;
+    // The dropped read no longer owns the loading state, so it cannot end it.
+    selectedSnapshotLoading.value = false;
   }
 
   return { dropSelectedSnapshotRequest, refreshSelectedSnapshot, selectedSnapshotLoading };

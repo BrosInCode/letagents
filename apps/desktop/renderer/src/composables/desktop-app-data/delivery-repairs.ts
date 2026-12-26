@@ -1,3 +1,4 @@
+import { getCurrentScope, onScopeDispose } from "vue";
 import type { DesktopRoomSnapshot } from "../../../../electron/ipc-types";
 import { normalizeRoomIdentifier } from "../../domain/sidebar-rooms";
 import { desktopIpc } from "../../ipc/index.js";
@@ -22,6 +23,12 @@ export function createDeliveryRepairs(
   retry: (roomIdentifier: string) => void,
 ) {
   const pendingDeliveryRepairs = new Map<string, PendingDeliveryRepairState>();
+  let disposed = false;
+
+  if (getCurrentScope()) onScopeDispose(() => {
+    disposed = true;
+    clearPendingDeliveryRepairs();
+  });
 
   function clearPendingDeliveryRepair(roomKey: string): void {
     const pending = pendingDeliveryRepairs.get(roomKey);
@@ -50,7 +57,8 @@ export function createDeliveryRepairs(
     const roomKey = normalizeRoomIdentifier(roomIdentifier);
     const pending = roomKey ? pendingDeliveryRepairs.get(roomKey) : null;
     if (
-      !roomKey
+      disposed
+      || !roomKey
       || !pending
       || pending.token !== token
       || pending.retryTimer

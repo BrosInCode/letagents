@@ -14,6 +14,7 @@ import { createStreamEvents } from "./desktop-app-data/stream-events";
 import { createStreamBarrier } from "./desktop-app-data/stream-barrier";
 import { createStreamReconciliation } from "./desktop-app-data/stream-reconciliation";
 import { createSelectedRoomRefresh } from "./desktop-app-data/selected-room-refresh";
+import { createAccountRoomLists } from "./desktop-app-data/account-room-lists";
 import { createFullLoad } from "./desktop-app-data/full-load";
 import { createAccountRoomsRefresh } from "./desktop-app-data/account-rooms-refresh";
 import { createRoomChanges } from "./desktop-app-data/room-changes";
@@ -29,6 +30,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
 
   const reads = createSnapshotReads(options);
   const context = createRootRoomContext(options, reads);
+  const lists = createAccountRoomLists(options);
   const stream = createFollowedStream();
   const held = createHeldStreamEvents(options);
   // Made before the store, so that its watcher runs before the store's watchers.
@@ -61,7 +63,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   const { syncSelectedRoomStream } = barrier;
 
   const reconciliation = createStreamReconciliation(options, stream, held, {
-    barrier, events, fullReads, reads, repairs, store, refreshAccountRooms: () => refreshAccountRooms(),
+    barrier, events, fullReads, lists, reads, repairs, store, refreshAccountRooms: () => refreshAccountRooms(),
   });
   const { readSelectedRoomThroughStream, scheduleRoomStreamReconciliation } = reconciliation;
 
@@ -69,10 +71,10 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
   const { dropSelectedSnapshotRequest, refreshSelectedSnapshot, selectedSnapshotLoading } = selection;
 
   const { refresh } = createFullLoad(options, stream, held, {
-    barrier, context, fullReads, reads, repairs, store, selection,
+    barrier, context, fullReads, lists, reads, repairs, store, selection,
   });
 
-  const { refreshAccountRooms } = createAccountRoomsRefresh(options, { refresh, refreshSelectedSnapshot });
+  const { refreshAccountRooms } = createAccountRoomsRefresh(options, lists, { refresh, refreshSelectedSnapshot });
 
   const {
     handleContentDeleted, handleMessageSent, handleRefreshRoom, handleRoomRenamed, refreshActiveRoom,

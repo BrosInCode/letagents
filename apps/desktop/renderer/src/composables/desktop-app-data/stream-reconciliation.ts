@@ -5,6 +5,7 @@ import {
   snapshotMatchesRoom,
 } from "../../domain/desktop-room-snapshots";
 import { normalizeRoomIdentifier } from "../../domain/sidebar-rooms";
+import type { AccountRoomLists } from "./account-room-lists";
 import type { DeliveryRepairs } from "./delivery-repairs";
 import type { FollowedStream } from "./followed-stream";
 import type { FullReads } from "./full-reads";
@@ -19,6 +20,7 @@ interface StreamReconciliationParts {
   barrier: Pick<StreamBarrier, "syncSelectedRoomStream">;
   events: Pick<ReturnType<typeof createStreamEvents>, "handleRoomStreamEvent">;
   fullReads: Pick<FullReads, "dropQueuedFullRead" | "fullReadIsQueued" | "gapReadOptions" | "noteFullReadOnScreen" | "queueFullRead">;
+  lists: Pick<AccountRoomLists, "forgetRoom">;
   reads: Pick<SnapshotReads, "getRoomSnapshot">;
   repairs: Pick<DeliveryRepairs,
     "acknowledgeStreamGapRepairFromSnapshot" | "pendingRepairTokenFor" | "schedulePendingDeliveryRepair">;
@@ -38,6 +40,7 @@ export function createStreamReconciliation(
   const { syncSelectedRoomStream } = parts.barrier;
   const { handleRoomStreamEvent } = parts.events;
   const { dropQueuedFullRead, fullReadIsQueued, gapReadOptions, noteFullReadOnScreen, queueFullRead } = parts.fullReads;
+  const { forgetRoom } = parts.lists;
   const { getRoomSnapshot } = parts.reads;
   const { acknowledgeStreamGapRepairFromSnapshot, pendingRepairTokenFor, schedulePendingDeliveryRepair } = parts.repairs;
   const {
@@ -57,6 +60,14 @@ export function createStreamReconciliation(
     // A full read that waited for an earlier read is this read: it begins now.
     const refresh = fullRead || fullReadIsQueued(roomKey);
     if (refresh) dropQueuedFullRead();
+    // One read follows this one at most: it begins after everything this read
+    // met, also a newer repair token.
+    let followed = false;
+    const readAgain = () => {
+      if (followed) return;
+      followed = true;
+      scheduleRoomStreamReconciliation(roomIdentifier);
+    };
     try {
       // Content deletion replaces the room's messages and keeps the full read; so does an explicit refresh.
       const read = await getRoomSnapshot(
@@ -78,6 +89,7 @@ export function createStreamReconciliation(
         dropCachedPaint();
         setSelectedSnapshot(snapshot);
         if (snapshotMatchesRoom(options.rootRoomSnapshot.value, roomIdentifier)) options.rootRoomSnapshot.value = snapshot;
+        forgetRoom(roomIdentifier);
         await syncSelectedRoomStream(null);
         void refreshAccountRooms().catch(() => undefined);
         return;
@@ -105,7 +117,7 @@ export function createStreamReconciliation(
       }
       const { pending, overflowed } = held.release();
       for (const buffered of pending) handleRoomStreamEvent(buffered);
-      if (overflowed) scheduleRoomStreamReconciliation(roomIdentifier);
+      if (overflowed) readAgain();
       if (roomKey) {
         stream.settleRecoveries(roomKey);
       }
@@ -117,7 +129,7 @@ export function createStreamReconciliation(
           stream.isRoom(roomKey)
           && (overflowed || fullReadIsQueued(roomKey))
         ) {
-          scheduleRoomStreamReconciliation(roomIdentifier);
+          readAgain();
         }
       }
       // A repair token this read could not close: one that arrived while the
@@ -132,9 +144,7 @@ export function createStreamReconciliation(
         if (pendingToken !== null) {
           if (pendingToken !== deliveryRepairToken) {
             // With no token of its own, a read that a newer read replaced leaves the token to that read.
-            if (deliveryRepairToken !== null || generation === held.generation) {
-              scheduleRoomStreamReconciliation(roomIdentifier);
-            }
+            if (deliveryRepairToken !== null || generation === held.generation) readAgain();
           } else {
             schedulePendingDeliveryRepair(roomIdentifier, deliveryRepairToken);
           }

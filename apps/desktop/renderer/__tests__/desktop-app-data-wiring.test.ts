@@ -19,6 +19,7 @@ import type {
   RepoStatus,
   WorkerSnapshot,
 } from "../../electron/ipc-types";
+import { formatDesktopIpcError } from "../../electron/ipc-error";
 import type { RoomEntry, SidebarEntry } from "../src/components/desktop/types";
 import { activityUnread } from "../../../../shared/ui/activity/unread";
 import { SERVER_LIST_PENDING_MESSAGE } from "../../../../shared/local-room-identity.mjs";
@@ -170,14 +171,17 @@ function createDesk(options: DeskOptions = {}) {
     async answerLoad({ snapshot = room("main"), rooms = [accountRoom("main")] }: {
       snapshot?: DesktopRoomSnapshot; rooms?: DesktopAccountRoomEntry[];
     } = {}): Promise<void> {
+      await this.answerLoadWithoutRooms(signedIn("ana"), snapshot);
+      await this.answer("rooms", rooms);
+    },
+    async answerLoadWithoutRooms(auth = signedIn("ana"), snapshot = room("main")): Promise<void> {
       if (this.waiting("read").length) await this.answer("read", snapshot);
       if (this.waiting("git").length) await this.answer("git", gitStatus("/work/main"));
       await this.answer("appInfo", { workspaceRoot: "/work" });
       await this.answer("workers", [{ id: "worker_1" }]);
       await this.answer("diagnostics", { ok: true });
-      await this.answer("auth", signedIn("ana"));
+      await this.answer("auth", auth);
       await this.answer("setup", { completed: true, completedAt: null, selectedTargetId: null, targets: [] });
-      await this.answer("rooms", rooms);
     },
     /** Follows the room's stream, answers its start, and forgets the log so far. */
     async follow(roomIdentifier: string): Promise<void> {
@@ -226,6 +230,24 @@ function taskEvent(roomIdentifier: string, id: string): DesktopRoomStreamEvent {
   return { type: "task_update", roomIdentifier, task: task(id) };
 }
 
+function showRooms(desk: Desk, rooms: DesktopAccountRoomEntry[]): void {
+  desk.settingsAccountRooms.value = rooms;
+  desk.accountRooms.value = rooms.filter((entry) => !entry.archived);
+}
+
+/** Opens a focus room, so that a later refresh paints its kept copy. */
+async function openAndKeep(desk: Desk, snapshot: DesktopRoomSnapshot): Promise<void> {
+  void desk.state.refreshSelectedSnapshot();
+  await desk.answer("stream");
+  await desk.answer("read", snapshot);
+  desk.forget();
+}
+
+/** Answers for the reads of a full load that a test resolves by hand; any other read gets `{}`. */
+const loadAnswers: Record<string, unknown> = {
+  read: room("main"), auth: signedIn("ana"), setup: { completed: true, targets: [] }, rooms: [],
+};
+const roomIds = (rooms: DesktopAccountRoomEntry[]) => rooms.map(({ roomIdentifier }) => roomIdentifier);
 const messageIds = (snapshot: DesktopRoomSnapshot | null) => snapshot?.messages.map(({ id }) => id) ?? [];
 const taskIds = (snapshot: DesktopRoomSnapshot | null) => snapshot?.tasks.map(({ id }) => id) ?? [];
 
@@ -410,6 +432,76 @@ describe("desktop app data: sign-out and account change during a load", () => {
     assert.deepEqual(desk.log, ["loading=false"]);
   });
 
+  it("confirms no gap of the next session with the second read of the load before", async () => {
+    // A folder's room that came before the room list is read twice.
+    const id = "local-project-0123456789";
+    const desk = createDesk({ root: null, rootRoomIdentifier: id, entry: parentEntry(id) });
+    void desk.state.refresh();
+    desk.emit(gap(id, 7));
+    await desk.answer("stream");
+    await desk.answerLoad({ snapshot: refused(id, null) });
+    assert.deepEqual(desk.asked("read"), [id, id]);
+    const second = desk.waiting("read")[0]!;
+    desk.state.invalidateSession();
+    void desk.state.syncSelectedRoomStream(id);
+    desk.emit(gap(id, 7));
+    second.resolve(room(id));
+    await settle();
+    assert.deepEqual(desk.asked("repair"), []);
+  });
+
+  it("keeps the loading state of the newest load when an older one ends, with or without a sign-out", async () => {
+    for (const signOut of [true, false]) {
+      for (const fails of [true, false]) {
+        const desk = createDesk();
+        const first = outcome(desk.state.refresh());
+        await desk.answer("stream");
+        if (signOut) desk.state.invalidateSession();
+        const second = outcome(desk.state.refresh());
+        await desk.answer("stream");
+        if (fails) await desk.refuse("auth", "offline");
+        else for (const name of ["read", "git", "appInfo", "workers", "diagnostics", "auth", "setup", "rooms"]) {
+          // The oldest open request of a name is the first load's; the two loads share one Git read.
+          await desk.answer(name, loadAnswers[name] ?? {});
+        }
+        assert.equal(first.value, fails ? "failed: offline" : "done");
+        assert.equal(second.value, "open");
+        assert.equal(desk.loading.value, true, "the newest load still runs");
+        for (const call of desk.waiting()) {
+          call.resolve(loadAnswers[call.name] ?? {});
+        }
+        await settle();
+        assert.equal(second.value, "done");
+        assert.equal(desk.loading.value, false);
+        desk.close();
+      }
+    }
+  });
+
+  it("turns the selected room's loading state off when the session ends during its read", async () => {
+    for (const entry of [focusEntry("focus"), parentEntry("other")]) {
+      for (const fails of [true, false]) {
+        const desk = createDesk({ entry });
+        void outcome(desk.state.refreshSelectedSnapshot());
+        if (entry.kind === "focus") await desk.answer("stream");
+        assert.equal(desk.state.selectedSnapshotLoading.value, true);
+        desk.state.invalidateSession();
+        assert.equal(desk.state.selectedSnapshotLoading.value, false);
+        // The next session's read owns the state; the end of the old one does not touch it.
+        void desk.state.refreshSelectedSnapshot();
+        if (entry.kind === "focus") await desk.answer("stream");
+        assert.equal(desk.state.selectedSnapshotLoading.value, true);
+        if (fails) await desk.refuse("read");
+        else await desk.answer("read", room(entry.roomIdentifier!));
+        if (entry.kind === "parent") await desk.answer("git", null);
+        assert.equal(desk.state.selectedSnapshotLoading.value, true);
+        await desk.answer("read", room(entry.roomIdentifier!));
+        assert.equal(desk.state.selectedSnapshotLoading.value, false);
+        desk.close();
+      }
+    }
+  });
+
   it("does not show a room that was read for the account that signed out", async () => {
     for (const entry of [focusEntry("focus"), parentEntry("other")]) {
       const desk = createDesk({ entry });
@@ -525,6 +617,34 @@ describe("desktop app data: a room switch during a load", () => {
     }
   });
 
+  it("ignores a focus room that was left while the confirmation of its gap ran", async () => {
+    const desk = createDesk({ entry: focusEntry("focus_a") });
+    void desk.state.refreshSelectedSnapshot();
+    desk.emit(gap("focus_a", 5));
+    await desk.answer("stream");
+    await desk.answer("read", room("focus_a", { messages: ["msg_1"] }));
+    desk.activeEntry.value = focusEntry("focus_b");
+    const shown = desk.selectedSnapshot.value;
+    await desk.answer("repair");
+    assert.equal(desk.selectedSnapshot.value, shown);
+    assert.deepEqual(messageIds(shown), []);
+  });
+
+  it("keeps waiting for the newest stream start when an older one answers", async () => {
+    const desk = createDesk({ entry: focusEntry("focus") });
+    void desk.state.refreshSelectedSnapshot();
+    void desk.state.refreshSelectedSnapshot(undefined, { fresh: true });
+    await desk.answer("stream");
+    // The newest read has not begun, so it covers this gap and its end.
+    desk.emit(gap("focus", 5));
+    desk.emit({ type: "open", roomIdentifier: "focus", checkpoint: null, gap: false, verified: true });
+    await desk.answer("stream");
+    await desk.answer("read", room("focus"));
+    await desk.answer("read", room("focus"));
+    await desk.answer("repair");
+    assert.deepEqual(desk.asked("read"), ["focus", "focus"], "one read for each request, and none for the gap");
+  });
+
   it("makes another main room the root, writes it before it opens the entry, and remembers its name", async () => {
     const desk = createDesk({ entry: parentEntry("Alias-Name") });
     void desk.state.refreshSelectedSnapshot();
@@ -617,6 +737,59 @@ describe("desktop app data: a room switch during a load", () => {
   });
 });
 
+describe("desktop app data: the painted copy of a room", () => {
+  /** Opens "other" and then "main", so that both have a kept copy, and paints "other" while its read runs. */
+  async function paintOther(): Promise<Desk> {
+    const desk = createDesk();
+    for (const [name, id] of [["other", "msg_1"], ["main", "msg_9"]]) {
+      desk.activeEntry.value = parentEntry(name!);
+      void desk.state.refreshSelectedSnapshot();
+      await desk.answer("read", room(name!, { messages: [id!] }));
+      await desk.answer("git", null);
+    }
+    desk.activeEntry.value = parentEntry("other");
+    void desk.state.refreshSelectedSnapshot();
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_1"]);
+    desk.forget();
+    return desk;
+  }
+
+  it("gives way to the main room's own copy when that arrives first", async () => {
+    const desk = await paintOther();
+    desk.rootRoomSnapshot.value = room("other", { messages: ["msg_2"] });
+    void desk.state.refreshSelectedSnapshot();
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_2"]);
+  });
+
+  it("counts only while its own room is on screen", async () => {
+    const desk = await paintOther();
+    // Written from outside the data layer: a live main room is on screen now.
+    desk.selectedSnapshot.value = room("main", { messages: ["msg_9"], tasks: ["task_live"] });
+    const live = desk.selectedSnapshot.value;
+    desk.activeEntry.value = parentEntry("main");
+    void desk.state.refreshSelectedSnapshot();
+    assert.equal(desk.selectedSnapshot.value, live, "the older root copy does not replace it");
+  });
+
+  it("is over once a read after a deletion replaced it: the next gap reads only what the stream feeds", async () => {
+    const desk = createDesk({ entry: focusEntry("focus") });
+    void desk.state.refreshSelectedSnapshot();
+    await desk.answer("stream");
+    await desk.answer("read", room("focus", { messages: ["msg_1", "msg_2"] }));
+    desk.selectedSnapshot.value = room("main");
+    void desk.state.refreshSelectedSnapshot();
+    await desk.answer("stream");
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_1", "msg_2"], "painted");
+    void desk.state.handleContentDeleted("focus");
+    desk.waiting("read")[1]!.resolve(room("focus", { messages: ["msg_1"] }));
+    await settle();
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_1"]);
+    desk.forget();
+    desk.emit(gap("focus", 1));
+    assert.deepEqual(desk.calls.map(({ name, args }) => [name, ...args]), [["read", "focus", { sources: "stream_fed" }]]);
+  });
+});
+
 describe("desktop app data: the folder's Git status", () => {
   it("shares one slow status between the main room and the room opened after it, which does not wait", async () => {
     const desk = createDesk({ entry: parentEntry("other") });
@@ -688,7 +861,7 @@ describe("desktop app data: the folder's Git status", () => {
 });
 
 describe("desktop app data: the account's room list", () => {
-  it("keeps the same lists when nothing changed, and empties them when the read fails", async () => {
+  it("keeps the same lists when nothing changed, and when the read fails", async () => {
     const desk = createDesk();
     void desk.state.refreshAccountRooms();
     await desk.answer("rooms", [accountRoom("main"), accountRoom("old", { archived: true })]);
@@ -701,7 +874,200 @@ describe("desktop app data: the account's room list", () => {
     assert.equal(desk.log.some((line) => line.startsWith("write")), false);
     void desk.state.refreshAccountRooms();
     await desk.refuse("rooms");
+    assert.equal(desk.accountRooms.value, visible);
+    assert.equal(desk.settingsAccountRooms.value, all);
+  });
+
+  it("keeps the lists when the full load cannot read them, and still loads the rest", async () => {
+    const desk = createDesk();
+    showRooms(desk, [accountRoom("main"), accountRoom("other"), accountRoom("old", { archived: true })]);
+    const load = outcome(desk.state.refresh());
+    await desk.answer("stream");
+    await desk.answerLoadWithoutRooms();
+    await desk.refuse("rooms");
+    assert.equal(load.value, "done");
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["main", "other"]);
+    assert.deepEqual(roomIds(desk.settingsAccountRooms.value), ["main", "other", "old"]);
+    assert.ok(desk.appInfo.value);
+  });
+
+  it("still paints the kept copy of a room after the list could not be read", async () => {
+    const desk = createDesk({ entry: focusEntry("focus") });
+    showRooms(desk, [accountRoom("main", { focusRooms: [{ roomIdentifier: "focus" }] as never })]);
+    void desk.state.refreshSelectedSnapshot();
+    await desk.answer("stream");
+    await desk.answer("read", room("focus", { messages: ["msg_1"] }));
+    void desk.state.refreshAccountRooms();
+    await desk.refuse("rooms");
+    desk.selectedSnapshot.value = room("main");
+    void desk.state.refreshSelectedSnapshot();
+    assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_1"]);
+  });
+
+  it("keeps the server's rooms when the answer holds only this device's rooms", async () => {
+    const server = accountRoom("shared", { source: "joined", displayName: "Server name" });
+    const localRoom = (id: string, more: Partial<DesktopAccountRoomEntry> = {}) => accountRoom(id, { source: "local", ...more });
+    const marked = (entry: DesktopAccountRoomEntry) => ({ ...entry, serverListFailed: true });
+    for (const read of ["poll", "load"] as const) {
+      const desk = createDesk();
+      showRooms(desk, [localRoom("mine"), accountRoom("main"), server]);
+      const partial = [marked(localRoom("new")), marked(localRoom("mine", { archived: true })), marked(localRoom("shared"))];
+      if (read === "poll") {
+        void desk.state.refreshAccountRooms();
+        await desk.answer("rooms", partial);
+      } else {
+        void desk.state.refresh();
+        await desk.answer("stream");
+        await desk.answerLoad({ rooms: partial });
+      }
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["new", "main", "shared"], read);
+      assert.deepEqual(roomIds(desk.settingsAccountRooms.value), ["new", "mine", "main", "shared"], read);
+      assert.equal(desk.accountRooms.value.at(-1)?.displayName, "Server name", "the server's entry wins over the local record");
+      assert.equal(desk.settingsAccountRooms.value.some((entry) => "serverListFailed" in entry), false);
+      // The server answers again: its list replaces everything.
+      void desk.state.refreshAccountRooms();
+      await desk.answer("rooms", [localRoom("new"), accountRoom("main")]);
+      assert.deepEqual(roomIds(desk.settingsAccountRooms.value), ["new", "main"], read);
+      desk.close();
+    }
+  });
+
+  it("empties the lists at once when the server refuses the account", async () => {
+    for (const status of [401, 403]) {
+      for (const read of ["poll", "load"] as const) {
+        const desk = createDesk();
+        showRooms(desk, [accountRoom("main"), accountRoom("other")]);
+        if (read === "poll") void desk.state.refreshAccountRooms();
+        else {
+          void desk.state.refresh();
+          await desk.answer("stream");
+          await desk.answerLoadWithoutRooms();
+        }
+        await desk.refuse("rooms", formatDesktopIpcError({
+          code: status === 401 ? "unauthorized" : "forbidden", status, reason: null, message: "No access.",
+        }));
+        assert.deepEqual(desk.accountRooms.value, [], `${read} ${status}`);
+        assert.deepEqual(desk.settingsAccountRooms.value, [], `${read} ${status}`);
+        desk.close();
+      }
+    }
+  });
+
+  it("removes a room that is gone from a list that could be read, and all rooms from an empty one", async () => {
+    const desk = createDesk();
+    showRooms(desk, [accountRoom("main"), accountRoom("other")]);
+    void desk.state.refreshAccountRooms();
+    await desk.answer("rooms", [accountRoom("main")]);
+    assert.deepEqual(roomIds(desk.settingsAccountRooms.value), ["main"]);
+    void desk.state.refreshAccountRooms();
+    await desk.answer("rooms", []);
     assert.deepEqual(desk.settingsAccountRooms.value, []);
+  });
+
+  it("removes a deleted room at once, also when the list cannot be read after it", async () => {
+    for (const code of ["ROOM_DELETED", "ROOM_NOT_FOUND"]) {
+      const desk = createDesk();
+      showRooms(desk, [accountRoom("main"), accountRoom("other", { focusRooms: [{ roomIdentifier: "main" }, { roomIdentifier: "stays" }] as never })]);
+      await desk.follow("main");
+      void desk.state.handleContentDeleted("main");
+      const deleted = refused("main", 404);
+      deleted.access.code = code;
+      await desk.answer("read", deleted);
+      await desk.answer("stream");
+      await desk.refuse("rooms");
+      for (const list of [desk.accountRooms.value, desk.settingsAccountRooms.value]) {
+        assert.deepEqual(roomIds(list), ["other"]);
+        assert.deepEqual(list[0]?.focusRooms.map(({ roomIdentifier }) => roomIdentifier), ["stays"]);
+      }
+      desk.close();
+    }
+  });
+
+  it("never keeps one account's rooms for another account", async () => {
+    const desk = createDesk();
+    showRooms(desk, [accountRoom("private")]);
+    void desk.state.refreshAccountRooms();
+    desk.authStatus.value = signedIn("ben");
+    assert.deepEqual([desk.accountRooms.value, desk.settingsAccountRooms.value], [[], []], "gone in the same step");
+    await desk.answer("rooms", [accountRoom("private")]);
+    assert.deepEqual(desk.accountRooms.value, [], "a list asked for by the account before is dropped");
+
+    // The full load finds out that another account is signed in, or none.
+    for (const status of [signedIn("ben"), { ...signedIn("ana"), authenticated: false }, { ...signedIn("ana"), apiUrl: "https://other.test" }]) {
+      const other = createDesk();
+      showRooms(other, [accountRoom("private")]);
+      void other.state.refresh();
+      await other.answer("stream");
+      await other.answerLoadWithoutRooms(status);
+      await other.refuse("rooms");
+      assert.deepEqual([other.accountRooms.value, other.settingsAccountRooms.value], [[], []]);
+      other.close();
+    }
+  });
+
+  it("ignores a list that was asked for before the one on screen, from a poll or a full load", async () => {
+    const startPoll = async (desk: Desk) => { void desk.state.refreshAccountRooms(); };
+    const startLoad = async (desk: Desk) => {
+      void desk.state.refresh();
+      await desk.answer("stream");
+    };
+    for (const [older, newer] of [[startPoll, startPoll], [startLoad, startPoll], [startPoll, startLoad]]) {
+      for (const [before, now] of [[["main", "gone"], ["main"]], [["main"], ["main", "new"]]]) {
+        const desk = createDesk();
+        showRooms(desk, before!.map((id) => accountRoom(id)));
+        await older!(desk);
+        await newer!(desk);
+        const [first, second] = desk.waiting("rooms");
+        second!.resolve(now!.map((id) => accountRoom(id)));
+        if (newer === startLoad) await desk.answerLoadWithoutRooms();
+        await settle();
+        assert.deepEqual(roomIds(desk.accountRooms.value), now);
+        first!.resolve(before!.map((id) => accountRoom(id)));
+        if (older === startLoad) await desk.answerLoadWithoutRooms();
+        await settle();
+        assert.deepEqual(roomIds(desk.accountRooms.value), now);
+        assert.deepEqual(roomIds(desk.settingsAccountRooms.value), now);
+        desk.close();
+      }
+    }
+  });
+
+  it("does not bring a deleted room back from a list that was asked for before the deletion", async () => {
+    const desk = createDesk();
+    showRooms(desk, [accountRoom("main"), accountRoom("other")]);
+    await desk.follow("main");
+    void desk.state.refreshAccountRooms();
+    void desk.state.handleContentDeleted("main");
+    const deleted = refused("main", 404);
+    deleted.access.code = "ROOM_DELETED";
+    await desk.answer("read", deleted);
+    await desk.answer("rooms", [accountRoom("main"), accountRoom("other")]);
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["other"]);
+  });
+
+  it("still shows an older list when the newer one could not be read, or lacked the server's rooms", async () => {
+    for (const newer of [null, [accountRoom("mine", { source: "local", serverListFailed: true })]]) {
+      const desk = createDesk();
+      void desk.state.refreshAccountRooms();
+      void desk.state.refreshAccountRooms();
+      const [first, second] = desk.waiting("rooms");
+      if (newer) second!.resolve(newer);
+      else second!.reject(new Error("offline"));
+      await settle();
+      first!.resolve([accountRoom("main")]);
+      await settle();
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["main"]);
+      desk.close();
+    }
+  });
+
+  it("shows the list of a first load that also learns the account", async () => {
+    const desk = createDesk({ root: null });
+    desk.authStatus.value = null;
+    void desk.state.refresh();
+    await desk.answer("stream");
+    await desk.answerLoad({ rooms: [accountRoom("main")] });
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["main"]);
   });
 
   it("reads a focus room that waited for the list again, and leaves a ready room alone", async () => {
@@ -737,6 +1103,100 @@ describe("desktop app data: events that arrive while a room is read", () => {
       assert.equal(desk.waiting("read").length, 0, "one more read is enough");
       desk.close();
     }
+  });
+
+  it("starts one more read, not two, when too much was held and a new gap came too", async () => {
+    const desk = createDesk({ streamBufferMaxEvents: 1 });
+    const overflowWithNewGap = async () => {
+      desk.emit(gap("main", 2));
+      desk.emit({ type: "open", roomIdentifier: "main", checkpoint: null, gap: false, verified: true });
+      desk.emit(taskEvent("main", "task_1"));
+      desk.emit(taskEvent("main", "task_2"));
+      desk.forget();
+    };
+    const finish = async () => {
+      assert.deepEqual(desk.asked("read"), ["main"]);
+      await desk.answer("read", room("main", { tasks: ["task_1", "task_2"] }));
+      assert.deepEqual(desk.calls.filter(({ name }) => name === "repair").at(-1)?.args, ["main", { token: 2 }], "that read closes the new gap");
+      await desk.answer("repair");
+      assert.deepEqual(taskIds(desk.selectedSnapshot.value), ["task_1", "task_2"]);
+      desk.forget();
+      await pass(60_000);
+      assert.deepEqual(desk.asked("read"), []);
+    };
+    // A read after a gap.
+    await desk.follow("main");
+    desk.emit(gap("main", 1));
+    let read = desk.waiting("read")[0]!;
+    await overflowWithNewGap();
+    read.resolve(room("main"));
+    await settle();
+    await finish();
+    // The read of a full load.
+    const load = outcome(desk.state.refresh());
+    await desk.answer("stream");
+    read = desk.waiting("read")[0]!;
+    const others = desk.waiting().filter((call) => call !== read);
+    await overflowWithNewGap();
+    read.resolve(room("main"));
+    for (const call of others) call.resolve(loadAnswers[call.name] ?? {});
+    await settle();
+    await finish();
+    assert.equal(load.value, "done");
+  });
+
+  it("holds the events of a room that is open under another name than the server uses", async () => {
+    const known = (id: string, more: { messages?: string[]; tasks?: string[] } = {}) => {
+      const snapshot = room(id, more);
+      return { ...snapshot, room: { ...snapshot.room!, code: "CODE-1234", name: "Seven" } };
+    };
+    for (const [opened, server] of [["CODE-1234", "room_7"], ["Seven", "room_7"], ["room_7", "CODE-1234"]] as const) {
+      for (const read of ["gap", "connect"] as const) {
+        const desk = createDesk({ entry: focusEntry(opened), selected: known("room_7") });
+        if (read === "gap") {
+          await desk.follow(opened);
+          desk.emit(gap(opened, 1));
+        } else {
+          await openAndKeep(desk, known("room_7"));
+          void desk.state.refreshSelectedSnapshot(undefined, { fresh: true });
+          desk.emit(gap(opened, 1));
+          await desk.answer("stream");
+        }
+        desk.emit({ type: "message", roomIdentifier: server, message: message("msg_2"), live: true });
+        desk.emit(taskEvent(server, "task_2"));
+        assert.deepEqual(taskIds(desk.selectedSnapshot.value), [], "nothing shows before the read");
+        await desk.answer("read", known("room_7", { messages: ["msg_1"] }));
+        await desk.answer("repair");
+        assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_1", "msg_2"], `${opened}, ${read}`);
+        assert.deepEqual(taskIds(desk.selectedSnapshot.value), ["task_2"], `${opened}, ${read}`);
+        desk.close();
+      }
+    }
+  });
+
+  it("holds nothing of another room: not of the parent, nor of a room that is called as this one is titled", async () => {
+    // One event is one too many for this limit: a held one would cause one more read.
+    const desk = createDesk({ entry: focusEntry("focus"), streamBufferMaxEvents: 0 });
+    const focus = room("focus");
+    focus.room = { ...focus.room!, code: "FOCU-1234", name: "elsewhere", parentRoomId: "main" };
+    desk.selectedSnapshot.value = focus;
+    await desk.follow("focus");
+    desk.emit(gap("focus", 1));
+    for (const other of ["main", "elsewhere", "room_9"]) desk.emit(taskEvent(other, `task_${other}`));
+    await desk.answer("read", focus);
+    await desk.answer("repair");
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), []);
+    assert.deepEqual(desk.asked("read"), ["focus"]);
+
+    // The room on screen is not the one that is read: its events do not go into that read.
+    desk.selectedSnapshot.value = room("main");
+    desk.emit(gap("focus", 2));
+    desk.emit(taskEvent("main", "task_1"));
+    desk.selectedSnapshot.value = focus;
+    await desk.answer("read", focus);
+    await desk.answer("repair");
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), []);
+    assert.deepEqual(desk.asked("read"), ["focus", "focus"]);
   });
 
   it("applies held events in their order, over the read", async () => {
@@ -941,6 +1401,29 @@ describe("desktop app data: unmount", () => {
     assert.deepEqual(desk.asked("artifacts"), ["main"], "no trailing read");
     desk.emit({ type: "artifact_update", roomIdentifier: "main", artifactIdentityKey: "pr:3", artifact: null });
     assert.deepEqual(desk.asked("artifacts"), ["main"], "no new read");
+  });
+
+  it("reads no room again for a gap, from a timer that waits or one that would start later", async () => {
+    for (const unmount of ["while the timer waits", "during the read", "during the confirmation"]) {
+      const desk = createDesk();
+      await desk.follow("main");
+      desk.emit(gap("main", 1));
+      if (unmount === "during the read") desk.scope.stop();
+      await desk.answer("read", unmount === "during the read" ? refused("main", 503) : room("main"));
+      if (unmount === "during the confirmation") desk.scope.stop();
+      if (desk.waiting("repair").length) await desk.refuse("repair");
+      if (unmount === "while the timer waits") desk.scope.stop();
+      desk.forget();
+      await pass(60_000);
+      assert.deepEqual(desk.asked("read"), [], unmount);
+      // A late event of the stream reports a gap: its failed read starts no timer either.
+      desk.emit(gap("main", 2));
+      if (desk.waiting("read").length) await desk.refuse("read");
+      desk.forget();
+      await pass(60_000);
+      assert.deepEqual(desk.asked("read"), [], unmount);
+      desk.close();
+    }
   });
 
   it("no longer keeps rooms from outside changes for a later paint", async () => {

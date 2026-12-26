@@ -3,6 +3,7 @@ import { preserveRoomRepoStatistics } from "../../domain/repo-status";
 import { normalizeRoomIdentifier } from "../../domain/sidebar-rooms";
 import { applySupervisedAgentsSupport } from "../../domain/supervised-agents-support";
 import { desktopIpc } from "../../ipc/index.js";
+import type { AccountRoomLists } from "./account-room-lists";
 import type { DeliveryRepairs } from "./delivery-repairs";
 import type { FollowedStream } from "./followed-stream";
 import type { FullReads } from "./full-reads";
@@ -18,6 +19,7 @@ interface FullLoadParts {
   barrier: Omit<StreamBarrier, "syncSelectedRoomStream">;
   context: Pick<RootRoomContext, "loadRootRoomContext" | "recoverRootRoomSnapshot" | "selectedRootPath">;
   fullReads: Pick<FullReads, "noteFullReadOnScreen">;
+  lists: Pick<AccountRoomLists, "applyRooms" | "readRooms">;
   reads: Pick<SnapshotReads, "withSnapshotTimeout">;
   repairs: Pick<DeliveryRepairs, "acknowledgeStreamGapRepairFromSnapshot" | "pendingRepairTokenFor">;
   store: Pick<SelectedSnapshotStore, "cachedSelectedSnapshots" | "rememberFreshSelectedSnapshot">;
@@ -27,12 +29,12 @@ interface FullLoadParts {
 /** Loads everything the app shows, at start and after a sign-in: the main room, the account and this device. */
 export function createFullLoad(
   options: Pick<DesktopAppDataOptions,
-    | "accountRooms" | "appInfo" | "authStatus" | "diagnostics" | "loading" | "mcpInstallState" | "reconcileActiveEntry"
+    | "appInfo" | "authStatus" | "diagnostics" | "loading" | "mcpInstallState" | "reconcileActiveEntry"
     | "rememberRootRoomSnapshot" | "repoStatus" | "rootRoomSnapshot" | "selectedMcpTargetIds"
-    | "selectedRootRoomIdentifier" | "sessionGeneration" | "settingsAccountRooms" | "workers">,
+    | "selectedRootRoomIdentifier" | "sessionGeneration" | "workers">,
   stream: Pick<FollowedStream, "token">,
   held: Pick<HeldStreamEvents, "room">,
-  { barrier, context, fullReads, reads, repairs, store, selection }: FullLoadParts,
+  { barrier, context, fullReads, lists, reads, repairs, store, selection }: FullLoadParts,
 ) {
   const {
     beginRoomSnapshotBarrier, finishRoomSnapshotBarrier, queueRepairReadIfGapChanged, queueSkippedRecoveryAfterFailedRead,
@@ -44,12 +46,16 @@ export function createFullLoad(
   const { cachedSelectedSnapshots, rememberFreshSelectedSnapshot } = store;
   const { refreshSelectedSnapshot } = selection;
 
+  // Loads can overlap: a sign-in starts one while the load of the session before still ends.
+  let newestLoad = 0;
+
   async function refresh(): Promise<void> {
     if (options.mcpInstallState.value && !options.mcpInstallState.value.completed) {
       return;
     }
 
     const sessionGeneration = options.sessionGeneration.value;
+    const load = ++newestLoad;
     options.loading.value = true;
     let rootBarrierToken: number | null = null;
     try {
@@ -73,7 +79,7 @@ export function createFullLoad(
         nextDiagnostics,
         nextAuthStatus,
         nextMcpInstallState,
-        nextSettingsAccountRooms,
+        nextRooms,
       ] = await withSnapshotTimeout(Promise.all([
         desktopIpc.app.getInfo(),
         loadRootRoomContext({
@@ -85,16 +91,13 @@ export function createFullLoad(
         desktopIpc.diagnostics.getSnapshot(),
         desktopIpc.auth.getStatus(),
         desktopIpc.setup.getMcpInstallState(),
-        // Single `include_archived=true` fetch; the non-archived subset below
-        // feeds the sidebar and the full list feeds Settings.
-        desktopIpc.room.listAccountRooms?.({ includeArchived: true, limit: 100 }).catch(() => []),
+        lists.readRooms(),
       ]), "root room refresh");
       if (!sessionIsCurrent(options, sessionGeneration)) return;
-      const nextAccountRooms = (nextSettingsAccountRooms || []).filter((room) => !room.archived);
       const nextRootRoomSnapshot = await recoverRootRoomSnapshot(
         requestedRootRoomIdentifier,
         loadedRootRoomContext.snapshot,
-        nextAccountRooms || nextSettingsAccountRooms || [],
+        (nextRooms.rooms ?? []).filter((room) => !room.archived),
       );
       if (!sessionIsCurrent(options, sessionGeneration)) return;
       const rootReadMatchesBarrier = Boolean(barrierRoomIdentifier)
@@ -128,8 +131,8 @@ export function createFullLoad(
       options.diagnostics.value = nextDiagnostics;
       options.authStatus.value = nextAuthStatus;
       options.mcpInstallState.value = nextMcpInstallState;
-      options.accountRooms.value = nextAccountRooms;
-      options.settingsAccountRooms.value = nextSettingsAccountRooms || [];
+      // After the sign-in state: another account than before starts from empty lists.
+      lists.applyRooms(nextRooms);
       options.selectedMcpTargetIds.value = options.selectedMcpTargetIds.value.length
         ? options.selectedMcpTargetIds.value
         : defaultMcpTargetSelection(nextMcpInstallState);
@@ -152,7 +155,7 @@ export function createFullLoad(
     } finally {
       queueSkippedRecoveryAfterFailedRead(held.room, rootBarrierToken);
       if (held.room) finishRoomSnapshotBarrier(held.room, rootBarrierToken);
-      options.loading.value = false;
+      if (load === newestLoad) options.loading.value = false;
     }
   }
 
