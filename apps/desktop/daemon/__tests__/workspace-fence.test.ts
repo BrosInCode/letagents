@@ -136,10 +136,9 @@ for (const platform of platforms) {
     assert.equal(await readFile(lock, "utf8"), other);
   }));
 
-  test(`${platform}: a failed delete at release fails neither that call nor the next`, (context) => lockDirectory(async (directory) => {
-    pauseClock(context);
+  test(`${platform}: a failed delete at release fails neither that call nor the next`, () => lockDirectory(async (directory) => {
     let refuse = true;
-    const host: Host = { platform, waitMs: 1_000, rm: async (...args) => {
+    const host: Host = { platform, waitMs: 30_000, rm: async (...args) => {
       if (refuse && isLock(args[0])) throw refusal("EPERM", args[0]);
       return rm(...args);
     } };
@@ -184,17 +183,23 @@ for (const code of ["EPERM", "EBUSY"]) {
     assert.ok(refused);
   }));
 
-  test(`Windows: ${code} from a read of the lock is waited out, and the live lock stays`, (context) => lockDirectory(async (directory, lock) => {
-    pauseClock(context);
+  // The owner ends on the third read, so the lock never waits for its deadline.
+  test(`Windows: ${code} from a read of the lock is waited out, and the live lock stays`, () => lockDirectory(async (directory, lock) => {
     const live = JSON.stringify({ pid: process.pid });
     await writeFile(lock, live);
-    let refused = false;
-    await assert.rejects(withMutationLock(directory, async () => assert.fail("entered a held lock"), { platform: "win32", waitMs: 200, open: async (...args) => {
-      if (isLock(args[0]) && !refused) { refused = true; throw refusal(code, args[0]); }
+    let reads = 0;
+    let ownerEnded = false;
+    await withMutationLock(directory, async () => assert.ok(ownerEnded, "entered a held lock"), { platform: "win32", waitMs: 30_000, open: async (...args) => {
+      if (!isLock(args[0]) || ownerEnded) return open(...args);
+      reads += 1;
+      if (reads === 1) throw refusal(code, args[0]);
+      if (reads > 2) {
+        assert.equal(await readFile(lock, "utf8"), live);
+        await rm(lock);
+        ownerEnded = true;
+      }
       return open(...args);
-    } }), WorkspaceFenceError);
-    assert.ok(refused);
-    assert.equal(await readFile(lock, "utf8"), live);
+    } });
   }));
 }
 
@@ -248,6 +253,8 @@ test("a guard that stays held is reported as held", (context) => lockDirectory(a
     throw refusal("EBUSY", args[0]);
   } }), WorkspaceFenceError);
   assertRetriedUntil(tries, 100);
+  // The guard is not tried again after the last pause, so its last try is one 5 ms pause early.
+  assert.ok(tries.at(-1)! >= 95, "the lock gave up before its deadline");
 }));
 
 test("a folder that may not be written fails with that error", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => lockDirectory(async (directory) => {
