@@ -3,7 +3,7 @@
  * the durable writes and native calls of one launch, stop, failure and
  * recovery, what shutdown waits for, and that every timer, launch slot and
  * reservation is given back. The rules of each single step are tested in
- * provider-execution-coordinator.test.ts.
+ * the provider-execution-coordinator-*.test.ts files.
  */
 import "../../electron/__tests__/isolated-home.js";
 import assert from "node:assert/strict";
