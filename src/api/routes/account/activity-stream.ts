@@ -62,6 +62,13 @@ export interface AccountActivityStreamDeps {
    * decision. Null: the room is gone.
    */
   openRoomAuthorization?(req: AuthenticatedRequest, roomId: string): Promise<LiveRoomAuthorizationLease | null>;
+  /**
+   * The room list's own access check, asked again for a room it listed as
+   * undecided. True once there is an answer, yes or no.
+   */
+  roomAccessDecided?(accountId: string, roomId: string): Promise<boolean>;
+  /** The first wait before such a check; it doubles up to 10 times this. Defaults to 30 s. */
+  undecidedRetryMs?: number;
   /** Whether the stream's own credential still names the same account. Defaults to a fresh credential read. */
   credentialStillValid?(req: AuthenticatedRequest): Promise<boolean>;
   /** The current desktop release and newer ones as they publish. Defaults to the server's release watch. */
@@ -120,6 +127,12 @@ async function credentialStillValid(req: AuthenticatedRequest): Promise<boolean>
   return fresh.authKind === req.authKind && fresh.account?.account_id === req.sessionAccount?.account_id;
 }
 
+async function roomAccessDecided(accountId: string, roomId: string): Promise<boolean> {
+  const { filterAccountIdsWithRoomAccess } = await import("../../server/events.js");
+  const access = await filterAccountIdsWithRoomAccess(roomId, [accountId]);
+  return access.recents.includes(accountId) || !access.notify.includes(accountId);
+}
+
 async function isRoomAdminInStore(accountId: string, roomId: string): Promise<boolean> {
   return (await getRoomMemberRole(roomId, accountId)) === "admin";
 }
@@ -133,6 +146,9 @@ const ACCOUNT_ACTIVITY_ROOM_LIMIT = 100;
  * /account/rooms lists, and carries nothing a member cannot already see in
  * that room. A client reconnects after it joins or leaves a room to watch the
  * new set; every connection starts with a full snapshot, so nothing replays.
+ * A room whose access check has no answer yet is left out of that snapshot; the
+ * stream closes once there is an answer, so the client reads the list and a
+ * full snapshot again.
  */
 export function registerAccountActivityStreamRoute(app: Express, deps: AccountActivityStreamDeps): void {
   app.get("/account/activity/stream", async (req: AuthenticatedRequest, res) => {
@@ -143,12 +159,19 @@ export function registerAccountActivityStreamRoute(app: Express, deps: AccountAc
     let roomIds: string[];
     // Each watched room, lower-cased, to its id as listed.
     const watchedRoomOf = new Map<string, string>();
+    /** Rooms listed with no access answer. */
+    let undecidedRoomIds: Set<string>;
+    /** Those that GitHub can still decide, the next one to ask about first. */
+    let askAgainRoomIds: string[];
     try {
       const rooms = await deps.getAccountRoomsForAccount(req.sessionAccount.account_id, {
         login: req.sessionAccount.login,
         limit: ACCOUNT_ACTIVITY_ROOM_LIMIT,
       });
       roomIds = rooms.flatMap((room) => [room.room_id, ...room.focus_rooms.map((focus) => focus.room_id)]);
+      const undecidedRooms = rooms.filter((room) => room.access_unconfirmed);
+      undecidedRoomIds = new Set(undecidedRooms.map((room) => room.room_id));
+      askAgainRoomIds = undecidedRooms.filter((room) => !room.access_needs_credential).map((room) => room.room_id);
       for (const roomId of roomIds) watchedRoomOf.set(roomId.toLowerCase(), roomId);
     } catch (error) {
       console.error("[account activity] could not list rooms", error);
@@ -256,15 +279,35 @@ export function registerAccountActivityStreamRoute(app: Express, deps: AccountAc
       queues.set(key, next);
       void next.finally(() => { if (queues.get(key) === next) queues.delete(key); });
     };
+    // One question per wait while GitHub is down, however many rooms there are,
+    // and longer waits as the outage goes on: the calls spend the person's GitHub limit.
+    const accountId = req.sessionAccount.account_id;
+    const isDecided = deps.roomAccessDecided ?? roomAccessDecided;
+    const firstWaitMs = deps.undecidedRetryMs ?? ACTIVITY_FAILURE_RETRY_MS;
+    let undecidedWaitMs = firstWaitMs;
+    let undecidedTimer: NodeJS.Timeout | null = null;
+    connection.addCleanup(() => { if (undecidedTimer) clearTimeout(undecidedTimer); });
+    const retryUndecidedRooms = () => {
+      if (connection.closed) return;
+      undecidedTimer = setTimeout(() => {
+        const roomId = askAgainRoomIds.shift()!;
+        askAgainRoomIds.push(roomId);
+        void isDecided(accountId, roomId).catch((error) => {
+          console.warn("[account activity] undecided room check failed", error);
+          return false;
+        }).then((decided) => { if (decided) connection.close(); else retryUndecidedRooms(); });
+      }, undecidedWaitMs);
+      undecidedTimer.unref?.();
+      undecidedWaitMs = Math.min(undecidedWaitMs * 2, firstWaitMs * 10);
+    };
     const send = (activity: AccountRoomActivity) => {
       writeAboutRoom(activity.room_id, () => frame("room", activity));
     };
     // This account read a room, here or on another device: its unread count
     // changed. The frame names the room and the newest message read, so a
     // client can tell its own report's echo; it re-reads /account/unread.
-    const readerId = req.sessionAccount.account_id;
     const onRead = (event: AccountRoomReadEvent) => {
-      if (event.accountId === readerId && watchedRoomIds.has(event.roomId.toLowerCase()) && !connection.closed) {
+      if (event.accountId === accountId && watchedRoomIds.has(event.roomId.toLowerCase()) && !connection.closed) {
         writeAboutRoom(event.roomId, () => frame(ACCOUNT_ROOM_READ_STREAM_EVENT, { room_id: event.roomId, last_message_id: event.lastMessageId }));
       }
     };
@@ -275,7 +318,6 @@ export function registerAccountActivityStreamRoute(app: Express, deps: AccountAc
     // the person who asked, so the role is checked for every event, and only
     // a signed-in app (never an owner token) receives it.
     if (req.authKind === "session") {
-      const accountId = req.sessionAccount.account_id;
       const joinRequestEvents = deps.joinRequestEvents ?? roomJoinRequestEvents;
       const isRoomAdmin = deps.isRoomAdmin ?? isRoomAdminInStore;
       const onJoinRequest = (payload: unknown) => {
@@ -335,7 +377,8 @@ export function registerAccountActivityStreamRoute(app: Express, deps: AccountAc
       const watch = await deps.hub.watch(roomIds, send);
       connection.addCleanup(() => watch.close());
       if (connection.closed) return;
-      await connection.write(frame("snapshot", { rooms: watch.snapshot }));
+      await connection.write(frame("snapshot", { rooms: watch.snapshot.filter((room) => !undecidedRoomIds.has(room.room_id)) }));
+      if (askAgainRoomIds.length) retryUndecidedRooms();
       // The current desktop release, then each newer one, so a desktop app
       // that is behind reads its update feed at once. The version is public
       // (the download page names it), so no room check applies. A stream

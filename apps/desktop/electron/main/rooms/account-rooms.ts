@@ -157,6 +157,7 @@ function mapDesktopAccountRoomEntry(
         : null,
     gitRoom: mapDesktopGitRoomPayload(payload.git_room),
     focusRooms,
+    ...(payload.access_unconfirmed === true ? { accessUnconfirmed: true } : {}),
   };
 }
 
