@@ -63,7 +63,19 @@ export function createAccountRoomLists(
       return;
     }
     newestShown = request;
-    show(rooms);
+    show(withKnownDetails(rooms));
+  }
+
+  /** A room whose access has no answer comes without its details: what this device already shows of it stays. */
+  function withKnownDetails(rooms: DesktopAccountRoomEntry[]): DesktopAccountRoomEntry[] {
+    if (!rooms.some((room) => room.accessUnconfirmed)) return rooms;
+    const shown = new Map(toRaw(options.settingsAccountRooms.value).map((room) => [room.roomIdentifier, room]));
+    return rooms.map((room) => {
+      const known = room.accessUnconfirmed ? shown.get(room.roomIdentifier) : undefined;
+      if (!known) return room;
+      const { focusRooms, latestMessageAt, latestMessageId } = known;
+      return { ...room, focusRooms, latestMessageAt, latestMessageId };
+    });
   }
 
   /** The server's list could not be read and only this device's rooms came: they are updated, every other room stays. */

@@ -1001,6 +1001,23 @@ describe("desktop app data: the account's room list", () => {
     assert.equal(desk.settingsAccountRooms.value, all);
   });
 
+  it("keeps what it shows of a room while the server has no access answer, and takes the full entry after", async () => {
+    const desk = createDesk();
+    const focus = (id: string) => ({ roomIdentifier: id }) as DesktopAccountRoomEntry["focusRooms"][number];
+    const load = async (rooms: DesktopAccountRoomEntry[]) => { void desk.state.refreshAccountRooms(); await desk.answer("rooms", rooms); };
+    const details = () => desk.accountRooms.value.map((room) => [room.roomIdentifier, room.latestMessageId, room.focusRooms.map((child) => child.roomIdentifier)]);
+    const unconfirmed = { accessUnconfirmed: true, latestMessageId: null, latestMessageAt: null };
+    await load([accountRoom("repo", { latestMessageId: "msg_4", focusRooms: [focus("focus_1")] })]);
+    await load([accountRoom("repo", unconfirmed), accountRoom("new", unconfirmed)]);
+    assert.deepEqual(details(), [["repo", "msg_4", ["focus_1"]], ["new", null, []]], "a room never shown before has only its entry");
+    await load([accountRoom("repo", unconfirmed), accountRoom("new", unconfirmed)]);
+    assert.deepEqual(details()[0], ["repo", "msg_4", ["focus_1"]], "a long outage changes nothing either");
+    await load([accountRoom("repo", { latestMessageId: "msg_9", focusRooms: [focus("focus_1"), focus("focus_2")] }), accountRoom("new", { latestMessageId: "msg_2" })]);
+    assert.deepEqual(details(), [["repo", "msg_9", ["focus_1", "focus_2"]], ["new", "msg_2", []]]);
+    await load([accountRoom("new", { latestMessageId: "msg_2" })]);
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["new"], "a refusal removes the room");
+  });
+
   it("keeps the lists when the full load cannot read them, and still loads the rest", async () => {
     const desk = createDesk();
     showRooms(desk, [accountRoom("main"), accountRoom("other"), accountRoom("old", { archived: true })]);
