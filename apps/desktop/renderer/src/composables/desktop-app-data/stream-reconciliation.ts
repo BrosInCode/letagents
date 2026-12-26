@@ -2,6 +2,7 @@ import {
   completeRoomSnapshot,
   mergeRoomSnapshotMessages,
   roomSnapshotsMatch,
+  snapshotHasRoomId,
   snapshotMatchesRoom,
 } from "../../domain/desktop-room-snapshots";
 import { normalizeRoomIdentifier } from "../../domain/sidebar-rooms";
@@ -87,9 +88,12 @@ export function createStreamReconciliation(
       if (["ROOM_DELETED", "ROOM_NOT_FOUND"].includes(snapshot.access.code ?? "")) {
         cachedSelectedSnapshots.noteFreshAccess(snapshot, [roomIdentifier]);
         dropCachedPaint();
+        // The refusal does not name the room's id and code. The room on screen still does.
+        const shown = options.selectedSnapshot.value;
+        const known = snapshotHasRoomId(shown, roomIdentifier) ? [shown?.room?.identifier, shown?.room?.code] : [];
         setSelectedSnapshot(snapshot);
         if (snapshotMatchesRoom(options.rootRoomSnapshot.value, roomIdentifier)) options.rootRoomSnapshot.value = snapshot;
-        forgetRoom(roomIdentifier);
+        for (const id of new Set([roomIdentifier, ...known])) if (id) forgetRoom(id);
         await syncSelectedRoomStream(null);
         void refreshAccountRooms().catch(() => undefined);
         return;

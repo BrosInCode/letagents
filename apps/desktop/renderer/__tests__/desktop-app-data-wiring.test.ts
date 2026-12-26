@@ -1092,6 +1092,39 @@ describe("desktop app data: the account's room list", () => {
     }
   });
 
+  it("removes a deleted room that is open under another name than the list uses, and never a room that is called as its title", async () => {
+    for (const [opened, listed] of [["CODE-1234", "room_7"], ["room_7", "CODE-1234"], ["room_7", "room_7"]] as const) {
+      const desk = createDesk({ entry: focusEntry(opened) });
+      const shown = room("room_7");
+      desk.selectedSnapshot.value = { ...shown, room: { ...shown.room!, code: "CODE-1234", name: "titled" } };
+      showRooms(desk, [accountRoom("main"), accountRoom(listed), accountRoom("titled")]);
+      await desk.follow(opened);
+      void desk.state.handleContentDeleted(opened);
+      const deleted = refused(opened, 404);
+      deleted.access.code = "ROOM_DELETED";
+      await desk.answer("read", deleted);
+      await desk.answer("stream");
+      await desk.refuse("rooms");
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["main", "titled"], `${opened} ${listed}`);
+      assert.deepEqual(roomIds(desk.settingsAccountRooms.value), ["main", "titled"], `${opened} ${listed}`);
+      desk.close();
+    }
+  });
+
+  it("removes only the deleted room when another room is still on screen", async () => {
+    // The room on screen is titled as the deleted one is called.
+    const desk = createDesk({ entry: focusEntry("gone") });
+    const other = room("room_7");
+    desk.selectedSnapshot.value = { ...other, room: { ...other.room!, name: "gone" } };
+    showRooms(desk, [accountRoom("gone"), accountRoom("room_7")]);
+    await desk.follow("gone");
+    void desk.state.handleContentDeleted("gone");
+    const deleted = refused("gone", 404);
+    deleted.access.code = "ROOM_DELETED";
+    await desk.answer("read", deleted);
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["room_7"]);
+  });
+
   it("still shows an older list when the newer one could not be read, or lacked the server's rooms", async () => {
     for (const newer of [null, [accountRoom("mine", { source: "local", serverListFailed: true })]]) {
       const desk = createDesk();
