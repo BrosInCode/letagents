@@ -58,7 +58,8 @@ async function workerScope(): Promise<string> {
     throw new Error("Worker handles are for independent MCP chats; supervised identity is supplied by its supervisor.");
   }
   const hasAccountToken = await hasLetagentsCredential();
-  const owner = await resolveOwnerContext();
+  // With a token only the account counts: without it the check below refuses, whatever git said.
+  const owner = await resolveOwnerContext({ allowUnconfirmed: hasAccountToken });
   if (hasAccountToken && !owner.login) {
     throw new Error("Could not verify your LetAgents account. Check your connection or sign-in, then retry with the same worker_id or registration_key. Saved worker identities have not been changed.");
   }

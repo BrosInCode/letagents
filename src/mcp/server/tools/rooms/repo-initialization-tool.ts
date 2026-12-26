@@ -3,6 +3,7 @@ import { existsSync, writeFileSync } from "fs";
 import { join } from "path";
 import { z } from "zod";
 
+import { CommandTimeoutError } from "../../../command-output.js";
 import { getGitRemoteIdentity } from "../../../git-remote.js";
 import {
   joinRoomIdentifier,
@@ -40,7 +41,13 @@ export function registerRepoInitializationTool(server: McpServer): void {
     },
     async ({ room, cwd: targetDir }) => {
       const startDir = targetDir || getRuntimeWorkingDirectory();
-      const repoRoot = resolveGitRoot(startDir);
+      let repoRoot: string | null;
+      try {
+        repoRoot = resolveGitRoot(startDir);
+      } catch (error) {
+        if (!(error instanceof CommandTimeoutError)) throw error;
+        return jsonToolResponse({ success: false, error: error.message, hint: "Nothing was written." });
+      }
       if (!repoRoot) {
         return jsonToolResponse({
           success: false,

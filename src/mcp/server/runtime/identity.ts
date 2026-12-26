@@ -51,10 +51,18 @@ export {
   toPublicAgentIdentity,
 };
 
-export async function ensureAgentIdentity(): Promise<StoredAgentIdentityState> {
+/**
+ * The identity of this process, resolved and saved. It throws when the owner
+ * could not be confirmed. A caller that saves nothing from the answer passes
+ * `allowUnconfirmed`: it then gets the identity saved before, or a passing one
+ * that is not saved.
+ */
+export async function ensureAgentIdentity(
+  options: { allowUnconfirmed?: boolean } = {},
+): Promise<StoredAgentIdentityState> {
   const worker = currentWorkerCall();
   if (worker) return identityFromAgentSession(worker);
-  const owner = await resolveOwnerContext();
+  const owner = await resolveOwnerContext(options);
   const authAvailable = requireValidWorkerBearerRuntime().mode === "owner" && await hasLetagentsCredential();
   const ideLabel = detectAgentIdeLabel();
   const identityKey = ensureAgentIdentityKey();
@@ -84,6 +92,7 @@ export async function ensureAgentIdentity(): Promise<StoredAgentIdentityState> {
   };
 
   const current = getCurrentAgentIdentity();
+  if (owner.unconfirmed) return current?.runtime_key === identityKey ? current : resolved;
   if (
     current &&
     current.name === resolved.name &&
@@ -157,7 +166,7 @@ export async function withAgentIdentity(
 ): Promise<Record<string, unknown>> {
   return {
     ...payload,
-    agent_identity: toPublicAgentIdentity(await ensureAgentIdentity()),
+    agent_identity: toPublicAgentIdentity(await ensureAgentIdentity({ allowUnconfirmed: true })),
   };
 }
 
