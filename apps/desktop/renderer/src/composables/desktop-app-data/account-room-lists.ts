@@ -52,8 +52,11 @@ export function createAccountRoomLists(
     }
   }
 
-  function applyRooms({ request, rooms }: AccountRoomsAnswer): void {
-    if (!rooms || request <= newestShown) return;
+  function applyRooms({ request, rooms: answered }: AccountRoomsAnswer): void {
+    if (!answered || request <= newestShown) return;
+    // The sign-in can expire after the list was read: without an account only this device's rooms are shown.
+    const signedOut = options.authStatus.value?.authenticated === false;
+    const rooms = signedOut ? answered.filter((room) => room.source === "local") : answered;
     if (rooms.some((room) => room.serverListFailed)) {
       // Not counted as shown: an older answer may still bring the server's rooms.
       show(withKeptRooms(rooms));

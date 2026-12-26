@@ -1125,6 +1125,43 @@ describe("desktop app data: the account's room list", () => {
     assert.deepEqual(roomIds(desk.accountRooms.value), ["room_7"]);
   });
 
+  it("shows only this device's rooms once the sign-in expired, also from a list read before that", async () => {
+    const expired = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    const mine = accountRoom("mine", { source: "local" });
+    for (const device of [[], [mine]]) {
+      const desk = createDesk();
+      showRooms(desk, [...device, accountRoom("private")]);
+      void desk.state.refresh();
+      await desk.answer("stream");
+      await desk.answerLoadWithoutRooms(expired);
+      await desk.answer("rooms", [...device, accountRoom("private")]);
+      assert.deepEqual(roomIds(desk.accountRooms.value), roomIds(device));
+      assert.deepEqual(roomIds(desk.settingsAccountRooms.value), roomIds(device));
+      // A failed poll keeps what is shown, so nothing of the account may be in it.
+      void desk.state.refreshAccountRooms();
+      await desk.refuse("rooms");
+      assert.deepEqual(roomIds(desk.settingsAccountRooms.value), roomIds(device));
+      desk.close();
+    }
+  });
+
+  it("shows this device's rooms without an account, from a poll, a full load and a partial answer", async () => {
+    const signedOut = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    for (const more of [{}, { serverListFailed: true }]) {
+      const desk = createDesk();
+      desk.authStatus.value = signedOut;
+      void desk.state.refresh();
+      await desk.answer("stream");
+      await desk.answerLoadWithoutRooms(signedOut);
+      await desk.answer("rooms", [accountRoom("mine", { source: "local", ...more })]);
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["mine"]);
+      void desk.state.refreshAccountRooms();
+      await desk.answer("rooms", [accountRoom("mine", { source: "local", ...more }), accountRoom("new", { source: "local", ...more })]);
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["mine", "new"]);
+      desk.close();
+    }
+  });
+
   it("still shows an older list when the newer one could not be read, or lacked the server's rooms", async () => {
     for (const newer of [null, [accountRoom("mine", { source: "local", serverListFailed: true })]]) {
       const desk = createDesk();
