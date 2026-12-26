@@ -479,6 +479,128 @@ describe("desktop app data: sign-out and account change during a load", () => {
     }
   });
 
+  it("drops a load when a sign-in, another account or a sign-out came while it ran", async () => {
+    const nobody = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    for (const [before, now] of [[nobody, signedIn("ana")], [signedIn("ana"), signedIn("ben")], [signedIn("ana"), nobody]] as const) {
+      const desk = createDesk({ root: null });
+      desk.authStatus.value = before;
+      const load = outcome(desk.state.refresh());
+      await desk.answer("stream");
+      for (const call of desk.waiting()) {
+        if (call.name !== "read") call.resolve({ ...loadAnswers, auth: before, rooms: [accountRoom("private", { source: "local" })] }[call.name] ?? {});
+      }
+      await settle();
+      desk.authStatus.value = now;
+      desk.log.length = 0;
+      await desk.answer("read", room("main"));
+      assert.equal(load.value, "done");
+      assert.deepEqual(desk.log, ["loading=false"], "nothing is written");
+      desk.close();
+    }
+  });
+
+  it("keeps a sign-in that came during a load also when another load had ended before", async () => {
+    const nobody = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    const desk = createDesk({ root: null });
+    desk.authStatus.value = null;
+    void desk.state.refresh();
+    await desk.answer("stream");
+    await desk.answerLoadWithoutRooms(nobody);
+    await desk.answer("rooms", []);
+    assert.equal(desk.authStatus.value?.authenticated, false, "the first load wrote the state");
+    const second = outcome(desk.state.refresh());
+    await desk.answer("stream");
+    desk.authStatus.value = signedIn("ana");
+    showRooms(desk, [accountRoom("private")]);
+    await desk.answerLoadWithoutRooms(nobody);
+    await desk.answer("rooms", []);
+    assert.equal(second.value, "done");
+    assert.deepEqual(desk.authStatus.value, signedIn("ana"));
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["private"]);
+  });
+
+  it("drops a load when the sign-in came while it confirmed a gap", async () => {
+    const nobody = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    const desk = createDesk({ root: null });
+    desk.authStatus.value = nobody;
+    const load = outcome(desk.state.refresh());
+    await settle();
+    desk.emit(gap("main", 3));
+    await desk.answer("stream");
+    await desk.answerLoadWithoutRooms(nobody);
+    await desk.answer("rooms", []);
+    assert.equal(desk.waiting("repair").length, 1, "only the confirmation is open");
+    desk.authStatus.value = signedIn("ana");
+    desk.log.length = 0;
+    await desk.answer("repair");
+    assert.equal(load.value, "done");
+    assert.deepEqual(desk.log, ["loading=false"], "nothing is written");
+  });
+
+  it("keeps no copy of a room for a later paint when the sign-in came after the load showed it", async () => {
+    const nobody = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    for (const signsIn of [false, true]) {
+      const desk = createDesk({ root: null, entry: focusEntry("focus") });
+      desk.authStatus.value = nobody;
+      const load = outcome(desk.state.refresh());
+      await desk.answer("stream");
+      await desk.answerLoadWithoutRooms(nobody, room("main", { messages: ["msg_old"] }));
+      await desk.answer("rooms", []);
+      // The load now reads the focus room. The person goes to the main room, which it already read.
+      desk.activeEntry.value = parentEntry("main");
+      await desk.state.refreshSelectedSnapshot();
+      assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_old"]);
+      if (signsIn) desk.authStatus.value = signedIn("ana");
+      await desk.answer("stream");
+      await desk.answer("read", room("focus"));
+      assert.equal(load.value, "done");
+      // Another main room is open, and the person comes back to this one.
+      desk.rootRoomSnapshot.value = room("other");
+      desk.selectedSnapshot.value = room("other");
+      void desk.state.refreshSelectedSnapshot();
+      assert.deepEqual(messageIds(desk.selectedSnapshot.value), signsIn ? [] : ["msg_old"], `sign-in: ${signsIn}`);
+      desk.close();
+    }
+  });
+
+  it("keeps a newer sign-in state of the same account, such as a new code, and still loads the rest", async () => {
+    const nobody = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    for (const before of [nobody, signedIn("ana")]) {
+      const desk = createDesk({ root: null });
+      desk.authStatus.value = before;
+      void desk.state.refresh();
+      await desk.answer("stream");
+      const withCode = { ...before, pendingDeviceAuth: { requestId: "request_1" } } as DesktopAuthStatus;
+      desk.authStatus.value = withCode;
+      await desk.answerLoadWithoutRooms(before);
+      await desk.answer("rooms", [accountRoom("mine", { source: "local" })]);
+      assert.deepEqual(desk.authStatus.value, withCode);
+      assert.equal(desk.rootRoomSnapshot.value?.roomIdentifier, "main");
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["mine"]);
+      desk.close();
+    }
+  });
+
+  it("applies the newest of two loads also when the older one learned the account first", async () => {
+    const desk = createDesk({ root: null });
+    desk.authStatus.value = null;
+    for (let load = 0; load < 2; load += 1) {
+      void desk.state.refresh();
+      await desk.answer("stream");
+    }
+    const answer = async (rooms: string[]) => {
+      for (const name of ["read", "git", "appInfo", "workers", "diagnostics", "auth", "setup"]) {
+        if (desk.waiting(name).length) await desk.answer(name, loadAnswers[name] ?? {});
+      }
+      await desk.answer("rooms", rooms.map((id) => accountRoom(id)));
+    };
+    await answer(["main"]);
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["main"]);
+    await answer(["main", "new"]);
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["main", "new"]);
+    assert.equal(desk.loading.value, false);
+  });
+
   it("turns the selected room's loading state off when the session ends during its read", async () => {
     for (const entry of [focusEntry("focus"), parentEntry("other")]) {
       for (const fails of [true, false]) {
