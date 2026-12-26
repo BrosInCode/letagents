@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { chmod, link, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { acquireWorkspaceFence, withMutationLock, WorkspaceFenceError, type WorkspaceFenceHandle } from "../workspace-fence.js";
 
@@ -40,121 +43,264 @@ test("workspace fence acquisition tolerates a live mutation lock beyond one sche
   }
 });
 
+type Host = NonNullable<Parameters<typeof withMutationLock>[2]>;
+const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 const refusal = (code: string, path: unknown) => Object.assign(new Error(`${code}: operation not permitted, open '${String(path)}'`), { code });
+const isLock = (path: unknown) => String(path).endsWith(".mutation.lock");
+const isGuard = (path: unknown) => String(path).endsWith(".guard");
+const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid;
 
 async function lockDirectory(run: (directory: string, lock: string) => Promise<void>): Promise<void> {
-  const directory = await mkdtemp(join(tmpdir(), "letagents-mutation-lock-"));
+  const root = await mkdtemp(join(tmpdir(), "letagents-mutation-lock-"));
+  const directory = join(root, "fences");
+  await mkdir(directory);
   try { await run(directory, join(directory, ".mutation.lock")); }
-  finally { await rm(directory, { recursive: true, force: true }); }
+  finally { await rm(root, { recursive: true, force: true }); }
+}
+
+/** Counts the tasks that are inside the lock together. */
+function occupancy() {
+  let inside = 0;
+  const seen = { most: 0, entered: 0 };
+  return { seen, operation: async (ms = 1) => {
+    inside += 1;
+    seen.entered += 1;
+    seen.most = Math.max(seen.most, inside);
+    await sleep(ms);
+    inside -= 1;
+  } };
+}
+
+// A Windows host meets its own refusals, which the POSIX rules do not wait out.
+const platforms: NodeJS.Platform[] = process.platform === "win32" ? ["win32"] : ["darwin", "win32"];
+for (const platform of platforms) {
+  for (const [kind, content] of [["a dead process", () => JSON.stringify({ pid: deadPid() })], ["no process", () => ""]] as const) {
+    test(`${platform}: two tasks that clean up a lock of ${kind} never hold it together`, () => lockDirectory(async (directory, lock) => {
+      await writeFile(lock, content());
+      const { seen, operation } = occupancy();
+      let entered!: () => void;
+      const oneHolds = new Promise<void>((done) => { entered = done; });
+      let deletes = 0;
+      const host: Host = { platform, rm: async (...args) => {
+        // The second delete arrives when the first cleaner already holds the lock.
+        if (isLock(args[0]) && (deletes += 1) === 2) await oneHolds;
+        return rm(...args);
+      } };
+      const enter = () => withMutationLock(directory, async () => { entered(); await operation(100); }, host);
+      await Promise.all([enter(), enter()]);
+      assert.deepEqual(seen, { most: 1, entered: 2 });
+    }));
+  }
+
+  test(`${platform}: a lock whose owner has not written its pid yet is not taken`, () => lockDirectory(async (directory, lock) => {
+    const owner = await open(lock, "wx", 0o600);
+    let ownerHolds = true;
+    const contender = withMutationLock(directory, async () => ownerHolds, { platform });
+    await sleep(1_000);
+    await owner.writeFile(JSON.stringify({ pid: process.pid }));
+    await sleep(50);
+    ownerHolds = false;
+    await owner.close();
+    await rm(lock, { force: true });
+    assert.equal(await contender, false, "the contender entered while the owner held the lock");
+  }));
+
+  test(`${platform}: release leaves a lock that belongs to another task`, () => lockDirectory(async (directory, lock) => {
+    const other = JSON.stringify({ pid: process.pid });
+    await withMutationLock(directory, async () => { await rm(lock); await writeFile(lock, other); }, { platform });
+    assert.equal(await readFile(lock, "utf8"), other);
+  }));
+
+  test(`${platform}: a failed delete at release fails neither that call nor the next`, () => lockDirectory(async (directory) => {
+    let refuse = true;
+    const host: Host = { platform, waitMs: 1_000, rm: async (...args) => {
+      if (refuse && isLock(args[0])) throw refusal("EPERM", args[0]);
+      return rm(...args);
+    } };
+    assert.equal(await withMutationLock(directory, async () => "first", host), "first");
+    refuse = false;
+    assert.equal(await withMutationLock(directory, async () => "second", host), "second");
+  }));
+
+  test(`${platform}: a lock left empty by a crash is recovered, also with slow reads`, () => lockDirectory(async (directory, lock) => {
+    await writeFile(lock, "");
+    assert.equal(await withMutationLock(directory, async () => "held", { platform, open: async (...args) => {
+      if (isLock(args[0])) await sleep(60);
+      return open(...args);
+    } }), "held");
+  }));
+}
+
+test("a different unwritten lock is watched from its own start", () => lockDirectory(async (directory, lock) => {
+  await writeFile(lock, "");
+  let replacement: Awaited<ReturnType<typeof open>> | null = null;
+  let replacedAt = 0;
+  await withMutationLock(directory, async () => {
+    assert.ok(performance.now() - replacedAt >= 1_000, "the new lock was removed almost at once");
+  }, { platform: "win32", waitMs: 20_000, rm: async (...args) => {
+    await rm(...args);
+    if (!isLock(args[0]) || replacement) return;
+    replacement = await open(lock, "wx", 0o600);
+    replacedAt = performance.now();
+  } });
+  assert.ok(replacement);
+  await (replacement as Awaited<ReturnType<typeof open>>).close();
+}));
+
+for (const code of ["EPERM", "EBUSY"]) {
+  test(`Windows: ${code} from the delete of a dead lock is waited out`, () => lockDirectory(async (directory, lock) => {
+    await writeFile(lock, JSON.stringify({ pid: deadPid() }));
+    let refused = false;
+    assert.equal(await withMutationLock(directory, async () => "held", { platform: "win32", rm: async (...args) => {
+      if (isLock(args[0]) && !refused) { refused = true; throw refusal(code, args[0]); }
+      return rm(...args);
+    } }), "held");
+    assert.ok(refused);
+  }));
+
+  test(`Windows: ${code} from a read of the lock is waited out, and the live lock stays`, () => lockDirectory(async (directory, lock) => {
+    const live = JSON.stringify({ pid: process.pid });
+    await writeFile(lock, live);
+    let refused = false;
+    await assert.rejects(withMutationLock(directory, async () => assert.fail("entered a held lock"), { platform: "win32", waitMs: 200, open: async (...args) => {
+      if (isLock(args[0]) && !refused) { refused = true; throw refusal(code, args[0]); }
+      return open(...args);
+    } }), WorkspaceFenceError);
+    assert.equal(await readFile(lock, "utf8"), live);
+  }));
 }
 
 for (const code of ["EPERM", "EACCES", "EBUSY"]) {
-  test(`Windows: ${code} while the previous holder deletes the lock is waited out`, () => lockDirectory(async (directory) => {
-    let opens = 0;
-    const result = await withMutationLock(directory, async () => "held", {
-      platform: "win32",
-      open: async (...args) => {
-        opens += 1;
-        if (opens <= 3) throw refusal(code, args[0]);
-        return open(...args);
-      },
-    });
-    assert.equal(result, "held");
-    assert.equal(opens, 4);
+  test(`Windows: ${code} while an older daemon deletes its lock is waited out`, () => lockDirectory(async (directory) => {
+    let tries = 0;
+    assert.equal(await withMutationLock(directory, async () => "held", { platform: "win32", link: async (...args) => {
+      if ((tries += 1) <= 3) throw refusal(code, args[1]);
+      return link(...args);
+    } }), "held");
+    assert.equal(tries, 4);
   }));
 
   test(`Windows: a lasting ${code} fails with that error within the wait`, () => lockDirectory(async (directory) => {
-    let opens = 0;
-    let ran = false;
+    let tries = 0;
     const startedAt = performance.now();
-    await assert.rejects(withMutationLock(directory, async () => { ran = true; }, {
-      platform: "win32",
-      waitMs: 100,
-      // The cap ends a lock that never gives up, so this test reports it instead of hanging.
-      open: async (...args) => {
-        opens += 1;
-        if (performance.now() - startedAt > 5_000) throw new Error("the lock is still trying after its deadline");
-        throw refusal(code, args[0]);
-      },
-    }), { code });
-    assert.equal(ran, false);
-    assert.ok(opens > 1, "the refusal is tried again before it is reported");
+    await assert.rejects(withMutationLock(directory, async () => assert.fail("entered"), { platform: "win32", waitMs: 100, link: async (...args) => {
+      tries += 1;
+      if (performance.now() - startedAt > 5_000) throw new Error("the lock is still trying after its deadline");
+      throw refusal(code, args[1]);
+    } }), { code });
+    assert.ok(tries > 1);
   }));
 
   test(`POSIX: ${code} is thrown at once`, () => lockDirectory(async (directory) => {
-    let opens = 0;
-    await assert.rejects(withMutationLock(directory, async () => undefined, {
-      platform: "darwin",
-      open: async (...args) => { opens += 1; throw refusal(code, args[0]); },
-    }), { code });
-    assert.equal(opens, 1);
+    let tries = 0;
+    await assert.rejects(withMutationLock(directory, async () => assert.fail("entered"), { platform: "darwin", link: async (...args) => {
+      tries += 1;
+      throw refusal(code, args[1]);
+    } }), { code });
+    assert.equal(tries, 1);
   }));
 }
 
-test("Windows: a lock that stays held is reported as held, not entered", () => lockDirectory(async (directory, lock) => {
-  await writeFile(lock, JSON.stringify({ pid: process.pid }));
-  let opens = 0;
-  await assert.rejects(withMutationLock(directory, async () => assert.fail("entered a held lock"), {
-    platform: "win32",
-    waitMs: 100,
-    open: async (...args) => {
-      opens += 1;
-      if (opens === 1) throw refusal("EPERM", args[0]);
-      return open(...args);
-    },
-  }), WorkspaceFenceError);
+test("a guard this account may not open fails at once with that error", () => lockDirectory(async (directory) => {
+  let tries = 0;
+  await assert.rejects(withMutationLock(directory, async () => assert.fail("entered"), { platform: "win32", open: async (...args) => {
+    if (!isGuard(args[0])) return open(...args);
+    tries += 1;
+    throw refusal("EPERM", args[0]);
+  } }), { code: "EPERM" });
+  assert.equal(tries, 1);
 }));
 
-test("Windows: an error of the operation itself is not a busy lock", () => lockDirectory(async (directory, lock) => {
+test("a guard that stays held is reported as held", () => lockDirectory(async (directory) => {
+  let tries = 0;
+  await assert.rejects(withMutationLock(directory, async () => assert.fail("entered"), { waitMs: 100, open: async (...args) => {
+    if (!isGuard(args[0])) return open(...args);
+    tries += 1;
+    throw refusal("EBUSY", args[0]);
+  } }), WorkspaceFenceError);
+  assert.ok(tries > 1);
+}));
+
+test("a folder that may not be written fails with that error", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => lockDirectory(async (directory) => {
+  await chmod(directory, 0o500);
+  try { await assert.rejects(withMutationLock(directory, async () => assert.fail("entered")), { code: "EACCES" }); }
+  finally { await chmod(directory, 0o700); }
+}));
+
+test("an error of the operation itself is not a busy lock", () => lockDirectory(async (directory, lock) => {
   let runs = 0;
   await assert.rejects(withMutationLock(directory, async () => { runs += 1; throw refusal("EPERM", "record.json"); }, { platform: "win32" }), { code: "EPERM" });
   assert.equal(runs, 1);
   await assert.rejects(readFile(lock), { code: "ENOENT" });
 }));
 
-test("Windows: a lock whose owner has not written its pid yet is not taken", () => lockDirectory(async (directory, lock) => {
-  const owner = await open(lock, "wx", 0o600);
-  let ownerHolds = true;
-  const contender = withMutationLock(directory, async () => ownerHolds, { platform: "win32" });
-  await new Promise((resolveWait) => setTimeout(resolveWait, 100));
-  await owner.writeFile(JSON.stringify({ pid: process.pid }));
-  await new Promise((resolveWait) => setTimeout(resolveWait, 100));
-  ownerHolds = false;
-  await owner.close();
-  await rm(lock, { force: true });
-  assert.equal(await contender, false, "the contender entered while the owner held the lock");
+test("the lock names its process from its first moment, and the guard outlives it", () => lockDirectory(async (directory, lock) => {
+  const events: string[] = [];
+  await withMutationLock(directory, async () => { events.push("operation"); }, {
+    open: async (...args) => {
+      const handle = await open(...args);
+      const name = isGuard(args[0]) ? "guard" : isLock(args[0]) ? "read" : "staged";
+      const close = handle.close.bind(handle);
+      handle.close = async () => { await close(); events.push(`${name} closed`); };
+      return handle;
+    },
+    link: async (...args) => {
+      await link(...args);
+      assert.equal((JSON.parse(await readFile(lock, "utf8")) as { pid: number }).pid, process.pid);
+      events.push("lock published");
+    },
+    rm: async (...args) => { await rm(...args); if (isLock(args[0])) events.push("lock deleted"); },
+  });
+  assert.deepEqual(events, ["staged closed", "lock published", "operation", "read closed", "lock deleted", "guard closed"]);
 }));
 
-test("Windows: a lock left empty by a crash is recovered", () => lockDirectory(async (directory, lock) => {
-  await writeFile(lock, "");
-  assert.equal(await withMutationLock(directory, async () => "held", { platform: "win32" }), "held");
-}));
-
-// The files are real, so on a Windows host the refusals are the system's own as well.
-test("Windows: contenders that meet refusals never hold the lock together", () => lockDirectory(async (directory) => {
-  let inside = 0;
-  let most = 0;
-  let entered = 0;
-  let opens = 0;
-  await Promise.all(Array.from({ length: 8 }, async () => {
-    for (let round = 0; round < 10; round += 1) {
-      await withMutationLock(directory, async () => {
-        inside += 1;
-        entered += 1;
-        most = Math.max(most, inside);
-        await new Promise((resolveWait) => setTimeout(resolveWait, 1));
-        inside -= 1;
-      }, {
-        platform: "win32",
-        waitMs: 60_000,
-        open: async (...args) => {
-          opens += 1;
-          if (opens % 3 === 0) throw refusal("EPERM", args[0]);
-          return open(...args);
-        },
-      });
+/**
+ * The lock as daemons before 2.0.302 take it; one can still run for a moment during
+ * a handoff. Left out: they also delete the lock when it vanishes between their open
+ * and their read, which can hit the next owner's. No other process can prevent that.
+ */
+async function olderDaemonLock(directory: string, operation: () => Promise<void>): Promise<void> {
+  const lock = join(directory, ".mutation.lock");
+  const busy = (error: unknown) => ["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "");
+  const remove = async (): Promise<void> => {
+    try { await rm(lock, { force: true }); }
+    catch (error) { if (!busy(error)) throw error; await sleep(5); await remove(); }
+  };
+  for (;;) {
+    let handle: Awaited<ReturnType<typeof open>>;
+    try { handle = await open(lock, "wx", 0o600); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" && !busy(error)) throw error;
+      const content = await readFile(lock, "utf8").catch(() => null);
+      if (content === "") await remove();
+      else await sleep(5);
+      continue;
     }
-  }));
-  assert.equal(entered, 80);
-  assert.equal(most, 1);
+    try { await handle.writeFile(JSON.stringify({ pid: process.pid })); await handle.sync(); return await operation(); }
+    finally { await handle.close(); await remove(); }
+  }
+}
+
+test("an older daemon and this one never hold the lock together", () => lockDirectory(async (directory) => {
+  const { seen, operation } = occupancy();
+  const repeat = async (enter: () => Promise<void>) => { for (let round = 0; round < 10; round += 1) await enter(); };
+  await Promise.all([
+    repeat(() => olderDaemonLock(directory, () => operation())),
+    ...Array.from({ length: 3 }, () => repeat(() => withMutationLock(directory, () => operation(), { waitMs: 30_000 }))),
+  ]);
+  assert.deepEqual(seen, { most: 1, entered: 40 });
+}));
+
+test("another process holds the lock until it dies", () => lockDirectory(async (directory) => {
+  const module = new URL("../workspace-fence.ts", import.meta.url).href;
+  const child = spawn(process.execPath, ["--conditions=letagents-source", "--import", "tsx", "--input-type=module", "-e",
+    `const { withMutationLock } = await import(${JSON.stringify(module)});
+     await withMutationLock(${JSON.stringify(directory)}, () => new Promise(() => { console.log("held"); setInterval(() => {}, 1000); }));`],
+  { cwd: fileURLToPath(new URL("../..", import.meta.url)), stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+  const exited = once(child, "exit");
+  try {
+    await once(child.stdout, "data");
+    await assert.rejects(withMutationLock(directory, async () => assert.fail("entered"), { waitMs: 200 }), WorkspaceFenceError);
+  } finally { child.kill("SIGKILL"); await exited; }
+  assert.equal(await withMutationLock(directory, async () => "recovered"), "recovered");
 }));
