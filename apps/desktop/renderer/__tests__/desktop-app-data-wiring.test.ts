@@ -24,6 +24,7 @@ import type { RoomEntry, SidebarEntry } from "../src/components/desktop/types";
 import { activityUnread } from "../../../../shared/ui/activity/unread";
 import { SERVER_LIST_PENDING_MESSAGE } from "../../../../shared/local-room-identity.mjs";
 import { isCachedPaintShown } from "../src/composables/selected-room-snapshot-cache";
+import { useDesktopAccountRoomSettings } from "../src/composables/useDesktopAccountRoomSettings";
 import { useDesktopAppData } from "../src/composables/useDesktopAppData";
 import type { RecentRootRoom } from "../src/domain/sidebar-rooms";
 
@@ -257,7 +258,7 @@ describe("desktop app data: the first load", () => {
     assert.deepEqual(Object.keys(state), [
       "clearSelectedSnapshotCache", "handleMessageSent", "handleRefreshRoom", "handleContentDeleted",
       "handleRoomRenamed", "handleRoomStreamEvent", "invalidateSession", "readSelectedRoomThroughStream",
-      "refresh", "refreshAccountRooms", "refreshActiveRoom", "refreshSelectedSnapshot", "repoStatusValue",
+      "forgetAccountRoom", "refresh", "refreshAccountRooms", "refreshActiveRoom", "refreshSelectedSnapshot", "repoStatusValue",
       "selectedSnapshotLoading", "syncSelectedRoomStream", "upsertSelectedTask",
     ]);
     assert.ok(isRef(state.selectedSnapshotLoading) && isRef(state.repoStatusValue));
@@ -1045,6 +1046,122 @@ describe("desktop app data: the account's room list", () => {
     assert.deepEqual(roomIds(desk.accountRooms.value), ["other"]);
   });
 
+  it("does not bring a room back that the person left or deleted, from a list that was asked for before", async (t) => {
+    const storageBefore = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { setItem() {} } });
+    t.after(() => {
+      if (storageBefore) Object.defineProperty(globalThis, "localStorage", storageBefore);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    });
+    const rooms = () => [accountRoom("main", { focusRooms: [{ roomIdentifier: "focus" }] as never }), accountRoom("gone")];
+    const shown = (desk: Desk) => [desk.accountRooms.value, desk.settingsAccountRooms.value]
+      .map((list) => list.flatMap((entry) => [entry.roomIdentifier, ...roomIds(entry.focusRooms as never)]));
+    for (const [action, gone, left] of [
+      ["leave", "gone", ["main", "focus"]], ["delete", "gone", ["main", "focus"]], ["delete", "focus", ["main", "gone"]],
+    ] as const) {
+      for (const first of ["older", "newer"]) {
+        const desk = createDesk();
+        showRooms(desk, rooms());
+        void desk.state.refreshAccountRooms();
+        const page = (globalThis as unknown as { window: { letagentsDesktop: { room: object } } }).window;
+        Object.assign(page, { confirm: () => true });
+        Object.assign(page.letagentsDesktop.room, { leaveAccountRoom: async () => {}, deleteAccountRoom: async () => {} });
+        const settings = useDesktopAccountRoomSettings({
+          ...desk, recentRootRoomsStorageKey: "test", settingsEntry: parentEntry("main"), openRoomSnapshot() {},
+          forgetRoom: (roomIdentifier) => desk.state.forgetAccountRoom(roomIdentifier),
+          refresh: async () => {}, refreshAccountRooms: () => desk.state.refreshAccountRooms(),
+        });
+        if (action === "leave") void settings.leaveAccountRoom(accountRoom(gone));
+        else {
+          settings.deleteAccountRoom(accountRoom(gone));
+          void settings.confirmRoomDeletion(gone);
+        }
+        await settle();
+        const name = `${action} ${gone}, ${first} list first`;
+        assert.deepEqual(shown(desk), [left, left], name);
+        const [older, newer] = desk.waiting("rooms");
+        if (first === "newer") newer!.reject(new Error("offline"));
+        await settle();
+        older!.resolve(rooms());
+        await settle();
+        if (first === "older") newer!.reject(new Error("offline"));
+        await settle();
+        assert.deepEqual(shown(desk), [left, left], name);
+        desk.close();
+      }
+    }
+  });
+
+  it("removes a deleted room that is open under another name than the list uses, and never a room that is called as its title", async () => {
+    for (const [opened, listed] of [["CODE-1234", "room_7"], ["room_7", "CODE-1234"], ["room_7", "room_7"]] as const) {
+      const desk = createDesk({ entry: focusEntry(opened) });
+      const shown = room("room_7");
+      desk.selectedSnapshot.value = { ...shown, room: { ...shown.room!, code: "CODE-1234", name: "titled" } };
+      showRooms(desk, [accountRoom("main"), accountRoom(listed), accountRoom("titled")]);
+      await desk.follow(opened);
+      void desk.state.handleContentDeleted(opened);
+      const deleted = refused(opened, 404);
+      deleted.access.code = "ROOM_DELETED";
+      await desk.answer("read", deleted);
+      await desk.answer("stream");
+      await desk.refuse("rooms");
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["main", "titled"], `${opened} ${listed}`);
+      assert.deepEqual(roomIds(desk.settingsAccountRooms.value), ["main", "titled"], `${opened} ${listed}`);
+      desk.close();
+    }
+  });
+
+  it("removes only the deleted room when another room is still on screen", async () => {
+    // The room on screen is titled as the deleted one is called.
+    const desk = createDesk({ entry: focusEntry("gone") });
+    const other = room("room_7");
+    desk.selectedSnapshot.value = { ...other, room: { ...other.room!, name: "gone" } };
+    showRooms(desk, [accountRoom("gone"), accountRoom("room_7")]);
+    await desk.follow("gone");
+    void desk.state.handleContentDeleted("gone");
+    const deleted = refused("gone", 404);
+    deleted.access.code = "ROOM_DELETED";
+    await desk.answer("read", deleted);
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["room_7"]);
+  });
+
+  it("shows only this device's rooms once the sign-in expired, also from a list read before that", async () => {
+    const expired = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    const mine = accountRoom("mine", { source: "local" });
+    for (const device of [[], [mine]]) {
+      const desk = createDesk();
+      showRooms(desk, [...device, accountRoom("private")]);
+      void desk.state.refresh();
+      await desk.answer("stream");
+      await desk.answerLoadWithoutRooms(expired);
+      await desk.answer("rooms", [...device, accountRoom("private")]);
+      assert.deepEqual(roomIds(desk.accountRooms.value), roomIds(device));
+      assert.deepEqual(roomIds(desk.settingsAccountRooms.value), roomIds(device));
+      // A failed poll keeps what is shown, so nothing of the account may be in it.
+      void desk.state.refreshAccountRooms();
+      await desk.refuse("rooms");
+      assert.deepEqual(roomIds(desk.settingsAccountRooms.value), roomIds(device));
+      desk.close();
+    }
+  });
+
+  it("shows this device's rooms without an account, from a poll, a full load and a partial answer", async () => {
+    const signedOut = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    for (const more of [{}, { serverListFailed: true }]) {
+      const desk = createDesk();
+      desk.authStatus.value = signedOut;
+      void desk.state.refresh();
+      await desk.answer("stream");
+      await desk.answerLoadWithoutRooms(signedOut);
+      await desk.answer("rooms", [accountRoom("mine", { source: "local", ...more })]);
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["mine"]);
+      void desk.state.refreshAccountRooms();
+      await desk.answer("rooms", [accountRoom("mine", { source: "local", ...more }), accountRoom("new", { source: "local", ...more })]);
+      assert.deepEqual(roomIds(desk.accountRooms.value), ["mine", "new"]);
+      desk.close();
+    }
+  });
+
   it("still shows an older list when the newer one could not be read, or lacked the server's rooms", async () => {
     for (const newer of [null, [accountRoom("mine", { source: "local", serverListFailed: true })]]) {
       const desk = createDesk();
@@ -1103,6 +1220,22 @@ describe("desktop app data: events that arrive while a room is read", () => {
       assert.equal(desk.waiting("read").length, 0, "one more read is enough");
       desk.close();
     }
+  });
+
+  it("reads once more when too much arrives during a full load, also without a gap", async () => {
+    const desk = createDesk({ streamBufferMaxEvents: 1 });
+    const load = outcome(desk.state.refresh());
+    await desk.answer("stream");
+    desk.emit(taskEvent("main", "task_1"));
+    desk.emit(taskEvent("main", "task_2"));
+    await desk.answerLoad();
+    assert.equal(load.value, "done");
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), [], "a part of the events is not applied");
+    assert.deepEqual(desk.asked("read"), ["main", "main"]);
+    await desk.answer("read", room("main", { tasks: ["task_1", "task_2"] }));
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), ["task_1", "task_2"]);
+    await pass(60_000);
+    assert.equal(desk.waiting("read").length, 0, "one more read is enough");
   });
 
   it("starts one more read, not two, when too much was held and a new gap came too", async () => {
