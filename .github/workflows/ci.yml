@@ -141,10 +141,11 @@ jobs:
       - name: Run verified dependency lifecycle scripts
         run: npm rebuild
 
-      # Test files are named one by one below and in integration-db-tests, so a
-      # new file that no step names would never run. Needs the yaml package.
+      # A test file under src/ or shared/ that no step names is run by
+      # run-remaining-server-tests.mjs, here or in integration-db-tests. This
+      # check fails when a file runs in neither. Needs the yaml package.
       - name: Test the server test coverage check
-        run: node --test scripts/verify-server-test-coverage.test.mjs
+        run: node --test scripts/verify-server-test-coverage.test.mjs scripts/run-remaining-server-tests.test.mjs
 
       - name: Require every server test file to run in a CI job
         run: node scripts/verify-server-test-coverage.mjs
@@ -218,6 +219,10 @@ jobs:
 
       - name: Test ticket connectors and the workflow effect broker
         run: node --import tsx --test src/api/__tests__/connector-crypto.test.ts src/api/__tests__/connector-providers.test.ts src/api/__tests__/github-issues-provider.test.ts src/api/__tests__/connector-routes.test.ts src/api/__tests__/tracker-effect-broker.test.ts src/api/__tests__/tracker-webhooks.test.ts src/api/__tests__/workflow-effect-broker.test.ts src/api/__tests__/github-review-effect-provider.test.ts src/api/__tests__/tracker-rules.test.ts src/api/__tests__/tracker-rule-routes.test.ts src/api/__tests__/tracker-jev.test.ts src/api/__tests__/tracker-jev-routes.test.ts
+
+      - name: Test every other server file that needs no database
+        timeout-minutes: 10
+        run: node scripts/run-remaining-server-tests.mjs --without-database
 
       - name: Build Vue app
         run: npm run build:web
@@ -1349,6 +1354,11 @@ jobs:
           --import ./node_modules/tsx/dist/loader.mjs
           --test
           src/api/__tests__/focus-lineage-repair.test.ts
+
+      - name: Test every other server file that needs a database
+        if: matrix.group == 4
+        timeout-minutes: 10
+        run: node scripts/run-remaining-server-tests.mjs --with-database
 
   # The required "integration-tests" check, gated like "build" above.
   integration-tests:

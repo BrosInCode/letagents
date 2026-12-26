@@ -6,14 +6,15 @@ import test from "node:test";
 
 import { stringify } from "yaml";
 
-import { findProblems, LIST, readWorkflowCoverage, WORKFLOW } from "./verify-server-test-coverage.mjs";
+import { findProblems, LIST, readWorkflowCoverage, remainingTestFiles, WORKFLOW } from "./verify-server-test-coverage.mjs";
 
 const A = "src/api/__tests__/a.test.ts";
 const B = "src/api/__tests__/b.test.ts";
 
 // Makes a small repository. `steps` are the steps of one job; a string is a
-// `run:` step. `job` and `workflow` add keys at those levels.
-function repository(t, { steps = [], job = {}, jobs = {}, workflow = {}, scripts = {}, desktopScripts = {}, list = [], files = [A, B] }) {
+// `run:` step. `job` and `workflow` add keys at those levels. `sources` gives
+// some files a content.
+function repository(t, { steps = [], job = {}, jobs = {}, workflow = {}, scripts = {}, desktopScripts = {}, list = [], files = [A, B], sources = {} }) {
   const root = mkdtempSync(path.join(tmpdir(), "server-test-coverage-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const write = (file, text) => {
@@ -22,6 +23,7 @@ function repository(t, { steps = [], job = {}, jobs = {}, workflow = {}, scripts
   };
   mkdirSync(path.join(root, "src"), { recursive: true });
   for (const file of files) write(file, "");
+  for (const [file, source] of Object.entries(sources)) write(file, source);
   write("package.json", JSON.stringify({ scripts }));
   write("apps/desktop/package.json", JSON.stringify({ scripts: desktopScripts }));
   write(LIST, JSON.stringify(list));
@@ -52,7 +54,7 @@ test("a repository whose tests all run, or are listed, has no problems", (t) => 
 
 test("an uncovered file that is not listed fails and says where to add it", (t) => {
   const problems = problemsOf(t, { steps: [`node --test ${A}`] });
-  assert.match(problems, /run in no CI job\. Add each one to a test step/);
+  assert.match(problems, /run in no CI job\. .* must run `node scripts\/run-remaining-server-tests\.mjs`/);
   assert.match(problems, /- src\/api\/__tests__\/b\.test\.ts$/);
   assert.doesNotMatch(problems, /a\.test\.ts/);
 });
@@ -62,7 +64,7 @@ test("a listed file that CI now runs fails, so the list only shrinks", (t) => {
 });
 
 test("a listed file that does not exist fails", (t) => {
-  assert.match(problemsOf(t, { steps: [`node --test ${A} ${B}`], list: ["src/api/__tests__/gone.test.ts"] }), /are not test files under src\/.*\n {2}- src\/api\/__tests__\/gone\.test\.ts$/);
+  assert.match(problemsOf(t, { steps: [`node --test ${A} ${B}`], list: ["src/api/__tests__/gone.test.ts"] }), /are not test files under src\/ or shared\/.*\n {2}- src\/api\/__tests__\/gone\.test\.ts$/);
 });
 
 test("a workflow step that names a missing file fails, also in a conditional step", (t) => {
@@ -154,6 +156,10 @@ test("a test command that cannot be followed is an error, not coverage", (t) => 
     "npm run --if-present ok",
     'npm run "$SCRIPT"',
     "node scripts/retry.mjs npm run ok",
+    "node scripts/run-remaining-server-tests.mjs",
+    "node scripts/run-remaining-server-tests.mjs --with-database",
+    "node scripts/run-remaining-server-tests.mjs --without-database || true",
+    "cd src && node scripts/run-remaining-server-tests.mjs --without-database",
     { shell: "pwsh", run: `node --test ${A}` },
     { env: { NODE_OPTIONS: "--test-only" }, run: `node --test ${A}` },
   ]) {
@@ -190,4 +196,49 @@ test("the desktop suites' computed file lists are allowed and count for nothing"
     steps: [`case "\${SUITE}" in\n  one)\n    npm --prefix apps/desktop run test:one || status=1\n    ;;\n  "two "*)\n    cd apps/desktop\n    mapfile -t files < <(tr -d '\\r' < list.txt)\n    npm run test:files -- "\${files[@]}"\n    ;;\n  *)\n    npm --prefix apps/desktop run test:one\n    ;;\nesac`],
     desktopScripts: { "test:one": "npm run test:files -- one/*.test.ts", "test:files": "node --import tsx --test" },
   }), []);
+});
+
+const WITHOUT_DATABASE = "node scripts/run-remaining-server-tests.mjs --without-database";
+const WITH_DATABASE = "node scripts/run-remaining-server-tests.mjs --with-database";
+const READS_DATABASE = "const url = process.env.TEST_DB_URL;";
+const DATABASE_ENV = { TEST_DB_URL: "postgres://test:test@localhost:5432/test" };
+
+test("a file that reads TEST_DB_URL does not count in a job without it", (t) => {
+  const steps = [`node --test ${A} ${B}`];
+  const problems = problemsOf(t, { steps, sources: { [B]: READS_DATABASE } });
+  assert.match(problems, /- src\/api\/__tests__\/b\.test\.ts \(named, but it does not count: .*the file reads TEST_DB_URL, which the job does not set\)$/);
+  assert.doesNotMatch(problems, /a\.test\.ts/);
+
+  const helper = "src/api/__tests__/db/harness.ts";
+  const throughHelper = { [B]: 'import { pool } from "./db/harness.js";', [helper]: 'export * from "./pool.js";', "src/api/__tests__/db/pool.ts": READS_DATABASE };
+  assert.deepEqual(coveredBy(t, { steps, sources: throughHelper }), [A], "through helpers");
+
+  assert.deepEqual(coveredBy(t, { steps, sources: throughHelper, job: { env: DATABASE_ENV } }), [A, B], "the job sets it");
+  assert.deepEqual(coveredBy(t, { steps: [{ env: DATABASE_ENV, run: steps[0] }], sources: throughHelper }), [A, B], "the step sets it");
+  assert.deepEqual(coveredBy(t, { steps: [{ env: { TEST_DB_URL: "" }, run: steps[0] }], sources: throughHelper, job: { env: DATABASE_ENV } }), [A], "the step clears it");
+});
+
+test("the remaining-tests runner covers the files no other step runs, by database need", (t) => {
+  const C = "src/shared/c.test.ts";
+  const D = "shared/d.test.mjs";
+  const options = {
+    files: [A, B, C, D],
+    sources: { [B]: READS_DATABASE },
+    steps: [`node --test ${A}`, WITHOUT_DATABASE],
+    jobs: { database: { env: DATABASE_ENV, steps: [WITH_DATABASE].map((run) => ({ run })) } },
+  };
+  assert.equal(problemsOf(t, options), "");
+  assert.deepEqual(remainingTestFiles(repository(t, options)), { withoutDatabase: [D, C], withDatabase: [B] });
+  assert.deepEqual(remainingTestFiles(repository(t, { ...options, list: [C] })), { withoutDatabase: [D], withDatabase: [B] });
+
+  const withoutDatabaseJob = problemsOf(t, { ...options, jobs: {} });
+  assert.match(withoutDatabaseJob, /- src\/api\/__tests__\/b\.test\.ts$/);
+  assert.doesNotMatch(withoutDatabaseJob, /[acd]\.test/);
+  assert.match(problemsOf(t, { ...options, steps: [`node --test ${A}`] }), /- shared\/d\.test\.mjs\n {2}- src\/shared\/c\.test\.ts$/);
+  assert.match(problemsOf(t, { ...options, steps: [`node --test ${A}`, { if: "false", run: WITHOUT_DATABASE }] }), /- shared\/d\.test\.mjs\n/);
+  assert.match(problemsOf(t, { ...options, steps: [...options.steps, WITH_DATABASE], jobs: {} }), /--with-database needs TEST_DB_URL, which the job does not set/);
+});
+
+test("the remaining-tests runner refuses to guess when a step cannot be followed", (t) => {
+  assert.throws(() => remainingTestFiles(repository(t, { steps: ["npx vitest"] })), /Cannot tell which tests/);
 });
