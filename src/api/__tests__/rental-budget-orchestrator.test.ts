@@ -456,8 +456,13 @@ describe("budget internal routes", () => {
   });
 
   it("budget routes reject invalid numeric input and unauthorized sessions", async () => {
-    let res = await post("/api/rental/sessions/rsess_1/budget/reserve", { stepCostLrt: -1 });
+    let res = await post("/api/rental/sessions/rsess_1/budget/reserve", {
+      idempotencyKey: "route-reserve-invalid",
+      stepCostLrt: -1,
+    });
     assert.equal(res.status, 400);
+    assert.match(((await res.json()) as { error: string }).error, /^stepCostLrt must be/);
+    assert.equal(reserveCalls.length, 0);
 
     accessReturn = null;
     res = await post("/api/rental/sessions/rsess_1/budget/reconcile", {
