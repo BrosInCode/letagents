@@ -1,6 +1,7 @@
 import { normalizeRoutingHandle, normalizeRoutingSender } from "../../../shared/routing-aliases.mjs";
-import { agentProcessGoneSoonAtMs, isAgentProcessGone } from "../../shared/agent-presence.js";
+import { agentProcessGoneSoonAtMs, isAgentProcessGone, passesNameOnProof } from "../../shared/agent-presence.js";
 import { pickLocalCodename } from "../../shared/codenames.js";
+import type { RoomAgentSessionNameProof } from "../db/auth/room-agent-sessions.js";
 
 /**
  * Codename picks are hashed, not sequential, so a scan is bounded instead of
@@ -114,6 +115,80 @@ export function selectReleasableNameHolders<Holder extends RoomWorkerNameHolder>
     if (holder.agent_key === input.agent_key && holder.agent_instance_id === input.agent_instance_id) return false;
     if (agentDisplayNameKey(holder.display_name) !== key) return false;
     return isAgentProcessGone(holder, { now_ms: input.now_ms, process_host_id: input.process_host_id });
+  });
+}
+
+/** At most this many name proofs are read from one registration. */
+export const MAX_NAME_PROOFS = 8;
+
+/**
+ * `name_proofs`: for sessions that held the name being asked for, the SHA-256
+ * of the credential the caller's MCP server saved when it registered them.
+ * Absent means none. Null when the value is malformed. Proofs past the limit
+ * are left unread rather than refused: they are optional, and a client that
+ * sends more must still be able to register.
+ */
+export function parseNameProofs(value: unknown): RoomAgentSessionNameProof[] | null {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) return null;
+  const proofs = new Map<string, RoomAgentSessionNameProof>();
+  for (const entry of value.slice(0, MAX_NAME_PROOFS)) {
+    const sessionId = typeof entry?.session_id === "string" ? entry.session_id.trim() : "";
+    const digest = typeof entry?.session_token_sha256 === "string" ? entry.session_token_sha256.trim().toLowerCase() : "";
+    if (!sessionId || sessionId.length > 240 || !/^[0-9a-f]{64}$/.test(digest)) return null;
+    proofs.set(sessionId, { session_id: sessionId, session_token_sha256: digest });
+  }
+  return [...proofs.values()];
+}
+
+/**
+ * Whether a proof for `holder` comes from the machine that ran it. The proof
+ * is a credential saved on that machine; one shown from another machine was
+ * carried there in a copied or shared state file. A holder from a client that
+ * does not say which machine it is on cannot be checked this way.
+ */
+export function isProofFromHoldersMachine(
+  holder: { process_host_id?: string | null },
+  callerProcessHostId: string | null,
+): boolean {
+  return !holder.process_host_id || holder.process_host_id === callerProcessHostId;
+}
+
+/**
+ * Holders of `display_name` whose credential the caller presented.
+ *
+ * An agent that restarts without a durable handle is given a new identity, so
+ * the server cannot tell it from another agent that asks for the same name.
+ * Its MCP server saved the credential of the session it had, though. Showing
+ * that credential proves the caller had that session, so the name passes at
+ * once instead of after the holder's process is taken for gone.
+ *
+ * `proven_session_ids` lists the sessions whose credential matched. Holders
+ * are released only on the same terms as a gone one (same owner, not
+ * supervised, not the caller's own instance), only to a caller on the
+ * holder's machine, and never while the holder shows that its process is
+ * there: see passesNameOnProof.
+ */
+export function selectProvenNameHolders<Holder extends RoomWorkerNameHolder>(input: {
+  display_name: string;
+  owner_account_id: string;
+  agent_key: string;
+  agent_instance_id: string | null;
+  process_host_id: string | null;
+  proven_session_ids: ReadonlySet<string>;
+  holders: readonly Holder[];
+  now_ms: number;
+}): Holder[] {
+  const key = agentDisplayNameKey(input.display_name);
+  if (!key || input.proven_session_ids.size === 0) return [];
+  return input.holders.filter((holder) => {
+    if (!input.proven_session_ids.has(holder.session_id)) return false;
+    if (!holder.owner_account_id || holder.owner_account_id !== input.owner_account_id) return false;
+    if (holder.supervisor_grant_id) return false;
+    if (holder.agent_key === input.agent_key && holder.agent_instance_id === input.agent_instance_id) return false;
+    if (agentDisplayNameKey(holder.display_name) !== key) return false;
+    if (!isProofFromHoldersMachine(holder, input.process_host_id)) return false;
+    return passesNameOnProof(holder, { now_ms: input.now_ms });
   });
 }
 

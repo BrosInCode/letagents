@@ -390,10 +390,11 @@ it("opening the switcher again cancels the previous focus job", async () => {
   const { readFileSync } = await import("node:fs");
   const { runInNewContext } = await import("node:vm");
   const ts = (await import("typescript")).default;
-  const text = readFileSync(new URL("../src/components/desktop/sidebar/DesktopSidebar.vue", import.meta.url), "utf8");
-  const marker = '<script setup lang="ts">';
-  const ast = ts.createSourceFile("sidebar.ts", text.slice(text.indexOf(marker) + marker.length, text.indexOf("</script>")), ts.ScriptTarget.Latest, true);
-  const handler = ast.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "openRoomSwitcher");
+  const text = readFileSync(new URL("../src/composables/useSidebarRoomSwitcher.ts", import.meta.url), "utf8");
+  const ast = ts.createSourceFile("switcher.ts", text, ts.ScriptTarget.Latest, true);
+  const composable = ast.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "useSidebarRoomSwitcher");
+  assert.ok(composable && ts.isFunctionDeclaration(composable) && composable.body);
+  const handler = composable.body.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "openRoomSwitcher");
   assert.ok(handler);
   let cancelled = 0;
   const switcherOpen = { value: false };

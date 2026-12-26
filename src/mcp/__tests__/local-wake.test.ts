@@ -275,7 +275,7 @@ test("a wake notice is recognized only from LetAgents, by the rule id in its tex
 test("the text a chat receives is fixed and carries ids only", () => {
   const text = localWakeText([{ ruleId: "wake_ab12", roomId: "github.com/acme/app", messageId: "msg_9", after: "msg_8" }]);
   assert.equal(text, "LetAgents wake: a wake notice for your rule wake_ab12 is in room github.com/acme/app (message msg_9). "
-    + "Read it with wait_for_messages (room_id github.com/acme/app, after_message_id msg_8), act on it, reply in the room, then end your turn.");
+    + "Read it with wait_for_messages (room_id github.com/acme/app, after_message_id msg_8), act on it, reply in the room, then go on with any work you were doing or end your turn.");
 });
 
 test("an armed rule's notice wakes the rule's chat after the grace period, then the watch stops", async () => {

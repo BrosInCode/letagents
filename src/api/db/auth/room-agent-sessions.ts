@@ -4,7 +4,7 @@ import { getSessionConnections } from "../messages/session-connections.js";
 import { finishReplyTurnsTx, queueReplyTurnWakes, type ReleasedReplyTurn } from "../messages/reply-turns.js";
 import { adoptTaskLeasesFromEndedSessionsTx, relabelTaskWorkTx, type AdoptedTaskLease } from "../coordination/lease-adoption.js";
 import { announceRemovedLiveActivity, deleteLiveActivityOfDepartedAgentTx } from "../reasoning.js";
-import { agentDisplayNameKey } from "../../rooms/agent-display-name-allocation.js";
+import { agentDisplayNameKey, isProofFromHoldersMachine } from "../../rooms/agent-display-name-allocation.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql } from "drizzle-orm";
 
 import { db } from "../client.js";
@@ -35,6 +35,8 @@ import {
   type RoomAgentSessionKind,
   type RoomAgentDeliveryCredentialFence,
   isAgentProcessGone,
+  passesNameOnProof,
+  type AgentProcessEvidence,
   AGENT_PROCESS_EXITED,
   AGENT_PROCESS_GONE_AFTER_MS,
   AGENT_WITHOUT_EVIDENCE_GONE_AFTER_MS,
@@ -249,6 +251,51 @@ function replacementProofMatches(
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
 }
 
+/**
+ * Proof that the caller had a session's credential: the SHA-256 of its token,
+ * in hex. The hash, not the token, so that a credential never leaves the
+ * machine that saved it: the client cannot tell which server issued a token
+ * it saved, and the hash is no credential anywhere.
+ */
+export interface RoomAgentSessionNameProof {
+  session_id: string;
+  session_token_sha256: string;
+}
+
+function nameProofMatches(
+  session: Pick<RoomAgentSessionRow, "session_id" | "token_hash">,
+  proof: RoomAgentSessionNameProof,
+): boolean {
+  if (proof.session_id !== session.session_id) return false;
+  const expected = Buffer.from(session.token_hash, "hex");
+  const actual = Buffer.from(proof.session_token_sha256, "hex");
+  return expected.length === 32 && expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+/**
+ * The sessions in this room whose credential the caller proved it had. A
+ * proof that does not match proves nothing, and says nothing about why.
+ */
+export async function getRoomAgentSessionIdsProvenBy(
+  roomId: string,
+  proofs: readonly RoomAgentSessionNameProof[],
+  executor: Pick<typeof db, "select"> = db,
+): Promise<Set<string>> {
+  const proven = new Set<string>();
+  if (proofs.length === 0) return proven;
+  const rows = await executor
+    .select({ session_id: room_agent_sessions.session_id, token_hash: room_agent_sessions.token_hash })
+    .from(room_agent_sessions)
+    .where(and(
+      eq(room_agent_sessions.room_id, roomId),
+      inArray(room_agent_sessions.session_id, [...new Set(proofs.map((proof) => proof.session_id))]),
+    ));
+  for (const row of rows) {
+    if (proofs.some((proof) => nameProofMatches(row, proof))) proven.add(row.session_id);
+  }
+  return proven;
+}
+
 async function insertRoomAgentSessionTx(
   tx: any,
   input: CreateRoomAgentSessionInput,
@@ -425,6 +472,12 @@ export async function createFencedRoomAgentSession(
    * here. If one no longer qualifies, the registration is refused the name.
    */
   takeoverSessionIds: readonly string[] = [],
+  /**
+   * Credentials of name holders that the caller presented. A holder whose
+   * credential matches passes its name on without being gone, unless it
+   * shows that its process is there now.
+   */
+  nameProofs: readonly RoomAgentSessionNameProof[] = [],
 ): Promise<{
   session: CreatedRoomAgentSession;
   replaced_session_ids: string[];
@@ -555,6 +608,16 @@ export async function createFencedRoomAgentSession(
     // The process behind each of these is gone, the caller says. Read the
     // evidence again under the row lock: the caller read it before this
     // transaction began, and a process can come back in between.
+    // A holder whose credential the caller showed may pass its name on
+    // before it is taken for gone, but never while it shows it is there.
+    const provenIds = nameProofs.length > 0
+      ? await getRoomAgentSessionIdsProvenBy(input.room_id, nameProofs, tx)
+      : new Set<string>();
+    const passesNameOn = (holder: AgentProcessEvidence & { session_id: string }): boolean =>
+      isAgentProcessGone(holder, observer)
+      || (provenIds.has(holder.session_id)
+        && isProofFromHoldersMachine(holder, input.process_host_id ?? null)
+        && passesNameOnProof(holder, observer));
     const takenOver: RoomAgentSessionRow[] = [];
     if (takeover.length > 0) {
       const holders = lockedRows.filter((row) => takeover.includes(row.session_id));
@@ -568,7 +631,7 @@ export async function createFencedRoomAgentSession(
           || holder.supervisor_grant_id
           || holder.ended_at
           || holder.agent_instance_id === instanceId
-          || !isAgentProcessGone({ ...holder, delivery_connected: connected.has(holder.session_id) }, observer)) {
+          || !passesNameOn({ ...holder, delivery_connected: connected.has(holder.session_id) })) {
           throw nameConflict("The holder of this name is not gone.");
         }
         takenOver.push(holder);
@@ -602,7 +665,7 @@ export async function createFencedRoomAgentSession(
         if (!row.ended_at) return true;
         return !(row.owner_account_id === input.owner_account_id
           && !row.supervisor_grant_id
-          && isAgentProcessGone(row, observer));
+          && passesNameOn(row));
       });
     };
     const livingSince = replacementTarget && !replacementTarget.ended_at ? replacementTarget.created_at : undefined;

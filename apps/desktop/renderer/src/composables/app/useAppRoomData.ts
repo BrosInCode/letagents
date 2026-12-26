@@ -64,6 +64,7 @@ export function useAppRoomData(context: unknown) {
     handleRoomStreamEvent,
     invalidateSession,
     readSelectedRoomThroughStream,
+    forgetAccountRoom,
     refresh,
     refreshAccountRooms,
     refreshActiveRoom,
@@ -97,7 +98,7 @@ export function useAppRoomData(context: unknown) {
     workers,
   });
   readRoomThroughStream = readSelectedRoomThroughStream;
-  Object.assign(app, { clearSelectedSnapshotCache, handleMessageSent, handleRefreshRoom, handleContentDeleted, handleRoomStreamEvent, invalidateSession, refresh, refreshAccountRooms, refreshActiveRoom, refreshSelectedSnapshot, selectedSnapshotLoading, syncSelectedRoomStream });
+  Object.assign(app, { clearSelectedSnapshotCache, handleMessageSent, handleRefreshRoom, handleContentDeleted, handleRoomStreamEvent, invalidateSession, forgetAccountRoom, refresh, refreshAccountRooms, refreshActiveRoom, refreshSelectedSnapshot, selectedSnapshotLoading, syncSelectedRoomStream });
 
   const authSnapshotPending = computed(() =>
     isAuthSnapshotPending({
@@ -111,7 +112,7 @@ export function useAppRoomData(context: unknown) {
     invalidateSelectedRoomAgentWork, refreshSelectedRoomLiveMetadata, roomAgentWork,
     roomAgentWorkStatus, roomAgentWorkTruncated, scheduleLiveMetadataRefresh,
     syncDesktopRoomStream, clearSelectedSnapshotCache, handleMessageSent, handleRefreshRoom, handleContentDeleted,
-    handleRoomRenamed, handleRoomStreamEvent, invalidateSession, refresh, refreshAccountRooms,
+    handleRoomRenamed, handleRoomStreamEvent, invalidateSession, forgetAccountRoom, refresh, refreshAccountRooms,
     refreshActiveRoom, refreshSelectedSnapshot, repoStatusValue, selectedSnapshotLoading, syncSelectedRoomStream,
     upsertSelectedTask, authSnapshotPending, setRoomActivityHistoryVisible,
   };
@@ -129,7 +130,7 @@ export function useAppRoomManagement(context: unknown) {
     | "useAppState"
   > & { finishFirstRunOnboarding?: (openedRoom?: DesktopRoomSnapshot, reveal?: FirstRunWorkspaceReveal) => Promise<void> };
   const {
-    accountRooms, activeEntry, chatStorageSettings, handleRoomRenamed, leaveArchivedRoomIfActive,
+    accountRooms, activeEntry, chatStorageSettings, forgetAccountRoom, handleRoomRenamed, leaveArchivedRoomIfActive,
     loading, openRoomSnapshot, pushActionToast, recentRootRooms, recentRootRoomsStorageKey,
     refresh, refreshAccountRooms, repoStatus, rootRoomSnapshot, selectedRoomIdentifier,
     selectedRootRoomIdentifier, selectedSnapshot, settingsAccountRooms, sidebarMode,
@@ -248,6 +249,7 @@ export function useAppRoomManagement(context: unknown) {
     settingsAccountRooms,
     settingsEntry,
     openRoomSnapshot: (snapshot, options) => openRoomSnapshot(snapshot, options),
+    forgetRoom: (roomIdentifier) => forgetAccountRoom(roomIdentifier),
     refresh: () => refresh(),
     refreshAccountRooms: () => refreshAccountRooms(),
     onRoomArchived: async (roomIdentifier, displayName) => {

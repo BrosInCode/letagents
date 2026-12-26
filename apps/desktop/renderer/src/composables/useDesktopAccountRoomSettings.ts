@@ -30,6 +30,8 @@ interface DesktopAccountRoomSettingsOptions {
   settingsAccountRooms: Ref<DesktopAccountRoomEntry[]>;
   settingsEntry: SidebarEntry;
   openRoomSnapshot: (snapshot: DesktopRoomSnapshot, options?: OpenRoomOptions) => void;
+  /** Takes a room that is gone out of both lists, also when an older list or a failed one follows. */
+  forgetRoom: (roomIdentifier: string) => void;
   refresh: () => Promise<void>;
   refreshAccountRooms: () => Promise<void>;
   onRoomArchived?: (roomIdentifier: string, displayName?: string | null) => Promise<void>;
@@ -105,6 +107,7 @@ export function useDesktopAccountRoomSettings(options: DesktopAccountRoomSetting
     try {
       await desktopIpc.room.leaveAccountRoom(room.roomIdentifier);
       forgetRecentRootRoom(room.roomIdentifier);
+      options.forgetRoom(room.roomIdentifier);
       await options.refreshAccountRooms();
       settingsFeedback.value = { message: `Left ${room.displayName}.`, state: "success" };
     } catch (error) {
@@ -467,12 +470,7 @@ export function useDesktopAccountRoomSettings(options: DesktopAccountRoomSetting
       await desktopIpc.room.deleteAccountRoom(room.roomIdentifier, confirmation);
       committed = true;
       forgetRecentRootRoom(room.roomIdentifier);
-      options.accountRooms.value = options.accountRooms.value.filter(
-        (entry) => normalizeRoomIdentifier(entry.roomIdentifier) !== normalizeRoomIdentifier(room.roomIdentifier)
-      );
-      options.settingsAccountRooms.value = options.settingsAccountRooms.value.filter(
-        (entry) => normalizeRoomIdentifier(entry.roomIdentifier) !== normalizeRoomIdentifier(room.roomIdentifier)
-      );
+      options.forgetRoom(room.roomIdentifier);
 
       const deletedIdentifier = normalizeRoomIdentifier(room.roomIdentifier);
       const root = options.rootRoomSnapshot.value;
