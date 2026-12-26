@@ -1,5 +1,6 @@
 import { userInfo } from "os";
 
+import { CommandTimeoutError } from "../../../command-output.js";
 import type { StoredAccount } from "../../../local-state.js";
 import { normalizeSlugSegment } from "../../../../shared/codenames.js";
 import {
@@ -21,6 +22,8 @@ export interface ResolvedOwnerContext {
   slug: string;
   label: string;
   login: string | null;
+  /** Git did not answer, so this is only the OS user name. Never save anything from it. */
+  unconfirmed?: true;
 }
 
 export interface AuthenticatedAccountLookup {
@@ -101,7 +104,15 @@ async function getAuthenticatedAccountProfile(): Promise<StoredAccount | null> {
   return directory?.account?.login?.trim() ? directory.account : null;
 }
 
-export async function resolveOwnerContext(): Promise<ResolvedOwnerContext> {
+/**
+ * Who owns this process's agents. A signed-out owner is named by git, so when
+ * git does not answer this refuses: the OS user name in its place would give a
+ * saved worker another owner than the next call finds. A caller that saves
+ * nothing may pass `allowUnconfirmed` and gets that name, marked.
+ */
+export async function resolveOwnerContext(
+  options: { allowUnconfirmed?: boolean } = {},
+): Promise<ResolvedOwnerContext> {
   const account = await getAuthenticatedAccountProfile();
   const authLogin = account?.login?.trim() || null;
   const authLabel = account?.display_name?.trim() || authLogin;
@@ -118,9 +129,23 @@ export async function resolveOwnerContext(): Promise<ResolvedOwnerContext> {
     return { slug, label, login: authLogin };
   }
 
-  const gitUserName = readCommandOutput("git config --get user.name");
-  const gitUserEmail = readCommandOutput("git config --get user.email");
-  const gitIdentity = gitUserName || gitUserEmail?.split("@")[0] || null;
+  let gitIdentity: string | null = null;
+  let unconfirmed: true | undefined;
+  try {
+    gitIdentity = readCommandOutput("git config --get user.name")
+      || readCommandOutput("git config --get user.email")?.split("@")[0]
+      || null;
+  } catch (error) {
+    if (!(error instanceof CommandTimeoutError)) throw error;
+    if (!options.allowUnconfirmed) {
+      throw new Error(
+        "Git did not answer in time, so your local identity could not be confirmed. "
+        + "Try again with the same arguments. Saved identities have not been changed.",
+        { cause: error },
+      );
+    }
+    unconfirmed = true;
+  }
   if (gitIdentity) {
     return {
       slug: normalizeSlugSegment(gitIdentity, "owner"),
@@ -146,5 +171,6 @@ export async function resolveOwnerContext(): Promise<ResolvedOwnerContext> {
     slug: normalizeSlugSegment(osIdentity, "owner"),
     label: osIdentity,
     login: null,
+    ...(unconfirmed ? { unconfirmed } : {}),
   };
 }

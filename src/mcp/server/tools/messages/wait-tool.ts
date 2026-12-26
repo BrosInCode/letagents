@@ -612,7 +612,7 @@ export function registerWaitForMessagesTool(server: McpServer): void {
         throw new Error("Local agent routing state is unavailable; retry after restoring the state file.");
       }
       const exactIdentity = custodial ? await resolveWorkerToolIdentity({ roomId: sessionRoomId, agentSessionId: agent_session_id }) : null;
-      const identity = exactIdentity?.identity ?? await ensureAgentIdentity();
+      const identity = exactIdentity?.identity ?? await ensureAgentIdentity({ allowUnconfirmed: true });
       const agentSession = exactIdentity?.agentSession ?? resolveWaitAgentSession(sessionRoomId, agent_session_id);
       if (custodial) {
         if (!agentSession || !after_message_id) throw new Error("Custodial polling requires exact worker identity and durable cursor.");

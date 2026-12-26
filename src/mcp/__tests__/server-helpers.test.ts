@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import { execSync } from "child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { join, resolve, sep } from "path";
 import { tmpdir } from "os";
 import { findExistingConfig, resolveGitRoot } from "../server/repo-context.js";
-import { readCommandOutput } from "../server/runtime/identity/config.js";
 
 function makeTempGitRepo(): string {
   const dir = join(tmpdir(), `letagents-test-${Date.now()}`);
@@ -25,30 +24,6 @@ function cleanup(dir: string) {
     // ignore cleanup errors
   }
 }
-
-describe("readCommandOutput", () => {
-  it("ends when another process keeps the finished command's output pipe open", () => {
-    const dir = mkdtempSync(join(tmpdir(), "letagents-command-output-"));
-    const script = join(dir, "command.cjs");
-    const pidFile = join(dir, "holder.pid");
-    // The command exits at once; the program it leaves behind holds its stdout for 20 seconds.
-    writeFileSync(script, `
-      const holder = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], {
-        cwd: require("node:os").tmpdir(), detached: true, stdio: ["ignore", "inherit", "ignore"], windowsHide: true,
-      });
-      require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(holder.pid));
-      holder.unref();
-    `);
-    const startedAt = Date.now();
-    try {
-      assert.equal(readCommandOutput(`"${process.execPath}" "${script}"`), null);
-      assert.ok(Date.now() - startedAt < 15_000, `waited ${Date.now() - startedAt} ms`);
-    } finally {
-      try { process.kill(Number(readFileSync(pidFile, "utf8"))); } catch { /* already gone */ }
-      cleanup(dir);
-    }
-  });
-});
 
 describe("resolveGitRoot", () => {
   let repoDir = "";

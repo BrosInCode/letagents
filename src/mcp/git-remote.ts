@@ -19,6 +19,7 @@
 // not read here. The server refuses such a room as an unsupported provider.
 
 import { execFileSync } from "child_process";
+import { COMMAND_TIMEOUT_MS, finishedCommandOutput } from "./command-output.js";
 import { currentSessionScope, requireScopeWhenHosted } from "./server/runtime/session-scope.js";
 
 export type GitRefRoomType = "branch" | "tag";
@@ -86,12 +87,12 @@ function execGit(args: string[], cwd?: string): string | null {
   if (currentSessionScope()) return null;
   requireScopeWhenHosted("git");
   try {
-    const output = execFileSync("git", args, {
+    const output = finishedCommandOutput(() => execFileSync("git", args, {
       cwd: cwd || process.cwd(),
       encoding: "utf-8",
-      timeout: 5000,
+      timeout: COMMAND_TIMEOUT_MS,
       stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
+    })).trim();
 
     return output || null;
   } catch {
