@@ -11,8 +11,8 @@
   },
   "type": "module",
   "letagentsRuntime": {
-    "openCodeVersion": "1.18.20",
     "openCodeMinimumMacOS": "13.0",
+    "openCodeVersion": "1.18.20",
     "mcpVersion": "0.12.67"
   },
   "main": "dist-electron/main.js",

@@ -25,6 +25,16 @@ export function snapshotMatchesRoom(snapshot: DesktopRoomSnapshot | null, roomId
   ].some((candidate) => normalizeRoomIdentifier(candidate) === normalizedRoomIdentifier);
 }
 
+/**
+ * Whether the server may name this room so in an event: by its id or its
+ * code. Its title does not count, because another room's id can be the same.
+ */
+export function snapshotHasRoomId(snapshot: DesktopRoomSnapshot | null, roomIdentifier: string | null): boolean {
+  const id = normalizeRoomIdentifier(roomIdentifier);
+  return Boolean(id && snapshot && [snapshot.roomIdentifier, snapshot.room?.identifier, snapshot.room?.code]
+    .some((candidate) => normalizeRoomIdentifier(candidate) === id));
+}
+
 export function upsertSnapshotTask(
   snapshot: DesktopRoomSnapshot | null,
   task: DesktopTaskSummary

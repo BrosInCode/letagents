@@ -1183,6 +1183,8 @@ export interface DesktopAccountRoomEntry {
   focusRooms: DesktopAccountFocusRoomEntry[];
   /** A server entry whose exact id this device also holds as a local record (archived counts). */
   localRecord?: boolean;
+  /** Set on every entry of an answer that lacks the server's rooms, because the server's list could not be read. */
+  serverListFailed?: boolean;
 }
 
 export interface DesktopAccountRoomActionResult {

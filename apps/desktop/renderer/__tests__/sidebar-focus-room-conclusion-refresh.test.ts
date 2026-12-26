@@ -69,6 +69,7 @@ test("a successful conclusion stays successful when the following refresh fails"
     settingsAccountRooms: ref([]),
     settingsEntry,
     openRoomSnapshot: () => undefined,
+    forgetRoom: () => undefined,
     refresh: async () => {
       throw new Error("refresh failed");
     },

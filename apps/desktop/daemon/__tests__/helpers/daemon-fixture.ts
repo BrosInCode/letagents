@@ -160,22 +160,57 @@ export async function admitDaemonInboxForProviderTest(daemon: SupervisorDaemon, 
  */
 export const WAIT_SCALE = process.platform === "win32" ? 5 : 1;
 
+const WAIT_TICK_MS = 10;
+/** One pass of a wait loop costs at most this much of its limit: a timer tick on Windows is about 16 ms. */
+const MAX_TICK_COST_MS = 16;
+/**
+ * The least a wait for an event lasts before it fails. It ends as soon as the event happens, so this only
+ * delays a real failure. It stays under the daemon's 15 s heartbeat: a wait that outlasts the heartbeat
+ * could pass because the periodic pass repaired what the event under test should have done.
+ */
+const EVENT_WAIT_MS = 10_000;
+
+/**
+ * Time a wait has used, counted only while this process could run. The daemon's SQLite is synchronous and
+ * runs in the test process, so a slow disk or a busy machine stops the test and the daemon together. Such a
+ * stall costs one tick, not its whole length; on a healthy machine this is wall time.
+ */
+function waitClock(): () => number {
+  let last = performance.now();
+  let used = 0;
+  return () => {
+    const now = performance.now();
+    used += Math.min(now - last, MAX_TICK_COST_MS);
+    last = now;
+    return used;
+  };
+}
+
 export async function within<T>(promise: Promise<T>, label: string, timeoutMs = 2_000): Promise<T> {
-  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let ticks: ReturnType<typeof setInterval> | undefined;
+  const used = waitClock();
   try {
-    return await Promise.race([promise, new Promise<T>((_resolve, reject) => { timeout = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), timeoutMs * WAIT_SCALE); })]);
+    return await Promise.race([promise, new Promise<T>((_resolve, reject) => {
+      ticks = setInterval(() => { if (used() >= timeoutMs * WAIT_SCALE) reject(new Error(`timed out waiting for ${label}`)); }, WAIT_TICK_MS);
+    })]);
   } finally {
-    if (timeout) clearTimeout(timeout);
+    clearInterval(ticks);
   }
 }
 
-export async function eventually(predicate: () => Promise<boolean>, label: string, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs * WAIT_SCALE;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+/** Polls until the check holds; false when it never did. A caller can ask for a longer wait, not a shorter one. */
+export async function pollUntil(check: () => Promise<boolean> | boolean, timeoutMs = 0): Promise<boolean> {
+  const limitMs = Math.max(EVENT_WAIT_MS, timeoutMs * WAIT_SCALE);
+  const used = waitClock();
+  while (!await check()) {
+    if (used() >= limitMs) return false;
+    await new Promise((resolve) => setTimeout(resolve, WAIT_TICK_MS));
   }
-  throw new Error(`timed out waiting for ${label}`);
+  return true;
+}
+
+export async function eventually(predicate: () => Promise<boolean>, label: string, timeoutMs?: number): Promise<void> {
+  if (!await pollUntil(predicate, timeoutMs)) throw new Error(`timed out waiting for ${label}`);
 }
 
 export function fakeRecoveryClock(startMs = 10_000) {
