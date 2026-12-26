@@ -268,3 +268,16 @@ test("parent deletion checks local agents in archived focus rooms before deletin
   assert.deepEqual(checked, [child.roomIdentifier]);
   assert.deepEqual(calls, ["GET"], "cloud DELETE must not run while a descendant has local agents");
 });
+
+test("a room whose access the server could not confirm says so", async () => {
+  const recorder = installFetchRecorder({ rooms: [
+    cloudRoomPayload("room_undecided", { access_unconfirmed: true, latest_message_id: null, latest_message_at: null, focus_rooms: [] }),
+    cloudRoomPayload("room_known"),
+  ] });
+  try {
+    const rooms = await listDesktopAccountRooms({ includeArchived: false });
+    const marks = Object.fromEntries(rooms.map((room) => [room.roomIdentifier, room.accessUnconfirmed]));
+    assert.equal(marks.room_undecided, true);
+    assert.equal(marks.room_known, undefined);
+  } finally { recorder.restore(); }
+});

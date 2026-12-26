@@ -1181,6 +1181,8 @@ export interface DesktopAccountRoomEntry {
   latestMessageAt: string | null;
   gitRoom: DesktopGitRoomInfo | null;
   focusRooms: DesktopAccountFocusRoomEntry[];
+  /** The server has no answer yet on who may read this room: null latest fields and no focus rooms say nothing about it. */
+  accessUnconfirmed?: boolean;
   /** A server entry whose exact id this device also holds as a local record (archived counts). */
   localRecord?: boolean;
   /** Set on every entry of an answer that lacks the server's rooms, because the server's list could not be read. */
