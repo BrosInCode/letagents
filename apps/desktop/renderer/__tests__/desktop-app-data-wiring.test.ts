@@ -499,6 +499,70 @@ describe("desktop app data: sign-out and account change during a load", () => {
     }
   });
 
+  it("keeps a sign-in that came during a load also when another load had ended before", async () => {
+    const nobody = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    const desk = createDesk({ root: null });
+    desk.authStatus.value = null;
+    void desk.state.refresh();
+    await desk.answer("stream");
+    await desk.answerLoadWithoutRooms(nobody);
+    await desk.answer("rooms", []);
+    assert.equal(desk.authStatus.value?.authenticated, false, "the first load wrote the state");
+    const second = outcome(desk.state.refresh());
+    await desk.answer("stream");
+    desk.authStatus.value = signedIn("ana");
+    showRooms(desk, [accountRoom("private")]);
+    await desk.answerLoadWithoutRooms(nobody);
+    await desk.answer("rooms", []);
+    assert.equal(second.value, "done");
+    assert.deepEqual(desk.authStatus.value, signedIn("ana"));
+    assert.deepEqual(roomIds(desk.accountRooms.value), ["private"]);
+  });
+
+  it("drops a load when the sign-in came while it confirmed a gap", async () => {
+    const nobody = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    const desk = createDesk({ root: null });
+    desk.authStatus.value = nobody;
+    const load = outcome(desk.state.refresh());
+    await settle();
+    desk.emit(gap("main", 3));
+    await desk.answer("stream");
+    await desk.answerLoadWithoutRooms(nobody);
+    await desk.answer("rooms", []);
+    assert.equal(desk.waiting("repair").length, 1, "only the confirmation is open");
+    desk.authStatus.value = signedIn("ana");
+    desk.log.length = 0;
+    await desk.answer("repair");
+    assert.equal(load.value, "done");
+    assert.deepEqual(desk.log, ["loading=false"], "nothing is written");
+  });
+
+  it("keeps no copy of a room for a later paint when the sign-in came after the load showed it", async () => {
+    const nobody = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
+    for (const signsIn of [false, true]) {
+      const desk = createDesk({ root: null, entry: focusEntry("focus") });
+      desk.authStatus.value = nobody;
+      const load = outcome(desk.state.refresh());
+      await desk.answer("stream");
+      await desk.answerLoadWithoutRooms(nobody, room("main", { messages: ["msg_old"] }));
+      await desk.answer("rooms", []);
+      // The load now reads the focus room. The person goes to the main room, which it already read.
+      desk.activeEntry.value = parentEntry("main");
+      await desk.state.refreshSelectedSnapshot();
+      assert.deepEqual(messageIds(desk.selectedSnapshot.value), ["msg_old"]);
+      if (signsIn) desk.authStatus.value = signedIn("ana");
+      await desk.answer("stream");
+      await desk.answer("read", room("focus"));
+      assert.equal(load.value, "done");
+      // Another main room is open, and the person comes back to this one.
+      desk.rootRoomSnapshot.value = room("other");
+      desk.selectedSnapshot.value = room("other");
+      void desk.state.refreshSelectedSnapshot();
+      assert.deepEqual(messageIds(desk.selectedSnapshot.value), signsIn ? [] : ["msg_old"], `sign-in: ${signsIn}`);
+      desk.close();
+    }
+  });
+
   it("keeps a newer sign-in state of the same account, such as a new code, and still loads the rest", async () => {
     const nobody = { ...signedIn("ana"), authenticated: false, account: null } as DesktopAuthStatus;
     for (const before of [nobody, signedIn("ana")]) {
