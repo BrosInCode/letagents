@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmod, link, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { acquireWorkspaceFence, withMutationLock, WorkspaceFenceError, type WorkspaceFenceHandle } from "../workspace-fence.js";
@@ -256,8 +256,10 @@ test("the lock names its process from its first moment, and the guard outlives i
 
 /**
  * The lock as daemons before 2.0.302 take it; one can still run for a moment during
- * a handoff. Left out: they also delete the lock when it vanishes between their open
- * and their read, which can hit the next owner's. No other process can prevent that.
+ * a handoff. Left out is the known gap, which has two directions. An older daemon can
+ * delete this version's lock: after it saw a dead lock, or when a lock vanishes between
+ * its open and its read. And this version can delete an older daemon's lock: it sees a
+ * dead lock, the older daemon removes that one and takes its own, then the delete arrives.
  */
 async function olderDaemonLock(directory: string, operation: () => Promise<void>): Promise<void> {
   const lock = join(directory, ".mutation.lock");
@@ -280,6 +282,67 @@ async function olderDaemonLock(directory: string, operation: () => Promise<void>
     finally { await handle.close(); await remove(); }
   }
 }
+
+test("the files an older daemon deletes in the fence folder do not carry the lock", () => lockDirectory(async (directory) => {
+  const created: string[] = [];
+  // Every fence transition of an older daemon starts with this clean-up.
+  const olderCleanUp = async () => {
+    for (const name of await readdir(directory)) if (name !== ".mutation.lock") await rm(join(directory, name), { force: true });
+  };
+  const host: Host = {
+    open: async (...args) => { if (args[1] !== "r") created.push(String(args[0])); return open(...args); },
+    link: async (...args) => { await olderCleanUp(); return link(...args); },
+  };
+  await withMutationLock(directory, async () => {
+    await olderCleanUp();
+    await assert.rejects(withMutationLock(directory, async () => assert.fail("entered a held lock"), { ...host, waitMs: 100 }), WorkspaceFenceError);
+  }, host);
+  assert.ok(created.length >= 2, "the guard and the staged file");
+  assert.deepEqual(created.filter((path) => dirname(path) === directory), []);
+}));
+
+/**
+ * Watches an empty lock on an injected clock that moves `stepMs` before each look.
+ * Returns the looks and the clock time from the first look to the delete.
+ */
+async function watchEmptyLock(context: TestContext, stepMs: number, birthtimeNs?: (look: number) => bigint): Promise<{ looks: number; ms: number }> {
+  let looks = 0;
+  let deleted: { looks: number; ms: number } | null = null;
+  context.mock.method(performance, "now", () => looks * stepMs);
+  await lockDirectory(async (directory, lock) => {
+    await writeFile(lock, "");
+    await withMutationLock(directory, async () => undefined, {
+      waitMs: 30_000,
+      open: async (...args) => {
+        const handle = await open(...args);
+        if (!isLock(args[0]) || deleted) return handle;
+        looks += 1;
+        const look = looks;
+        if (birthtimeNs) handle.stat = (async () => ({ dev: 1n, ino: 1n, birthtimeNs: birthtimeNs(look) })) as unknown as typeof handle.stat;
+        return handle;
+      },
+      rm: async (...args) => {
+        if (isLock(args[0])) deleted ??= { looks, ms: (looks - 1) * stepMs };
+        return rm(...args);
+      },
+    });
+  });
+  assert.ok(deleted, "the empty lock was removed");
+  return deleted;
+}
+
+test("an empty lock is watched for 3 s", async (context) => {
+  assert.deepEqual(await watchEmptyLock(context, 100), { looks: 31, ms: 3_000 });
+});
+
+test("a stall between two looks counts for at most 500 ms", async (context) => {
+  assert.equal((await watchEmptyLock(context, 60_000)).looks, 7);
+});
+
+test("a new empty lock that reuses the file number is watched from its own start", async (context) => {
+  // The file changes at look 20, so its 3 s end 30 looks later.
+  assert.equal((await watchEmptyLock(context, 100, (look) => (look < 20 ? 1n : 2n))).looks, 50);
+});
 
 test("an older daemon and this one never hold the lock together", () => lockDirectory(async (directory) => {
   const { seen, operation } = occupancy();
