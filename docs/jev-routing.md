@@ -55,7 +55,7 @@ Verification:
 
 ```sh
 TEST_DB_URL=<disposable-test-database> node --import tsx --test --test-concurrency=1 src/api/__tests__/jev-room-routing-db.test.ts
-node --import tsx --test src/api/__tests__/jev-conversation-routing.test.ts src/api/__tests__/room-message-routes.test.ts src/api/__tests__/legacy-project-message-routes.test.ts src/api/__tests__/event-bridge.test.ts
+node --import tsx --test src/api/__tests__/jev-conversation-routing.test.ts src/api/__tests__/room-message-routes-*.test.ts src/api/__tests__/legacy-project-message-routes.test.ts src/api/__tests__/event-bridge.test.ts
 npm run test:mcp
 npm --prefix apps/desktop run typecheck
 npm --prefix apps/desktop run test:renderer
