@@ -44,6 +44,9 @@ function main() {
   try {
     const report = path.join(folder, "skipped.txt");
     const { status, error } = spawnSync(process.execPath, [
+      // Only apps/desktop/package.json defines this condition. A server test that
+      // imports desktop code then loads its source, not a build CI lacks here.
+      "--conditions=letagents-source",
       "--import", "tsx",
       "--test",
       "--test-concurrency=1",
