@@ -895,6 +895,20 @@ export class GitHubAccessUnavailableError extends Error {
 }
 
 /**
+ * Whether a failed check means "GitHub gave no answer": the error above, a
+ * request deadline, or a connection that failed or broke off. Node reports
+ * the last two as a TypeError with a coded cause; any other error (a bug, a
+ * bad URL, a malformed body) is not an outage and must stay visible.
+ */
+function isGitHubUnanswered(error: unknown): boolean {
+  if (error instanceof GitHubAccessUnavailableError) return true;
+  if (!(error instanceof Error)) return false;
+  if (error.name === "TimeoutError") return true;
+  if (!(error instanceof TypeError) || (error.message !== "fetch failed" && error.message !== "terminated")) return false;
+  return error.cause === undefined || typeof (error.cause as { code?: unknown } | null)?.code === "string";
+}
+
+/**
  * Whether this login has a GitHub role on a public repository: it owns the
  * repository, or GitHub reports triage, write, maintain or admin for the
  * person's own token. On a public repository GitHub reports read access for
@@ -1161,22 +1175,31 @@ export async function resolveGitHubRepoRoomAccessDecision(input: {
   // again, as before, so its outage and refusal handling is unchanged.
   let prefetchedRepo: GitHubRepo | null | undefined;
   let visibility: GitHubRepoVisibility;
+  let visibilityUnanswered = false;
   const loadFresh = deps.loadFreshRepo ?? (deps.getVisibility === getGitHubRepoVisibility ? loadFreshRepoForCredential : null);
-  if (input.freshCollaboratorCheck && accessToken && loadFresh) {
-    const fresh = await loadFresh(canonicalRoomName, accessToken);
-    visibility = fresh.visibility;
-    prefetchedRepo = fresh.repo;
-  } else {
-    // A cached decision for a person with a cached "yes" reuses the
-    // visibility GitHub reported with that "yes" (refreshed with it every 5
-    // minutes, cleared with it by webhooks), not a separate 60 s visibility read.
-    const paired = !input.freshCollaboratorCheck && accessToken && input.sessionAccount.login
-      && deps.getVisibility === getGitHubRepoVisibility
-      ? cachedVisibilityForPerson(canonicalRoomName, input.sessionAccount.login)
-      : null;
-    visibility = paired ?? await deps.getVisibility(canonicalRoomName, accessToken, {
-      bypassCache: input.freshCollaboratorCheck,
-    });
+  try {
+    if (input.freshCollaboratorCheck && accessToken && loadFresh) {
+      const fresh = await loadFresh(canonicalRoomName, accessToken);
+      visibility = fresh.visibility;
+      prefetchedRepo = fresh.repo;
+    } else {
+      // A cached decision for a person with a cached "yes" reuses the
+      // visibility GitHub reported with that "yes" (refreshed with it every 5
+      // minutes, cleared with it by webhooks), not a separate 60 s visibility read.
+      const paired = !input.freshCollaboratorCheck && accessToken && input.sessionAccount.login
+        && deps.getVisibility === getGitHubRepoVisibility
+        ? cachedVisibilityForPerson(canonicalRoomName, input.sessionAccount.login)
+        : null;
+      visibility = paired ?? await deps.getVisibility(canonicalRoomName, accessToken, {
+        bypassCache: input.freshCollaboratorCheck,
+      });
+    }
+  } catch (error) {
+    // The request to GitHub failed: "unknown", as after a 503. Authority
+    // revalidation keeps its throw.
+    if (input.throwOnIndeterminate || !isGitHubUnanswered(error)) throw error;
+    visibility = "unknown";
+    visibilityUnanswered = true;
   }
   // GitHub gave no answer (a fresh check does not use the remembered one): a
   // repository known to be public in the last hour goes to its role check,
@@ -1206,7 +1229,7 @@ export async function resolveGitHubRepoRoomAccessDecision(input: {
       });
     } catch (error) {
       // Authority revalidation keeps its grant on an outage, by the throw.
-      if (input.throwOnIndeterminate || !(error instanceof GitHubAccessUnavailableError)) throw error;
+      if (input.throwOnIndeterminate || !isGitHubUnanswered(error)) throw error;
       return { kind: "repo_access_unavailable" };
     }
     return allowed ? { kind: "allow" } : { kind: "repo_collaborator_required" };
@@ -1219,6 +1242,10 @@ export async function resolveGitHubRepoRoomAccessDecision(input: {
   ) {
     return { kind: "private_repo_no_access" };
   }
+
+  // The role check would ask the GitHub that just could not be reached, and
+  // without the visibility its "no" could be wrong for a public repository.
+  if (visibilityUnanswered) return { kind: "repo_access_unavailable" };
 
   let allowed: boolean;
   try {
@@ -1233,7 +1260,7 @@ export async function resolveGitHubRepoRoomAccessDecision(input: {
   } catch (error) {
     // A GitHub outage is a retry, not "no access"; a dead or blocked token
     // came back as false above. Authority revalidation keeps its throw.
-    if (input.throwOnIndeterminate || !(error instanceof GitHubAccessUnavailableError)) throw error;
+    if (input.throwOnIndeterminate || !isGitHubUnanswered(error)) throw error;
     return { kind: "repo_access_unavailable" };
   }
 

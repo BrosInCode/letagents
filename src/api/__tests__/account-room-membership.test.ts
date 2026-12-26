@@ -36,7 +36,22 @@ const getAccountRoomsForAccount = accountRoomModule?.getAccountRoomsForAccount;
 const updateAccountRoomPreferences = accountRoomModule?.updateAccountRoomPreferences;
 const upsertAccountRoomRecent = accountRoomModule?.upsertAccountRoomRecent;
 
+const createSession = testDatabaseUrl ? (await import("../db/auth/account-sessions.js")).createSession : undefined;
+
 const migrationsFolder = path.resolve(process.cwd(), "drizzle");
+
+// Every GitHub call is answered here; nothing in this file uses the network.
+// By default GitHub does not know the repository, as for any made-up name.
+const notFound = (): Response => new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+let answerGitHub: () => Response = notFound;
+const realFetch = globalThis.fetch;
+globalThis.fetch = (async (input: RequestInfo | URL) => {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  assert.equal(url.hostname, "api.github.com", `unexpected network call to ${url.hostname}`);
+  return answerGitHub();
+}) as typeof fetch;
+test.afterEach(() => { answerGitHub = notFound; });
+test.after(() => { globalThis.fetch = realFetch; });
 
 function requireTestDeps(): asserts db is NonNullable<typeof db> {
   assert.ok(db);
@@ -459,4 +474,29 @@ test("parent association can archive and restore an unopened focus room without 
   await updateAccountRoomPreferences!({ accountId: account.id, roomId: child.id, archived: false });
   const restored = await getAccountRoomsForAccount!(account.id, { login: "EmmyMay" });
   assert.equal(restored.find(room => room.room_id === parent.id)?.focus_rooms.length, 2);
+});
+
+test("a repo room stays in the list when GitHub gives no answer, and leaves it when GitHub refuses", { skip: requiresDatabase }, async () => {
+  requireTestDeps();
+  const signedIn = await upsertAccount!({ provider: "github", provider_user_id: "acct-net", login: "EmmyMay", display_name: "EmmyMay" });
+  await createSession!(signedIn.id, "acct-net-session", new Date(Date.now() + 3_600_000).toISOString(), "test-token");
+  const noCredential = await upsertAccount!({ provider: "github", provider_user_id: "acct-net-2", login: "Other", display_name: "Other" });
+  const listedWhen = async (name: string, answer: () => Response) => {
+    const listed: boolean[] = [];
+    for (const account of [signedIn, noCredential]) {
+      // A new room each time: nothing about it is remembered from an earlier answer.
+      const room = await createProjectWithName!(`github.com/acct/${name}-${account.login!.toLowerCase()}`);
+      await upsertAccountRoomRecent!({ accountId: account.id, roomId: room.id, displayName: room.display_name, source: "open_room" });
+      answerGitHub = answer;
+      const rooms = await getAccountRoomsForAccount!(account.id, { login: account.login });
+      listed.push(rooms.some((entry) => entry.room_id === room.id));
+    }
+    return { signedIn: listed[0], noCredential: listed[1] };
+  };
+
+  const kept = { signedIn: true, noCredential: true };
+  assert.deepEqual(await listedWhen("down", () => new Response("unavailable", { status: 503 })), kept, "HTTP 503");
+  assert.deepEqual(await listedWhen("offline", () => { throw new TypeError("fetch failed"); }), kept, "the connection failed");
+  assert.deepEqual(await listedWhen("timeout", () => { throw new DOMException("timed out", "TimeoutError"); }), kept, "the request timed out");
+  assert.equal((await listedWhen("refused", notFound)).signedIn, false, "a 404 to the person's own token is a refusal");
 });

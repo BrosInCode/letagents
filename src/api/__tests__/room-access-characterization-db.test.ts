@@ -59,6 +59,8 @@ const repos = new Map<string, { private: boolean; roles: Map<string, GitHubRole>
 let githubDown = false;
 /** Other ways GitHub gives no answer: a dead token (401) or an exhausted rate limit (403). */
 let githubFailure: null | "401" | "ratelimit" = null;
+/** GitHub cannot be reached: fetch rejects with this instead of answering. */
+let githubUnreachable: null | (() => Error) = null;
 const githubCalls: string[] = [];
 
 function json(status: number, body: unknown): Response {
@@ -80,6 +82,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input));
   const token = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer /, "");
   githubCalls.push(`${token || "anon"} ${url.pathname}`);
+  if (githubUnreachable) throw githubUnreachable();
   if (githubDown) return json(503, { message: "unavailable" });
   if (githubFailure === "401" && token) return json(401, { message: "Bad credentials" });
   if (githubFailure === "ratelimit") {
@@ -771,6 +774,52 @@ for (const mode of ORIGIN_MODES) test(`rows added after the first pin keep their
   }
 
   pin(toLines(table), (key) => key.startsWith("x:"));
+});
+
+/**
+ * A network failure is no answer, like a 503: each call site must answer both
+ * the same way, so a failed connection never admits, delivers or lists more.
+ * `cold`: nothing is remembered. `known`: GitHub answered a moment ago. In the
+ * `known` state only the read sites are compared: the separate admin lookup
+ * reads a 503 as "not admin" but throws on a network failure.
+ */
+test("every room access call site answers a network failure as it answers a 503", { skip, concurrency: false }, async () => {
+  originMode = "stored";
+  const readSites: readonly CallSite[] = [
+    "participant", "participant_fresh", "participant_strict", "live_recheck", "live_demo",
+    "push_emit", "push_delivery", "attention", "supervisor_grant", "room_list",
+  ];
+  const failures = {
+    connection: () => new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" }) }),
+    timeout: () => new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+  };
+  const differences: string[] = [];
+  for (const memory of ["cold", "known"] as const) {
+    for (const roomKind of REPO_ROOM_KINDS) {
+      for (const principal of PRINCIPALS) {
+        for (const site of memory === "cold" ? CALL_SITES : readSites) {
+          const answer = async (run: (call: () => Promise<string>) => Promise<string>) => {
+            const world = await buildWorld(roomKind, principal);
+            if (memory === "known") await access!.requireGitRoomParticipant(personRequest(world), recordingResponse().res, world.project);
+            const cell = await run(() => callSite(site, world));
+            // Strict callers only need the throw; its class is not part of the contract.
+            return site === "participant_strict" ? cell.replace(/^throw:.*/, "throw") : cell;
+          };
+          const expected = await answer((call) => withGitHub("503", call));
+          for (const [name, failure] of Object.entries(failures)) {
+            const actual = await answer(async (call) => {
+              githubUnreachable = failure;
+              try { return await call(); } finally { githubUnreachable = null; }
+            });
+            // Authority revalidation throws on any network failure, so doubt never revokes.
+            if (site === "participant_strict" && actual === "throw") continue;
+            if (actual !== expected) differences.push(`${memory} ${roomKind} ${principal} ${site}: 503=${expected} ${name}=${actual}`);
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual(differences, []);
 });
 
 // ------------------------------------------------ gap fix A: activity stream
