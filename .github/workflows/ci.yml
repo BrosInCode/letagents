@@ -1260,7 +1260,8 @@ jobs:
           node
           --import ./node_modules/tsx/dist/loader.mjs
           --test
-          src/api/__tests__/worker-session-auth-integration.test.ts
+          --test-concurrency=1
+          src/api/__tests__/worker-session-auth-*-integration.test.ts
 
       - name: Run worker bearer auth tests
         if: matrix.group == 3
