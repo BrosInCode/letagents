@@ -969,7 +969,9 @@ export async function isGitHubPublicRepoRoleHolder(input: {
       let response: Response;
       try {
         response = await fetchGitHubRepo(input.roomName, input.accessToken, input.fetchImpl ?? fetch);
-      } catch {
+      } catch (error) {
+        // Authority revalidation never stands in a remembered "yes".
+        if (input.throwOnIndeterminate) throw error;
         return unavailable(null);
       }
       if (!response.ok) {

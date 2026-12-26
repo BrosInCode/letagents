@@ -1647,6 +1647,28 @@ for (const [label, failure] of networkFailures) {
   });
 }
 
+test("authority revalidation never stands in a remembered public role for a role check that got no answer", async () => {
+  const sessionAccount = { provider: "github", provider_access_token: "token", login: "dev" };
+  const outcomes: Record<string, string> = {};
+  for (const [name, roleAnswer] of Object.entries({
+    "503": () => jsonResponse(503, { message: "unavailable" }),
+    dropped: () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) }); },
+  } as Record<string, () => Response>)) {
+    const roomName = `github.com/acme/strict-role-${name}-${Date.now()}`;
+    // GitHub confirms the role once, so it is remembered for an hour.
+    globalThis.fetch = (async () => jsonResponse(200, { private: false, owner: { login: "acme" }, permissions: { triage: true } })) as typeof fetch;
+    assert.deepEqual(await resolveGitHubRepoRoomAccessDecision({ roomName, sessionAccount }), { kind: "allow" });
+    // Then the strict check: the first request says the token is dead, the role request gets no answer.
+    let requests = 0;
+    globalThis.fetch = (async () => (++requests === 1 ? jsonResponse(401, { message: "Bad credentials" }) : roleAnswer())) as typeof fetch;
+    outcomes[name] = await resolveGitHubRepoRoomAccessDecision({
+      roomName, sessionAccount, freshCollaboratorCheck: true, throwOnIndeterminate: true,
+    }).then((decision) => decision.kind, () => "throws");
+    assert.ok(requests >= 2, "the role request was made");
+  }
+  assert.deepEqual(outcomes, { "503": "throws", dropped: "throws" });
+});
+
 test("the errors Node really raises for a refused connection and a lost body are no answer", async () => {
   const previousBase = process.env.GITHUB_API_BASE_URL;
   const sessionAccount = { provider: "github", provider_access_token: "token", login: "dev" };
