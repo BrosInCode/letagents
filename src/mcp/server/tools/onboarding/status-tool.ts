@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
+import { CommandTimeoutError } from "../../../command-output.js";
 import { getRoomFromConfig } from "../../../config-reader.js";
 import {
   buildActiveGitRoomContext,
@@ -115,7 +116,14 @@ export function registerGetOnboardingStatusTool(server: McpServer): void {
         });
       }
       const workingDir = cwd || process.cwd();
-      const repoRoot = resolveGitRoot(workingDir);
+      let repoRoot: string | null = null;
+      let repoRootError: string | null = null;
+      try {
+        repoRoot = resolveGitRoot(workingDir);
+      } catch (error) {
+        if (!(error instanceof CommandTimeoutError)) throw error;
+        repoRootError = error.message;
+      }
       const configRoom = getRoomFromConfig(workingDir);
       const gitContext = repoRoot ? getGitRoomContext(repoRoot) : null;
       const configGitContext = configRoom
@@ -170,6 +178,7 @@ export function registerGetOnboardingStatusTool(server: McpServer): void {
         git_current_branch: gitContext?.currentBranch ?? configGitContext?.currentBranch ?? null,
         git_default_branch: gitContext?.defaultBranch ?? configGitContext?.defaultBranch ?? null,
         repo_root: repoRoot,
+        ...(repoRootError ? { repo_root_error: repoRootError } : {}),
         next_step: nextStep,
       });
     },
