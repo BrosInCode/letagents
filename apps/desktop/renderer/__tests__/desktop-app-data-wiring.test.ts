@@ -1222,6 +1222,22 @@ describe("desktop app data: events that arrive while a room is read", () => {
     }
   });
 
+  it("reads once more when too much arrives during a full load, also without a gap", async () => {
+    const desk = createDesk({ streamBufferMaxEvents: 1 });
+    const load = outcome(desk.state.refresh());
+    await desk.answer("stream");
+    desk.emit(taskEvent("main", "task_1"));
+    desk.emit(taskEvent("main", "task_2"));
+    await desk.answerLoad();
+    assert.equal(load.value, "done");
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), [], "a part of the events is not applied");
+    assert.deepEqual(desk.asked("read"), ["main", "main"]);
+    await desk.answer("read", room("main", { tasks: ["task_1", "task_2"] }));
+    assert.deepEqual(taskIds(desk.selectedSnapshot.value), ["task_1", "task_2"]);
+    await pass(60_000);
+    assert.equal(desk.waiting("read").length, 0, "one more read is enough");
+  });
+
   it("starts one more read, not two, when too much was held and a new gap came too", async () => {
     const desk = createDesk({ streamBufferMaxEvents: 1 });
     const overflowWithNewGap = async () => {
