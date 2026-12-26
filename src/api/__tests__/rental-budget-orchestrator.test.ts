@@ -382,7 +382,9 @@ describe("budget internal routes", () => {
       resolveSessionAccess: async () => accessReturn,
     });
     server = await new Promise<http.Server>((resolve) => {
-      const s = app.listen(0, () => resolve(s));
+      // Bind loopback itself. A wildcard listener lets another process bind the
+      // same port on 127.0.0.1 and take these requests.
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
     });
     const addr = server.address() as import("net").AddressInfo;
     baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -398,6 +400,9 @@ describe("budget internal routes", () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: body !== undefined ? JSON.stringify(body) : "{}",
+    }).catch((error: Error & { cause?: { code?: string; message?: string } }) => {
+      // "fetch failed" alone hides the reason, and the TAP report drops the cause.
+      throw new Error(`${error.message}: ${error.cause?.code ?? ""} ${error.cause?.message ?? ""}`, { cause: error });
     });
   }
 
