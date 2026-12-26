@@ -79,6 +79,7 @@ export function createHarness() {
   const neverExits = new Promise<ProviderProcessExit>(() => {});
   observedProcessExit = neverExits;
   const dependencies: OpenModelProviderAdapterDependencies = {
+    unsupportedSystem: () => null,
     resolveMcpRuntime: testMcpRuntime,
     launch(input) {
       launches.push(input);

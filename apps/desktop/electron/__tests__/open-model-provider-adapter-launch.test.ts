@@ -1,6 +1,6 @@
 import "./isolated-home.js";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -47,6 +47,24 @@ test("Open Model preserves GitHub CLI config discovery while isolating OpenCode 
       if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
     }
   }
+});
+
+test("Open Model refuses to start OpenCode on a macOS older than its minimum, before it writes anything", async () => {
+  const harness = createHarness();
+  const runtimeRoot = await mkdtemp(join(tmpdir(), "letagents-opencode-adapter-"));
+  try {
+    const adapter = new OpenModelProviderAdapter({
+      binary: "/opt/letagents/opencode",
+      runtimeRoot,
+      dependencies: {
+        ...harness.dependencies,
+        unsupportedSystem: () => ({ message: "Open Model needs macOS 13 or later.", detail: "This Mac has macOS 12.7.4." }),
+      },
+    });
+    await assert.rejects(adapter.spawn(spawnRequest()), /^Error: Open Model needs macOS 13 or later\. This Mac has macOS 12\.7\.4\.$/);
+    assert.equal(harness.launches.length, 0);
+    assert.deepEqual(await readdir(runtimeRoot), []);
+  } finally { await rm(runtimeRoot, { recursive: true, force: true }); }
 });
 
 test("Open Model launches a dedicated OpenCode server without putting the provider key in config or MCP", async () => {

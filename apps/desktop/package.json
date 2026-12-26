@@ -11,6 +11,7 @@
   },
   "type": "module",
   "letagentsRuntime": {
+    "openCodeMinimumMacOS": "13.0",
     "openCodeVersion": "1.18.20",
     "mcpVersion": "0.12.67"
   },
