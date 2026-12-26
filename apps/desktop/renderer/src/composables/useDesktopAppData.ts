@@ -119,6 +119,7 @@ export function useDesktopAppData(options: DesktopAppDataOptions) {
     handleRoomStreamEvent,
     invalidateSession,
     readSelectedRoomThroughStream,
+    forgetAccountRoom: lists.forgetRoom,
     refresh,
     refreshAccountRooms,
     refreshActiveRoom,

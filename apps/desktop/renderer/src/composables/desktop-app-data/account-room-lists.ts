@@ -86,7 +86,7 @@ export function createAccountRoomLists(
     options.settingsAccountRooms.value = reuseUnchanged(toRaw(options.settingsAccountRooms.value), rooms);
   }
 
-  /** The server said that this room is gone: it leaves the lists without waiting for the next one. */
+  /** This room is gone (deleted, or the person left it): it leaves the lists without waiting for the next one. */
   function forgetRoom(roomIdentifier: string): void {
     // A list asked for before now may still hold the room.
     newestShown = newestRequest;

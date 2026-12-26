@@ -24,6 +24,7 @@ import type { RoomEntry, SidebarEntry } from "../src/components/desktop/types";
 import { activityUnread } from "../../../../shared/ui/activity/unread";
 import { SERVER_LIST_PENDING_MESSAGE } from "../../../../shared/local-room-identity.mjs";
 import { isCachedPaintShown } from "../src/composables/selected-room-snapshot-cache";
+import { useDesktopAccountRoomSettings } from "../src/composables/useDesktopAccountRoomSettings";
 import { useDesktopAppData } from "../src/composables/useDesktopAppData";
 import type { RecentRootRoom } from "../src/domain/sidebar-rooms";
 
@@ -257,7 +258,7 @@ describe("desktop app data: the first load", () => {
     assert.deepEqual(Object.keys(state), [
       "clearSelectedSnapshotCache", "handleMessageSent", "handleRefreshRoom", "handleContentDeleted",
       "handleRoomRenamed", "handleRoomStreamEvent", "invalidateSession", "readSelectedRoomThroughStream",
-      "refresh", "refreshAccountRooms", "refreshActiveRoom", "refreshSelectedSnapshot", "repoStatusValue",
+      "forgetAccountRoom", "refresh", "refreshAccountRooms", "refreshActiveRoom", "refreshSelectedSnapshot", "repoStatusValue",
       "selectedSnapshotLoading", "syncSelectedRoomStream", "upsertSelectedTask",
     ]);
     assert.ok(isRef(state.selectedSnapshotLoading) && isRef(state.repoStatusValue));
@@ -1043,6 +1044,52 @@ describe("desktop app data: the account's room list", () => {
     await desk.answer("read", deleted);
     await desk.answer("rooms", [accountRoom("main"), accountRoom("other")]);
     assert.deepEqual(roomIds(desk.accountRooms.value), ["other"]);
+  });
+
+  it("does not bring a room back that the person left or deleted, from a list that was asked for before", async (t) => {
+    const storageBefore = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { setItem() {} } });
+    t.after(() => {
+      if (storageBefore) Object.defineProperty(globalThis, "localStorage", storageBefore);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    });
+    const rooms = () => [accountRoom("main", { focusRooms: [{ roomIdentifier: "focus" }] as never }), accountRoom("gone")];
+    const shown = (desk: Desk) => [desk.accountRooms.value, desk.settingsAccountRooms.value]
+      .map((list) => list.flatMap((entry) => [entry.roomIdentifier, ...roomIds(entry.focusRooms as never)]));
+    for (const [action, gone, left] of [
+      ["leave", "gone", ["main", "focus"]], ["delete", "gone", ["main", "focus"]], ["delete", "focus", ["main", "gone"]],
+    ] as const) {
+      for (const first of ["older", "newer"]) {
+        const desk = createDesk();
+        showRooms(desk, rooms());
+        void desk.state.refreshAccountRooms();
+        const page = (globalThis as unknown as { window: { letagentsDesktop: { room: object } } }).window;
+        Object.assign(page, { confirm: () => true });
+        Object.assign(page.letagentsDesktop.room, { leaveAccountRoom: async () => {}, deleteAccountRoom: async () => {} });
+        const settings = useDesktopAccountRoomSettings({
+          ...desk, recentRootRoomsStorageKey: "test", settingsEntry: parentEntry("main"), openRoomSnapshot() {},
+          forgetRoom: (roomIdentifier) => desk.state.forgetAccountRoom(roomIdentifier),
+          refresh: async () => {}, refreshAccountRooms: () => desk.state.refreshAccountRooms(),
+        });
+        if (action === "leave") void settings.leaveAccountRoom(accountRoom(gone));
+        else {
+          settings.deleteAccountRoom(accountRoom(gone));
+          void settings.confirmRoomDeletion(gone);
+        }
+        await settle();
+        const name = `${action} ${gone}, ${first} list first`;
+        assert.deepEqual(shown(desk), [left, left], name);
+        const [older, newer] = desk.waiting("rooms");
+        if (first === "newer") newer!.reject(new Error("offline"));
+        await settle();
+        older!.resolve(rooms());
+        await settle();
+        if (first === "older") newer!.reject(new Error("offline"));
+        await settle();
+        assert.deepEqual(shown(desk), [left, left], name);
+        desk.close();
+      }
+    }
   });
 
   it("still shows an older list when the newer one could not be read, or lacked the server's rooms", async () => {
