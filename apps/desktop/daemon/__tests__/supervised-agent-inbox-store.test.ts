@@ -1,30 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-
 import { SupervisedAgentInboxStore } from "../supervised-agent-inbox-store.js";
 import { DAEMON_STATE_USER_VERSION, DaemonStateSchema } from "../daemon-state-database.js";
 import { WorkerBindingStore } from "../worker-binding-store.js";
 import { ManifestStore } from "../manifest-store.js";
 import { ExecutionShadowStore, executionRuntimeStorageIdentity } from "../execution-shadow-store.js";
 import { RETAINED_TERMINAL_TIMELINE_EVENTS, RETAINED_TERMINAL_CONTINUATION_REPAIRS, settleCapturedExecutionAttempts } from "../supervised-agent-history-retention.js";
-import type { DaemonManifestEntry } from "../types.js";
-import { removeTestDirectory } from "../../electron/__tests__/harness.js";
 import { seedBoundedMcpEffectRow } from "./helpers/bounded-effect-seed.js";
-
-const TEST_PROVIDER_TURN_AUTHORITY = {
-  work_attempt_id: "attempt",
-  origin_execution_generation_id: "generation",
-  provider_continuation_id: "continuation",
-} as const;
-
-async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), "letagents-supervised-inbox-"));
-  return { root, database: join(root, "daemon-state.sqlite"), legacy: join(root, "legacy.json"), cleanup: () => removeTestDirectory(root) };
-}
+import {
+  TEST_PROVIDER_TURN_AUTHORITY,
+  fixture,
+  seedActiveAgent,
+} from "./supervised-agent-inbox-store.fixture.js";
 
 function captureReceipt(database: DatabaseSync, item: Awaited<ReturnType<SupervisedAgentInboxStore["checkpointTurnStarted"]>>): string {
   const binding = database.prepare("SELECT * FROM supervised_agent_provider_turn_bindings WHERE inbox_item_id=?").get(item.inbox_item_id)!;
@@ -69,49 +58,6 @@ async function completeCapturedReceipt(store: SupervisedAgentInboxStore, databas
     await store.checkpointPublication({ inbox_item_id: item.inbox_item_id, room_id: item.room_id, canonical_message_id: `published:${item.source_message_id}` });
   } else await store.transition(item.inbox_item_id, outcome === "no_reply" ? "acknowledged_no_reply" : "acknowledged_failed");
   return attempt ?? captureReceipt(database, started);
-}
-
-async function seedActiveAgent(env: Awaited<ReturnType<typeof fixture>>, input: {
-  agentId: string; roomId: string; workAttemptId: string; executionGenerationId: string; providerContinuationId: string;
-  operationalExecution?: boolean; provider?: "codex" | "claude-code";
-}): Promise<void> {
-  const manifest = new ManifestStore(env.database);
-  const loaded = await manifest.load();
-  const active: DaemonManifestEntry = {
-    id: input.agentId, room_id: input.roomId, display_name: input.agentId,
-    provider: input.provider ?? "codex", model: null, charter: "test", desired_state: "running",
-    observed_state: "working", condition: "none", permission_profile_id: null,
-    delivery_mode: "daemon_inbox", provider_launch_policy: {}, created_by: "test",
-    created_at: "2026-08-05T00:00:00.000Z", workspace_path: "/tmp/workspace",
-    work_attempt_id: input.workAttemptId,
-    provider_ref: {
-      work_attempt_id: input.workAttemptId,
-      provider_continuation_id: input.providerContinuationId,
-      provider_connection: input.provider === "claude-code"
-        ? { kind: "claude_cli", pid: 4311, processIdentity: "test:4311" }
-        : { kind: "codex_app_server", url: "http://127.0.0.1:4311", pid: 4311, processIdentity: "test:4311" },
-      execution_generation_id: input.executionGenerationId,
-    },
-    workplace_liveness: { state: "reachable", observed_at: "2026-08-05T00:00:00.000Z", detail: null },
-    native_liveness: { state: "active", observed_at: "2026-08-05T00:00:00.000Z", detail: null },
-    activity: [], restart_count: 0, last_turn_control_sequence: 0,
-  };
-  await manifest.write([...loaded.entries.filter((entry) => entry.id !== input.agentId), active]);
-  await manifest.close();
-  if (input.operationalExecution) {
-    const database = new DatabaseSync(env.database);
-    try {
-      database.prepare(`INSERT INTO work_attempts
-        (work_attempt_id,task_id,lease_id,current_lease_epoch,workspace_path,workspace_repo,workspace_remote_url,
-          workspace_resolved_revision,workspace_bare_path,state,created_at)
-        VALUES (?,?,?,1,?,'repo','https://example.test/repo.git',?,?,'active',?)`).run(
-        input.workAttemptId, "task", "lease", active.workspace_path!, "a".repeat(40), join(env.root, "bare.git"), active.created_at,
-      );
-      database.prepare("INSERT INTO work_attempt_lease_epochs VALUES(?,0,'lease',1,?)").run(input.workAttemptId, active.created_at);
-      database.prepare("INSERT INTO work_attempt_executions VALUES(?,?,?,'provider',1,NULL)")
-        .run(input.executionGenerationId, input.workAttemptId, active.created_at);
-    } finally { database.close(); }
-  }
 }
 
 test("poll ingestion advances its cursor atomically, deduplicates replay, and retains FIFO", async () => {
@@ -3543,7 +3489,6 @@ test("reply-thread intent rejects foreign or stale authority, extra arguments an
   }
 });
 
-
 test("settled child history converges on migration and settlement, retaining exact outcomes and ordering", async () => {
   const env = await fixture();
   let store = new SupervisedAgentInboxStore(env.database, () => "2026-09-01T00:00:00.000Z");
@@ -3671,26 +3616,33 @@ test("settled child history converges on migration and settlement, retaining exa
 });
 
 const ACTIVATE = { decision: "activate", reason: "explicit_mention", addressed: true };
+
 function personMessage(id: string, text = `person ${id}`) {
   return { source_message_id: id, source_message: { id, sender: "Dana", source: "browser", agent_identity: null, text }, activation: ACTIVATE };
 }
+
 function agentMessage(id: string) {
   return { source_message_id: id, source_message: { id, sender: "Peer | Dana's agent | Codex", source: "agent",
     agent_identity: { agent_key: "dana/peer", actor_label: "Peer" }, text: `agent ${id}` }, activation: ACTIVATE };
 }
+
 function boardNotice(id: string, text = `Board intent bi_${id} was approved. Continue the exact approved action.`) {
   return { source_message_id: id, source_message: { id, sender: "letagents", source: "system", agent_identity: null, text,
     timestamp: `2026-10-01 07:00:0${id.slice(-1)}+00` }, activation: ACTIVATE };
 }
+
 function taskWakeNotice(id: string, rule: string, task: string, from: string, to: string) {
   return { source_message_id: id, source_message: { id, sender: "letagents", source: "wake_rule", agent_identity: null,
     text: `Your wake rule ${rule} fired: ${task} moved to ${to}.\nYour note: close out ${task}.\n\n- ${task}: ${from} → ${to}\n\nThis rule is finished.` },
   activation: { decision: "activate", reason: "wake_rule", addressed: true } };
 }
+
 async function queueOrder(store: SupervisedAgentInboxStore, agentId: string): Promise<string[]> {
   return (await store.receipts(agentId)).filter((item) => !item.acknowledged_at).map((item) => item.source_message_id);
 }
+
 let queuedTurn = 0;
+
 /** Start the claimed head's provider turn and finish it without a reply. */
 async function runQueuedTurn(store: SupervisedAgentInboxStore, item: { inbox_item_id: string; agent_id: string },
   outcome: "no_reply" | "failed" = "no_reply", turn = `queued-turn-${++queuedTurn}`): Promise<void> {
@@ -3702,6 +3654,7 @@ async function runQueuedTurn(store: SupervisedAgentInboxStore, item: { inbox_ite
   await store.transition(item.inbox_item_id, "awaiting_result");
   await store.transition(item.inbox_item_id, "acknowledged_no_reply");
 }
+
 type QueuedNoticePayload = { instruction: string; activating_superseded_by: string | null; notices: Array<{ id: string; text: string; superseded_by: string | null }> };
 
 test("a person's message is queued ahead of untouched automated work behind the head, FIFO among people", async () => {
@@ -3888,6 +3841,7 @@ const ROW_TOUCHES: Record<string, (database: DatabaseSync, item: { inbox_item_id
     .run(item.inbox_item_id),
   "a non-pending state": (database, item) => database.prepare("UPDATE inbox_items SET state='retryable' WHERE inbox_item_id=?").run(item.inbox_item_id),
 };
+
 for (const [touch, apply] of Object.entries(ROW_TOUCHES)) {
   test(`a queued row with ${touch} is a barrier for people and for notice batches`, async () => {
     const env = await fixture();
