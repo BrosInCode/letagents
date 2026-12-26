@@ -29,6 +29,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * The store returns times as Postgres writes them ("2026-12-26 14:17:51.948+00"),
+ * and clients parse them. The instant is the contract, not the spelling.
+ */
+function assertSameInstant(actual: string | null | undefined, expected: string): void {
+  assert.equal(typeof actual, "string");
+  assert.equal(Date.parse(actual as string), Date.parse(expected));
+}
+
 async function waitForDatabaseReady(): Promise<void> {
   if (!pool) {
     throw new Error("DB-backed reasoning session tests require TEST_DB_URL");
@@ -155,7 +164,8 @@ test(
     assert.equal(appended?.session.latest_payload.blocker, "waiting on contract confirmation");
     assert.equal(appended?.session.status, "working");
 
-    const closedAt = new Date().toISOString();
+    // A past time, so that a store that puts its own time here is caught.
+    const closedAt = "2026-01-02T03:04:05.678Z";
     const closed = await updateReasoningSession({
       room_id: room.id,
       session_id: created.session.id,
@@ -164,7 +174,7 @@ test(
     });
 
     assert.equal(closed?.anchor_message_id, "msg_88");
-    assert.equal(closed?.closed_at, closedAt);
+    assertSameInstant(closed?.closed_at, closedAt);
 
     const lateUpdate = await appendReasoningSessionUpdate({
       room_id: room.id,
@@ -174,7 +184,7 @@ test(
       },
     });
 
-    assert.equal(lateUpdate?.session.closed_at, closedAt);
+    assertSameInstant(lateUpdate?.session.closed_at, closedAt);
 
     const openSessions = await getReasoningSessions(room.id, { open_only: true });
     const saved = await getReasoningSessionById(room.id, created.session.id);
@@ -182,6 +192,6 @@ test(
     assert.equal(openSessions.length, 0);
     assert.equal(saved?.latest_payload.goal, "persist reasoning history");
     assert.equal(saved?.latest_payload.blocker, "waiting on contract confirmation");
-    assert.equal(saved?.closed_at, closedAt);
+    assertSameInstant(saved?.closed_at, closedAt);
   }
 );

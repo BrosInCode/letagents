@@ -58,6 +58,31 @@ async function lockDirectory(run: (directory: string, lock: string) => Promise<v
   finally { await rm(root, { recursive: true, force: true }); }
 }
 
+/**
+ * A clock that only the lock's own pauses move, each in no real time. The wait of a
+ * lock starts before it opens and syncs its files, which took over 100 ms on a slow
+ * Windows runner: on the real clock a short wait can be over before the first try.
+ */
+function pauseClock(context: TestContext): () => number {
+  let now = 0;
+  context.mock.method(Date, "now", () => now);
+  context.mock.method(globalThis, "setTimeout", (done: () => void, ms = 0) => {
+    now += ms;
+    // The pause fails, and with it the lock, so a wait without an end cannot hang the test.
+    if (now > 60_000) throw new Error("the lock is still trying long after its deadline");
+    return setImmediate(done);
+  });
+  return () => now;
+}
+
+/** The tries of a lock that is refused each time: more than one, and the first at or after the deadline is the last. */
+function assertRetriedUntil(tries: number[], waitMs: number): void {
+  assert.ok(tries.length > 1, "a refusal must be retried");
+  const last = tries.at(-1)!;
+  assert.ok(tries.slice(0, -1).every((at) => at < waitMs), "the lock tried again after its deadline");
+  assert.ok(last < 2 * waitMs, `the last try came at ${last} ms of a ${waitMs} ms wait`);
+}
+
 /** Counts the tasks that are inside the lock together. */
 function occupancy() {
   let inside = 0;
@@ -113,7 +138,7 @@ for (const platform of platforms) {
 
   test(`${platform}: a failed delete at release fails neither that call nor the next`, () => lockDirectory(async (directory) => {
     let refuse = true;
-    const host: Host = { platform, waitMs: 1_000, rm: async (...args) => {
+    const host: Host = { platform, waitMs: 30_000, rm: async (...args) => {
       if (refuse && isLock(args[0])) throw refusal("EPERM", args[0]);
       return rm(...args);
     } };
@@ -158,15 +183,23 @@ for (const code of ["EPERM", "EBUSY"]) {
     assert.ok(refused);
   }));
 
+  // The owner ends on the third read, so the lock never waits for its deadline.
   test(`Windows: ${code} from a read of the lock is waited out, and the live lock stays`, () => lockDirectory(async (directory, lock) => {
     const live = JSON.stringify({ pid: process.pid });
     await writeFile(lock, live);
-    let refused = false;
-    await assert.rejects(withMutationLock(directory, async () => assert.fail("entered a held lock"), { platform: "win32", waitMs: 200, open: async (...args) => {
-      if (isLock(args[0]) && !refused) { refused = true; throw refusal(code, args[0]); }
+    let reads = 0;
+    let ownerEnded = false;
+    await withMutationLock(directory, async () => assert.ok(ownerEnded, "entered a held lock"), { platform: "win32", waitMs: 30_000, open: async (...args) => {
+      if (!isLock(args[0]) || ownerEnded) return open(...args);
+      reads += 1;
+      if (reads === 1) throw refusal(code, args[0]);
+      if (reads > 2) {
+        assert.equal(await readFile(lock, "utf8"), live);
+        await rm(lock);
+        ownerEnded = true;
+      }
       return open(...args);
-    } }), WorkspaceFenceError);
-    assert.equal(await readFile(lock, "utf8"), live);
+    } });
   }));
 }
 
@@ -180,15 +213,15 @@ for (const code of ["EPERM", "EACCES", "EBUSY"]) {
     assert.equal(tries, 4);
   }));
 
-  test(`Windows: a lasting ${code} fails with that error within the wait`, () => lockDirectory(async (directory) => {
-    let tries = 0;
-    const startedAt = performance.now();
+  test(`Windows: a lasting ${code} fails with that error within the wait`, (context) => lockDirectory(async (directory) => {
+    const clock = pauseClock(context);
+    const tries: number[] = [];
     await assert.rejects(withMutationLock(directory, async () => assert.fail("entered"), { platform: "win32", waitMs: 100, link: async (...args) => {
-      tries += 1;
-      if (performance.now() - startedAt > 5_000) throw new Error("the lock is still trying after its deadline");
+      tries.push(clock());
       throw refusal(code, args[1]);
     } }), { code });
-    assert.ok(tries > 1);
+    assertRetriedUntil(tries, 100);
+    assert.ok(tries.at(-1)! >= 100, "the lock gave up before its deadline");
   }));
 
   test(`POSIX: ${code} is thrown at once`, () => lockDirectory(async (directory) => {
@@ -211,14 +244,39 @@ test("a guard this account may not open fails at once with that error", () => lo
   assert.equal(tries, 1);
 }));
 
-test("a guard that stays held is reported as held", () => lockDirectory(async (directory) => {
-  let tries = 0;
+test("a guard that stays held is reported as held", (context) => lockDirectory(async (directory) => {
+  const clock = pauseClock(context);
+  const tries: number[] = [];
   await assert.rejects(withMutationLock(directory, async () => assert.fail("entered"), { waitMs: 100, open: async (...args) => {
     if (!isGuard(args[0])) return open(...args);
-    tries += 1;
+    tries.push(clock());
     throw refusal("EBUSY", args[0]);
   } }), WorkspaceFenceError);
-  assert.ok(tries > 1);
+  assertRetriedUntil(tries, 100);
+  // The guard is not tried again after the last pause, so its last try is one 5 ms pause early.
+  assert.ok(tries.at(-1)! >= 95, "the lock gave up before its deadline");
+}));
+
+// The lock's files are in memory, so no real refusal or slow disk can move the outcome.
+// The first try is refused: at the deadline the live owner is the reason, not that refusal.
+test("a live lock of an older daemon is reported as held at the deadline, and stays", (context) => lockDirectory(async (directory) => {
+  const clock = pauseClock(context);
+  const tries: number[] = [];
+  let reads = 0;
+  const file = {
+    stat: async () => ({ dev: 1n, ino: 1n, birthtimeNs: 1n }),
+    readFile: async () => { reads += 1; return JSON.stringify({ pid: process.pid }); },
+    writeFile: async () => undefined, sync: async () => undefined, close: async () => undefined,
+  } as unknown as Awaited<ReturnType<typeof open>>;
+  await assert.rejects(withMutationLock(directory, async () => assert.fail("entered a held lock"), {
+    platform: "win32", waitMs: 100,
+    open: async () => file,
+    link: async (...args) => { tries.push(clock()); throw refusal(tries.length === 1 ? "EPERM" : "EEXIST", args[1]); },
+    rm: async (path) => { assert.ok(!isLock(path), "deleted the lock of a live owner"); },
+  }), WorkspaceFenceError);
+  assertRetriedUntil(tries, 100);
+  assert.ok(tries.at(-1)! >= 100, "the lock gave up before its deadline");
+  assert.equal(reads, tries.length - 1, "each try after the refusal must look at the owner");
 }));
 
 test("a folder that may not be written fails with that error", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => lockDirectory(async (directory) => {
