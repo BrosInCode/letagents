@@ -182,6 +182,7 @@ const expectedDirectChannels = [
   "desktop:room:repair-stream-delivery",
   "desktop:room:report-read",
   "desktop:room:report-typing",
+  "desktop:room:reroute-message",
   "desktop:room:resolve-gif",
   "desktop:room:restart-account-activity",
   "desktop:room:restore-wake-rule",

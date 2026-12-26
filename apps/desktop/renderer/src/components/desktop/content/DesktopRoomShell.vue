@@ -128,7 +128,7 @@
       @retry-delivery="retryRoomAgentDelivery"
       @reveal-message="revealRoomMessage"
       @message-reveal-unavailable="emit('message-reveal-unavailable', $event)"
-      @stop-agent-turn="stopAgentTurnForApproval"
+      @stop-agent-turn="stopAgentTurnForApproval" @stop-replaced-agents="stopReplacedAgents"
       @post-agent-answer-now="postAgentAnswerNow"
       @open-events="openEventsTab"
       @open-github-event="openGitHubEventFromChat" @open-person="(target, position) => personActions?.open(target, position)"
@@ -475,7 +475,7 @@ const {
 } = Object.assign(app, useRoomShellSupervisorActions(app));
 const {
   retryRoomAgentDelivery, restoreAgentConversation, skipRoomDelivery, stopAgentTurnForApproval,
-  postAgentAnswerNow,
+  postAgentAnswerNow, stopReplacedAgents,
 } = Object.assign(app, useRoomShellDeliveryActions(app));
 const {
   openBoardTask, rememberChatScrollPosition, selectTab, openArtifactsForTask,

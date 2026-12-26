@@ -342,6 +342,34 @@ export function electJevResponders(
   return { ...base, elected: [agentKey], reason: "elected" };
 }
 
+/** How many of routing's best agents the sender is shown for a message. */
+export const JEV_SHOWN_CANDIDATES = 3;
+
+/**
+ * Routing's best agents for one message, best first: the agents it elected,
+ * in its own order, then the rest by how strongly both of its answers point
+ * at them (the pick probability plus the "should respond" probability). An
+ * agent that neither answer gives any weight is left out. The sender sees
+ * this list in Message info and can give the message to one of them; routing
+ * never wakes an agent from it.
+ */
+export function rankJevCandidates(election: {
+  elected: readonly string[];
+  probabilitiesByAgentKey: Readonly<Record<string, number>>;
+  respondByAgentKey: Readonly<Record<string, number>>;
+}, limit = JEV_SHOWN_CANDIDATES): string[] {
+  const score = (agentKey: string) =>
+    (election.probabilitiesByAgentKey[agentKey] ?? 0) + (election.respondByAgentKey[agentKey] ?? 0);
+  const elected = [...new Set(election.elected)];
+  const rest = [...new Set([
+    ...Object.keys(election.probabilitiesByAgentKey),
+    ...Object.keys(election.respondByAgentKey),
+  ])]
+    .filter((agentKey) => !elected.includes(agentKey) && score(agentKey) > 0)
+    .sort((left, right) => score(right) - score(left) || left.localeCompare(right));
+  return [...elected, ...rest].slice(0, Math.max(0, limit));
+}
+
 export interface JevEvaluationResult {
   answers: JevEvaluationAnswers;
   latencyMs: number;

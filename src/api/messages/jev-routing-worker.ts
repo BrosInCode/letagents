@@ -10,6 +10,7 @@ import {
   type DeferredJevRoutingPlan,
   type JevConversationRoutingHint,
 } from "../db/messages/jev-routing-hint.js";
+import { rankJevCandidates } from "./jev-conversation-routing.js";
 import { messageEvents } from "../server/events.js";
 import { queueMessageInfoInvalidation } from "../server/message-info-events.js";
 import { DUE_IN_MS_SQL, readDueInMs, startJobQueueLoop, wakeJobQueue } from "../server/job-queue-wakes.js";
@@ -55,7 +56,13 @@ export async function completeJevRoutingJob(
     await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${job.room_id}, 9510))`);
     // Fence a stale worker and commit completion with receipt insertion. A
     // replay can never run a second election after the first committed.
-    const completed = await tx.update(jev_routing_jobs).set({ state: "completed", claim_token: null })
+    const completed = await tx.update(jev_routing_jobs).set({
+      state: "completed",
+      claim_token: null,
+      // What the sender is shown as routing's shortlist. Shadow mode decides
+      // nothing, so it shows nothing.
+      candidates: plan.mode === "active" && hint ? rankJevCandidates(hint) : null,
+    })
       .where(and(
         eq(jev_routing_jobs.room_id, job.room_id),
         eq(jev_routing_jobs.message_number, job.message_number),

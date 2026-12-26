@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from "express";
-import { and, asc, eq, gte, inArray, lte } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 
 import { db } from "../../../db/client.js";
 import { getMessageById } from "../../../db.js";
@@ -12,6 +12,7 @@ import {
   accounts,
 } from "../../../db/schema.js";
 import { parseScopedId } from "../../../db/utils.js";
+import { getRoutingShortlist } from "../../../db/messages/reroute.js";
 import { routeParam, resolveParticipantRoom } from "./helpers.js";
 import type { AuthenticatedRequest } from "../../../http/helpers.js";
 import type { RoomMessageRouteDeps } from "./types.js";
@@ -45,7 +46,9 @@ export function formatActivationReason(reason: string): string {
     case "recent_conversation":
       return "Continuing your conversation";
     case "jev_routed":
-      return "Chosen by conversation routing";
+      return "Chosen by routing";
+    case "sender_reroute":
+      return "Asked by the sender";
     case "wake_rule":
       return "Its wake rule fired";
     case "self_message":
@@ -213,7 +216,9 @@ export function registerMessageInfoRoute(
       agent_session_id: r.agent_session_id,
       actor_label: r.actor_label,
       activation_reason: r.activation_reason,
-      activation_reason_label: formatActivationReason(r.activation_reason),
+      activation_reason_label: r.activation_reason === "sender_reroute" && requesterIsPublisher
+        ? "Asked by you"
+        : formatActivationReason(r.activation_reason),
       receipt_state: r.receipt_state,
       observed: observedAgentKeys.has(r.agent_key),
       // The stamped canonical number covers supervised publications (no
@@ -258,6 +263,41 @@ export function registerMessageInfoRoute(
     }
     const alsoObserved = Array.from(quietAgentsMap.values());
 
+    // 4. Routing's next choices, for the sender of a message a person sent:
+    // the agents it ranked that do not have the message and are running now,
+    // so each one listed can be asked. Absent when routing never judged it.
+    let routing: { candidates: Array<{ agent_key: string; display_name: string }> } | undefined;
+    if (requesterIsPublisher && targetMessage.source === "browser" && !targetMessage.publisher_agent_key) {
+      const shortlist = await getRoutingShortlist(project.id, targetMessage.number);
+      if (shortlist) {
+        const open = shortlist.filter((agentKey) => !routedAgentKeys.has(agentKey));
+        const running = open.length ? await db
+          .select({
+            agent_key: room_agent_sessions.agent_key,
+            display_name: room_agent_sessions.display_name,
+            actor_label: room_agent_sessions.actor_label,
+          })
+          .from(room_agent_sessions)
+          .where(and(
+            eq(room_agent_sessions.room_id, project.id),
+            eq(room_agent_sessions.session_kind, "worker"),
+            sql`${room_agent_sessions.ended_at} IS NULL`,
+            inArray(room_agent_sessions.agent_key, open),
+          ))
+          .orderBy(asc(room_agent_sessions.created_at)) : [];
+        const names = new Map<string, string>();
+        // The newest session's name wins.
+        for (const session of running) {
+          names.set(session.agent_key, session.display_name || session.actor_label || session.agent_key);
+        }
+        routing = {
+          candidates: open.flatMap((agentKey) => names.has(agentKey)
+            ? [{ agent_key: agentKey, display_name: names.get(agentKey)! }]
+            : []),
+        };
+      }
+    }
+
     // Calculate counts
     const replyCount = receipts.filter((r) => r.receipt_state === "replied").length;
 
@@ -275,6 +315,7 @@ export function registerMessageInfoRoute(
       seen_by_people: seenByPeople,
       agents_asked: agentsAsked,
       also_observed: alsoObserved,
+      ...(routing ? { routing } : {}),
       summary_counts: {
         seen_count: seenByPeople.length,
         asked_count: agentsAsked.length,

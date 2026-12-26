@@ -147,6 +147,7 @@ import {
   getDesktopRoomMessage,
   getDesktopRoomMessageInfo,
   getDesktopRoomMessageReceipts,
+  rerouteDesktopRoomMessage,
   getDesktopRoomSuggestedReply,
   getDesktopRoomMessagesBefore,
   getDesktopRoomMessagesAfter,
@@ -304,6 +305,17 @@ export function registerDesktopRoomIpcHandlers(targetIpcMain: IpcMain): void {
       messageIds: unknown,
     ): Promise<import("../../ipc-types.js").DesktopMessageReceipt[]> =>
       getDesktopRoomMessageReceipts(roomIdentifier, Array.isArray(messageIds) ? messageIds : []),
+  );
+  targetIpcMain.handle(
+    "desktop:room:reroute-message",
+    async (
+      _event,
+      roomIdentifier: string,
+      messageId: string,
+      agentKey: string,
+      replaces: unknown,
+    ): Promise<import("../../ipc-types.js").DesktopMessageRerouteResult> =>
+      rerouteDesktopRoomMessage({ roomIdentifier, messageId, agentKey, replaces: Array.isArray(replaces) ? replaces : [] }),
   );
   targetIpcMain.handle(
     "desktop:room:get-suggested-reply",

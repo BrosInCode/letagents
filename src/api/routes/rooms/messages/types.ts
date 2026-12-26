@@ -45,6 +45,8 @@ export interface RoomMessageRouteDeps {
   logRoomStreamEnd?: import("./stream-end-log.js").RoomStreamEndLog;
   attachReceiptAuthorityActivations?: typeof import("./receipt-activation.js").attachReceiptAuthorityActivations;
   getMessagesAfter?: typeof import("../../../db.js").getMessagesAfter;
+  rerouteMessageToAgent?: typeof import("../../../db/messages/reroute.js").rerouteMessageToAgent;
+  lateRerouteStore?: import("./history.js").LateRerouteStore;
   getMessageThreads?: typeof import("../../../db.js").getMessageThreads;
   getMessageThread?: typeof import("../../../db.js").getMessageThread;
   resolveMessageActivationIdentity?: typeof import("./activation-identity.js").resolveMessageActivationIdentity;

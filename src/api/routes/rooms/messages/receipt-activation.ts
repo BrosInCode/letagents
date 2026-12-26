@@ -152,6 +152,9 @@ export async function attachReceiptAuthorityActivations<T extends MessageWithId>
         eq(message_agent_receipts.message_room_id, roomId),
         identityMatch,
         inArray(message_agent_receipts.message_number, numbers),
+        // The sender gave the message to another agent: this receipt is
+        // history, and no longer asks its agent for an answer.
+        sql`${message_agent_receipts.receipt_state} <> 'replaced'`,
       ));
     const currentSessionId = identity.agent_session_id ?? "";
     const needsSuccessorResolution = Boolean(identity.agent_key)

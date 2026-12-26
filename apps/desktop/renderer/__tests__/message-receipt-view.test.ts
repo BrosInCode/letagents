@@ -96,3 +96,20 @@ test("a receipt with no agent and no stored reason is not shown", () => {
   assert.ok(visibleReceipt({ ...base, agents: [], noWake: { reason: "unknown" } }));
   assert.ok(visibleReceipt({ ...base, agents: [agent({})], noWake: null }));
 });
+
+test("an agent the sender replaced no longer counts: the mark follows the agent that has the message now", () => {
+  const replaced = agent({ agentKey: "a/first", displayName: "Astra", state: "replaced", replyMessageId: null, finishedAt: null });
+  const chosen = agent({ agentKey: "a/next", displayName: "Nova", state: "responding", replyMessageId: null, finishedAt: null,
+    askedAt: "2026-11-08T10:00:40.000Z" });
+  assert.equal(receiptRowKind("replaced"), "ended");
+  assert.deepEqual(summarizeReceipt({ agents: [replaced, chosen], noWake: null }),
+    { tone: "active", replied: 0, total: 1, title: "Nova is working" });
+  // Your own agents come first, and a replaced agent comes after every agent that still has the message.
+  assert.deepEqual(orderReceiptAgents([replaced, agent({ agentKey: "x/other", mine: false, state: "queued" }), chosen])
+    .map((entry) => entry.agentKey), ["a/next", "x/other", "a/first"]);
+});
+
+test("an agent asked later counts its time from when it was asked, not from when the message was sent", () => {
+  const late = agent({ askedAt: "2026-11-08T10:05:00.000Z", finishedAt: "2026-11-08T10:05:07.000Z" });
+  assert.match(receiptRowDetail(late, "2026-11-08T10:00:00.000Z"), /\b7s\b/);
+});

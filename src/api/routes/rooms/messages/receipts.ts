@@ -21,13 +21,14 @@ import { listRoomMembers } from "../../../db/room-members.js";
 import { parseScopedId } from "../../../db/utils.js";
 import type { AuthenticatedRequest } from "../../../http/helpers.js";
 import { getProjectAccessRoomId, resolveProjectRepoAccessTarget } from "../../../rooms/access.js";
+import { REPLACED_RECEIPT_STATE, SENDER_REROUTE_REASON } from "../../../db/messages/reroute.js";
 import { formatActivationReason } from "./info.js";
 import { resolveParticipantRoom } from "./helpers.js";
 import type { RoomMessageRouteDeps } from "./types.js";
 
 export const MESSAGE_RECEIPTS_MAX_IDS = 100;
 
-const FINISHED_RECEIPT_STATES = new Set(["replied", "no_reply", "cancelled", "unavailable"]);
+const FINISHED_RECEIPT_STATES = new Set(["replied", "no_reply", "cancelled", "unavailable", REPLACED_RECEIPT_STATE]);
 
 export interface MessageReceiptAgent {
   agent_key: string;
@@ -55,6 +56,13 @@ export interface MessageReceipt {
   readers: Array<MessageReceiptPerson & { read_at: string }>;
   not_read: MessageReceiptPerson[] | null;
   no_wake: Exclude<MessageNoWake, { reason: "wake_rule" }> | null;
+  /**
+   * Present when conversation routing judged this message, so its sender can
+   * give it to another agent (POST …/messages/:id/reroute). The keys are
+   * routing's best agents, best first, the ones it woke included; the list is
+   * empty when routing kept none. Absent for a message routing never judged.
+   */
+  routing?: { candidate_agent_keys: string[] };
 }
 
 /** Parses `ids=msg_1,msg_2`; null when malformed, a number array otherwise. */
@@ -136,7 +144,7 @@ export function registerMessageReceiptsRoute(
       const hasTimeline = own.some((row) => row.thread_root_number === null);
 
       const accessRoomId = getProjectAccessRoomId(project);
-      const [receipts, replies, readRanges, pendingJobs, members] = await Promise.all([
+      const [receipts, replies, readRanges, routingJobs, members] = await Promise.all([
         db
           .select({
             message_number: message_agent_receipts.message_number,
@@ -202,12 +210,15 @@ export function registerMessageReceiptsRoute(
             ),
           )),
         db
-          .select({ message_number: jev_routing_jobs.message_number })
+          .select({
+            message_number: jev_routing_jobs.message_number,
+            state: jev_routing_jobs.state,
+            candidates: jev_routing_jobs.candidates,
+          })
           .from(jev_routing_jobs)
           .where(and(
             eq(jev_routing_jobs.room_id, project.id),
             inArray(jev_routing_jobs.message_number, numbers),
-            sql`${jev_routing_jobs.state} <> 'completed'`,
             // Shadow mode applied receipts (or the reason) at send time.
             sql`${jev_routing_jobs.plan}->>'mode' = 'active'`,
           )),
@@ -243,7 +254,10 @@ export function registerMessageReceiptsRoute(
           mine: receipt.owner_account_id === requesterId,
           state: receipt.receipt_state,
           activation_reason: receipt.activation_reason,
-          activation_reason_label: formatActivationReason(receipt.activation_reason),
+          // Only the sender reads these receipts.
+          activation_reason_label: receipt.activation_reason === SENDER_REROUTE_REASON
+            ? "Asked by you"
+            : formatActivationReason(receipt.activation_reason),
           reply_message_id: replyNumber === null ? null : `msg_${replyNumber}`,
           asked_at: iso(receipt.created_at),
           finished_at: FINISHED_RECEIPT_STATES.has(receipt.receipt_state) ? iso(receipt.updated_at) : null,
@@ -251,7 +265,10 @@ export function registerMessageReceiptsRoute(
         agentsByMessage.set(receipt.message_number, list);
       }
 
-      const pending = new Set(pendingJobs.map((job) => job.message_number));
+      const pending = new Set(routingJobs.flatMap((job) => job.state === "completed" ? [] : [job.message_number]));
+      const routed = new Map(routingJobs.flatMap((job) => job.state === "completed"
+        ? [[job.message_number, Array.isArray(job.candidates) ? job.candidates.filter((key) => typeof key === "string") : []] as const]
+        : []));
       const result: MessageReceipt[] = own.map((row) => {
         // Ranges are scope-safe: a timeline range never marks a thread reply
         // read, and a thread range covers only its own thread.
@@ -270,6 +287,7 @@ export function registerMessageReceiptsRoute(
           }
         }
         const agents = agentsByMessage.get(row.number) ?? [];
+        const candidates = row.human ? routed.get(row.number) : undefined;
         // Only a person's own message has a no-wake reason: the sender's
         // agents publish under the same account but are not asking anyone.
         const noWake = agents.length > 0 || pending.has(row.number) || !row.human
@@ -288,6 +306,7 @@ export function registerMessageReceiptsRoute(
               .filter((member) => member.account_id !== requesterId && !readers.has(member.account_id))
               .map((member) => ({ name: personName({ name: member.display_name, login: member.login }), avatar_url: member.avatar_url ?? null })),
           no_wake: noWake,
+          ...(candidates ? { routing: { candidate_agent_keys: candidates } } : {}),
         };
       });
       res.json({ receipts: result });

@@ -33,6 +33,7 @@ export async function getMessageRecipientAgentTargets(
          AND captured.agent_key = receipt.agent_key
        WHERE receipt.message_room_id = ${roomId}
          AND receipt.message_number = ${messageNumber}
+         AND receipt.receipt_state <> 'replaced'
          AND captured.session_kind = 'worker'
     ), unique_live_successor AS (
       SELECT owned_receipt.owner_account_id,

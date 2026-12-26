@@ -124,6 +124,19 @@ export function registerAgentReceiptsRoute(
       return;
     }
 
+    if (acknowledgesReplacedReceiptReport(fromState, requestedState)) {
+      // The sender gave this message to another agent. The report changes
+      // nothing, and the agent's runtime must still be able to settle its
+      // turn (a refusal would leave that turn pending on its side).
+      res.json({
+        success: true,
+        receipt_id: existingReceipt.id,
+        receipt_state: requestedState,
+        replaced: true,
+      });
+      return;
+    }
+
     if (!canTransitionReceiptState(fromState, requestedState)) {
       res.status(409).json({
         error: `Receipt state cannot move from '${fromState}' to '${requestedState}'.`,
@@ -174,6 +187,18 @@ export function registerAgentReceiptsRoute(
     queueReplyTurnWakes(releasedReplyTurns);
 
     if (!applied) {
+      // The sender may have replaced this agent between the read and the
+      // write. That report is acknowledged like any other on a replaced
+      // receipt, not refused.
+      const [current] = await db
+        .select({ receipt_state: message_agent_receipts.receipt_state })
+        .from(message_agent_receipts)
+        .where(eq(message_agent_receipts.id, existingReceipt.id))
+        .limit(1);
+      if (current && acknowledgesReplacedReceiptReport(current.receipt_state, requestedState)) {
+        res.json({ success: true, receipt_id: existingReceipt.id, receipt_state: requestedState, replaced: true });
+        return;
+      }
       res.status(409).json({ error: "Receipt state changed concurrently; re-read and retry." });
       return;
     }
@@ -206,7 +231,20 @@ const RECEIPT_STATE_TRANSITIONS: Record<string, readonly string[]> = {
   unavailable: ["responding", "replied", "no_reply"],
   replied: [],
   cancelled: [],
+  // The sender gave the message to another agent. The replaced agent can no
+  // longer report on it; only a reply it really publishes moves the receipt
+  // (to `replied`, at message creation).
+  replaced: [],
 };
+
+/**
+ * A report on a receipt whose agent the sender replaced is accepted and
+ * stored nowhere: the receipt stays `replaced`. Only a reply the agent really
+ * publishes moves it, at message creation.
+ */
+export function acknowledgesReplacedReceiptReport(from: string, to: string): boolean {
+  return from === "replaced" && to !== "replaced" && to !== "replied";
+}
 
 export function canTransitionReceiptState(from: string, to: string): boolean {
   return (RECEIPT_STATE_TRANSITIONS[from] ?? []).includes(to);
