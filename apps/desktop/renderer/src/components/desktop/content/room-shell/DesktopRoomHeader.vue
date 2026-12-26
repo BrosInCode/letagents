@@ -109,7 +109,8 @@
         <button v-if="offerTour" class="desktop-room-settings-button" type="button" aria-label="Quick tour"
           title="Quick tour" aria-haspopup="dialog" data-testid="room-header-quick-tour" @click="emit('openTour')"><Compass aria-hidden="true" /></button>
         <RoomAttentionButton v-if="attentionCount" :count="attentionCount" :pulse="attention?.pulse" :aria-label="`Open Inbox for ${room.displayName}, ${attentionCount} ${attentionCount === 1 ? 'request needs' : 'requests need'} you`" data-testid="room-inbox-shortcut" @click="emit('openInbox')" />
-        <span v-if="storage.effectiveMode === 'local'" class="desktop-room-local-label" data-testid="desktop-room-local-badge">Local</span>
+        <button v-if="storage.effectiveMode === 'local'" ref="localTrigger" class="desktop-room-local-label" type="button" aria-haspopup="dialog"
+          :aria-expanded="localPopoverOpen" data-testid="desktop-room-local-badge" @click="toggleLocalPopover"><Laptop aria-hidden="true" />Only on this device</button>
         <button v-if="projectConnectionNeeded" class="desktop-room-project-connect" type="button" data-testid="desktop-room-connect-project" @click="emit('connectProject')">Connect project</button>
         <button class="desktop-room-find" type="button" aria-label="Find in room" :title="`Find in room (${findShortcut})`" aria-keyshortcuts="Meta+f Control+f" :aria-expanded="searchOpen" :data-active="searchOpen" data-testid="desktop-room-search-toggle" @click="emit('toggleSearch')">
           <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m11 11 3 3M7 12a5 5 0 1 1 0-10 5 5 0 0 1 0 10Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>
@@ -140,13 +141,25 @@
         >{{ page.label }}</button>
       </div>
     </Teleport>
+    <Teleport to="body">
+      <div v-if="localPopoverOpen" ref="localPopoverElement" class="desktop-room-local-popover" role="dialog" aria-labelledby="desktop-room-local-popover-title"
+        :style="localPopoverPosition" data-testid="desktop-room-local-popover" @keydown.esc.prevent="closeLocalPopover(true)">
+        <p id="desktop-room-local-popover-title" class="desktop-room-local-popover-title"><Laptop aria-hidden="true" />Only on this device</p>
+        <p>This room's messages, tasks and agents are saved on this device. No one else can see or join it.</p>
+        <button ref="localShareButton" type="button" class="desktop-room-local-share" data-testid="desktop-room-share" @click="shareRoom">Share with your team…</button>
+      </div>
+    </Teleport>
+    <Teleport to="body">
+      <DesktopShareRoomDialog v-if="shareDialogOpen" :room="room" :storage="storage" @close="shareDialogOpen = false" @shared="finishShare" />
+    </Teleport>
   </header>
 </template>
 
 <script setup lang="ts">
-import { Compass } from "@lucide/vue";
+import { Compass, Laptop } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import type { DesktopRoomInfo, DesktopRoomStorageState } from "../../../../../../electron/ipc-types";
+import type { DesktopRoomInfo, DesktopRoomSnapshot, DesktopRoomStorageState } from "../../../../../../electron/ipc-types";
+import DesktopShareRoomDialog from "./DesktopShareRoomDialog.vue";
 import HistoryArrows from "../../controls/HistoryArrows.vue";
 import RoomViewCount from "../../../../../../../../shared/ui/RoomViewCount.vue";
 import RoomAttentionButton from "../../../../../../../../shared/ui/RoomAttentionButton.vue";
@@ -178,7 +191,47 @@ const emit = defineEmits<{
   selectTab: [tabId: RoomTabId];
   connectProject: [];
   openInbox: [];
+  shared: [snapshot: DesktopRoomSnapshot | null];
 }>();
+
+const shareDialogOpen = ref(false);
+function finishShare(snapshot: DesktopRoomSnapshot | null): void {
+  shareDialogOpen.value = false;
+  emit("shared", snapshot);
+}
+
+const localTrigger = ref<HTMLButtonElement | null>(null);
+const localPopoverElement = ref<HTMLElement | null>(null);
+const localShareButton = ref<HTMLButtonElement | null>(null);
+const localPopoverOpen = ref(false);
+const localPopoverPosition = ref({ left: "0px", top: "0px" });
+
+function toggleLocalPopover(): void {
+  if (localPopoverOpen.value) return closeLocalPopover();
+  const rect = localTrigger.value?.getBoundingClientRect();
+  if (!rect) return;
+  // Right edges line up, so the card grows from the label it explains.
+  localPopoverPosition.value = { left: `${Math.max(8, Math.min(rect.right - 288, window.innerWidth - 296))}px`, top: `${rect.bottom + 6}px` };
+  localPopoverOpen.value = true;
+  void nextTick(() => localShareButton.value?.focus({ preventScroll: true }));
+}
+
+function closeLocalPopover(returnFocus = false): void {
+  localPopoverOpen.value = false;
+  if (returnFocus) localTrigger.value?.focus({ preventScroll: true });
+}
+
+function closeLocalPopoverOutside(event: PointerEvent): void {
+  if (!localPopoverOpen.value) return;
+  const target = event.target as Node | null;
+  if (target && (localPopoverElement.value?.contains(target) || localTrigger.value?.contains(target))) return;
+  closeLocalPopover();
+}
+
+function shareRoom(): void {
+  closeLocalPopover();
+  shareDialogOpen.value = true;
+}
 
 const { tabsElement, indicatorElement, prepareTabChange } = useSlidingTabIndicator(() => props.activeTab);
 const findShortcut = ref("Ctrl F");
@@ -249,10 +302,12 @@ onMounted(() => {
   findShortcut.value = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ F" : "Ctrl F";
   window.addEventListener("keydown", handleFindShortcut);
   window.addEventListener("pointerdown", closePagesMenuOutside, true);
+  window.addEventListener("pointerdown", closeLocalPopoverOutside, true);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleFindShortcut);
   window.removeEventListener("pointerdown", closePagesMenuOutside, true);
+  window.removeEventListener("pointerdown", closeLocalPopoverOutside, true);
 });
 
 function tabAriaLabel(tab: RoomTab): string {
