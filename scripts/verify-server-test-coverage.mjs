@@ -6,13 +6,17 @@ import { pathToFileURL } from "node:url";
 
 import { parse as parseYaml } from "yaml";
 
-// ci.yml names many test files under src/ one by one, so a file that nobody
-// adds there never runs, and nothing says so. This check resolves every `run:`
-// step of ci.yml, through npm scripts and globs, to the src test files it
-// runs, and fails when a test file runs in no job.
+// ci.yml names many test files under src/ one by one. The files that no step
+// names are run by scripts/run-remaining-server-tests.mjs, once without and once
+// with a database. This check resolves every `run:` step of ci.yml, through npm
+// scripts and globs, to the test files under src/ and shared/ it runs, and fails
+// when a test file runs in no job.
 //
-// The files that already ran nowhere when the check was added are in
-// scripts/server-tests-not-in-ci.json. That list may only get shorter.
+// Files that cannot run in CI yet are in scripts/server-tests-not-in-ci.json.
+// That list may only get shorter.
+//
+// Many database tests skip themselves and exit 0 without TEST_DB_URL. So a file
+// that reads TEST_DB_URL counts only in a job that sets it.
 //
 // Only a command that certainly runs, and whose failure certainly fails the
 // job, counts. A command that may run src tests in a shape this script does not
@@ -21,6 +25,8 @@ import { parse as parseYaml } from "yaml";
 export const WORKFLOW = ".github/workflows/ci.yml";
 export const LIST = "scripts/server-tests-not-in-ci.json";
 
+const TEST_FOLDERS = ["src", "shared"];
+const REMAINING_RUNNER = "scripts/run-remaining-server-tests.mjs";
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const SKIPPED_FOLDERS = new Set(["node_modules", "dist"]);
 
@@ -39,7 +45,7 @@ const SHELL_STATE_COMMANDS = new Set(["exit", "exec", "return", "trap", "alias",
 const OPERATORS = ["<<<", ";;", "&&", "||", "<<", ">>", ">&", "<&", "&>", "\n", ";", "&", "|", "(", ")", "<", ">"];
 const REDIRECTS = new Set(["<<<", ">>", ">&", "<&", "&>", "<", ">"]);
 
-const SRC_TEST_MENTION = /(?:^|[\s'"`=(:,])(?:\.\/)?src\/[^\s'"`]*(?:__tests__|tests\/|\.(?:test|spec)\.)/;
+const SRC_TEST_MENTION = /(?:^|[\s'"`=(:,])(?:\.\/)?(?:src|shared)\/[^\s'"`]*(?:__tests__|tests\/|\.(?:test|spec)\.)/;
 const TEST_RUNNER_MENTION = /(?:^|[\s'"`=(/])(?:--test(?![\w-])|vitest(?![\w-])|jest(?![\w-])|mocha(?![\w-])|playwright test(?![\w-]))/;
 const INDIRECT_NPM_MENTION = /(?:^|[\s'"`=(/])(?:npm|yarn|pnpm|bun)\s(?:[^;&|\n]*\s)?(?:run|run-script|test|t)(?![\w-])/;
 
@@ -220,6 +226,7 @@ class Resolver {
   constructor(root) {
     this.root = root;
     this.runs = [];
+    this.remaining = new Set();
   }
 
   resolveDirectory(cwd, word) {
@@ -256,7 +263,9 @@ class Resolver {
     this.refuseHiddenTests(assignments);
 
     const name = words[0]?.text;
-    if (name === "node" && words.some(({ text }) => text === "--test")) {
+    if (name === "node" && words[1]?.text === REMAINING_RUNNER) {
+      this.remainingTests(words, context);
+    } else if (name === "node" && words.some(({ text }) => text === "--test")) {
       this.nodeTest(words, context);
     } else if (name !== "npm" || !this.npm(words, context)) {
       this.refuseHiddenTests(words);
@@ -271,6 +280,14 @@ class Resolver {
         throw new Error(`\`${text}\` may run tests, but it is not a plain \`node --test <files>\` or \`npm run <script>\``);
       }
     }
+  }
+
+  remainingTests(words, { cwd, certain }) {
+    const mode = words[2]?.text;
+    if (words.length !== 3 || !["--without-database", "--with-database"].includes(mode) || cwd !== "." || !certain) {
+      throw new Error(`\`${show(words)}\` must run on its own from the repository root, with --without-database or --with-database`);
+    }
+    this.remaining.add(mode);
   }
 
   nodeTest(words, { cwd, certain }) {
@@ -293,7 +310,7 @@ class Resolver {
 
     const files = words.slice(index).flatMap((word) => this.testFiles(word, cwd, command));
     if (files.length > 0 && !certain) {
-      throw new Error(`\`${command}\` runs src tests inside shell control flow, or where the shell can skip it or hide its failure`);
+      throw new Error(`\`${command}\` runs server tests inside shell control flow, or where the shell can skip it or hide its failure`);
     }
     this.runs.push(...files);
   }
@@ -312,7 +329,7 @@ class Resolver {
     const folder = path.posix.dirname(file);
     const name = path.posix.basename(file);
     if (/[*?[\]{}]/.test(folder)) throw new Error(`\`${command}\` has a pattern in a folder name`);
-    if (file !== "src" && !file.startsWith("src/")) {
+    if (!TEST_FOLDERS.includes(file.split("/")[0])) {
       if (/[*?[\]{}]/.test(name) && folder === ".") throw new Error(`\`${command}\` has a pattern in a folder name`);
       return [];
     }
@@ -427,23 +444,53 @@ function setsNodeOptions(entry) {
   return JSON.stringify(entry.env ?? {}).includes("NODE_OPTIONS");
 }
 
-export function listTestFiles(root, folder = "src") {
-  return readdirSync(path.join(root, folder), { withFileTypes: true }).flatMap((entry) => {
-    const file = `${folder}/${entry.name}`;
-    if (entry.isDirectory()) return SKIPPED_FOLDERS.has(entry.name) ? [] : listTestFiles(root, file);
-    return TEST_FILE.test(entry.name) ? [file] : [];
-  }).sort();
+// GitHub sets the variable to an empty string when its expression has no value,
+// so only a plain, non-empty value counts.
+function setsTestDatabase(...entries) {
+  const value = entries.map((entry) => entry.env?.TEST_DB_URL).findLast((candidate) => candidate !== undefined);
+  return typeof value === "string" && value !== "" && !value.includes("${{");
 }
 
-// Reads ci.yml. `covered` holds the src files that a job certainly runs,
-// `doubtful` the files that only a conditional or non-blocking step names, with
-// the reason, `named` every src file with the step that names it, and
-// `unreadable` the steps this check cannot follow.
+// Whether a test file, or a helper it imports from a __tests__ folder, reads
+// TEST_DB_URL.
+export function needsDatabase(root, file, seen = new Set()) {
+  if (seen.has(file)) return false;
+  seen.add(file);
+  const source = readFileSync(path.join(root, file), "utf8");
+  if (/\bTEST_DB_URL\b/.test(source)) return true;
+  return [...source.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g)].some(([, specifier]) => {
+    const target = path.posix.join(path.posix.dirname(file), specifier);
+    if (!target.includes("__tests__/")) return false;
+    const helper = [target, target.replace(/\.js$/, ".ts"), `${target}.ts`]
+      .find((candidate) => existsSync(path.join(root, candidate)) && statSync(path.join(root, candidate)).isFile());
+    return helper !== undefined && needsDatabase(root, helper, seen);
+  });
+}
+
+function listFolder(root, folder) {
+  if (!existsSync(path.join(root, folder))) return [];
+  return readdirSync(path.join(root, folder), { withFileTypes: true }).flatMap((entry) => {
+    const file = `${folder}/${entry.name}`;
+    if (entry.isDirectory()) return SKIPPED_FOLDERS.has(entry.name) ? [] : listFolder(root, file);
+    return TEST_FILE.test(entry.name) ? [file] : [];
+  });
+}
+
+export function listTestFiles(root) {
+  return TEST_FOLDERS.flatMap((folder) => listFolder(root, folder)).sort();
+}
+
+// Reads ci.yml. `covered` holds the files that a named step certainly runs,
+// `doubtful` the files that only a step that does not count names, with the
+// reason, `named` every file with the step that names it, `remaining` the modes
+// of the remaining-tests runner that certainly run, and `unreadable` the steps
+// this check cannot follow.
 export function readWorkflowCoverage(root) {
   const workflow = parseYaml(readFileSync(path.join(root, WORKFLOW), "utf8"));
   const covered = new Set();
   const doubtful = new Map();
   const named = new Map();
+  const remaining = new Set();
   const unreadable = [];
   const jobs = workflow?.jobs ?? {};
 
@@ -474,15 +521,22 @@ export function readWorkflowCoverage(root) {
         unreadable.push(`${where}: ${error.message}`);
         continue;
       }
-      const doubt = doubtAboutJob ?? stepDoubt(job, step);
+      const stepOrJobDoubt = doubtAboutJob ?? stepDoubt(job, step);
+      const hasDatabase = setsTestDatabase(workflow, job, step);
       for (const file of resolver.runs) {
         if (!named.has(file)) named.set(file, where);
+        const doubt = stepOrJobDoubt
+          ?? (!hasDatabase && existsSync(path.join(root, file)) && needsDatabase(root, file) ? "the file reads TEST_DB_URL, which the job does not set" : null);
         if (doubt) doubtful.set(file, `${where}: ${doubt}`);
         else covered.add(file);
       }
+      for (const mode of resolver.remaining) {
+        if (mode === "--with-database" && !hasDatabase) unreadable.push(`${where}: ${REMAINING_RUNNER} --with-database needs TEST_DB_URL, which the job does not set`);
+        else if (!stepOrJobDoubt) remaining.add(mode);
+      }
     }
   }
-  return { covered, doubtful, named, unreadable };
+  return { covered, doubtful, named, remaining, unreadable };
 }
 
 export function readList(root) {
@@ -493,8 +547,27 @@ export function readList(root) {
   return list;
 }
 
+// The files that run-remaining-server-tests.mjs runs: neither run by another
+// step nor listed.
+export function remainingTestFiles(root, { covered, unreadable } = readWorkflowCoverage(root)) {
+  if (unreadable.length > 0) throw new Error(`Cannot tell which tests ${WORKFLOW} runs:\n${unreadable.join("\n")}`);
+  const listed = new Set(readList(root));
+  const files = listTestFiles(root).filter((file) => !covered.has(file) && !listed.has(file));
+  return {
+    withoutDatabase: files.filter((file) => !needsDatabase(root, file)),
+    withDatabase: files.filter((file) => needsDatabase(root, file)),
+  };
+}
+
 export function findProblems(root) {
-  const { covered, doubtful, named, unreadable } = readWorkflowCoverage(root);
+  const coverage = readWorkflowCoverage(root);
+  const { doubtful, named, remaining, unreadable } = coverage;
+  const covered = new Set(coverage.covered);
+  if (unreadable.length === 0) {
+    const files = remainingTestFiles(root, coverage);
+    for (const file of remaining.has("--without-database") ? files.withoutDatabase : []) covered.add(file);
+    for (const file of remaining.has("--with-database") ? files.withDatabase : []) covered.add(file);
+  }
   const list = readList(root);
   const listed = new Set(list);
   const testFiles = listTestFiles(root);
@@ -513,8 +586,9 @@ export function findProblems(root) {
     [...named].filter(([file]) => !existsSync(path.join(root, file))).map(([file, where]) => `${file} (${where})`),
   );
   report(
-    `These test files run in no CI job. Add each one to a test step in ${WORKFLOW} (files that need Postgres go in integration-db-tests). Do not add them to ${LIST}:`,
-    testFiles.filter((file) => !covered.has(file) && !listed.has(file))
+    `These test files run in no CI job. ${WORKFLOW} must run \`node ${REMAINING_RUNNER}\` with --without-database in one job and --with-database in a job that sets TEST_DB_URL; it runs every file that no other step names. Do not add the files to ${LIST}:`,
+    // An unreadable step hides which files are left, so it is reported alone.
+    unreadable.length > 0 ? [] : testFiles.filter((file) => !covered.has(file) && !listed.has(file))
       .map((file) => (doubtful.has(file) ? `${file} (named, but it does not count: ${doubtful.get(file)})` : file)),
   );
   report(
@@ -522,7 +596,7 @@ export function findProblems(root) {
     list.filter((file) => covered.has(file) && existing.has(file)),
   );
   report(
-    `These entries of ${LIST} are not test files under src/. Remove them, or correct the path of a file that moved:`,
+    `These entries of ${LIST} are not test files under src/ or shared/. Remove them, or correct the path of a file that moved:`,
     list.filter((file) => !existing.has(file)),
   );
   return { problems, testFileCount: testFiles.length, listedCount: list.length };
@@ -535,7 +609,7 @@ function main() {
     process.exitCode = 1;
     return;
   }
-  console.log(`CI runs ${testFileCount - listedCount} of ${testFileCount} test files under src/. ${listedCount} known files still run in no job (${LIST}).`);
+  console.log(`CI runs ${testFileCount - listedCount} of ${testFileCount} test files under src/ and shared/. ${listedCount} known files still run in no job (${LIST}).`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

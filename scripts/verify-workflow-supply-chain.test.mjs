@@ -722,7 +722,7 @@ test("every integration test step runs in exactly one existing group", () => {
 
   const used = new Set();
   for (const step of integration.steps) {
-    const runsTests = /(?:^|\s)--test(?:\s|$)/.test(step.run ?? "");
+    const runsTests = /(?:^|\s)(?:--test|scripts\/run-remaining-server-tests\.mjs)(?:\s|$)/.test(step.run ?? "");
     if (!runsTests) {
       assert.equal(step.condition, null, `setup step "${step.name}" must run in every group`);
       continue;
