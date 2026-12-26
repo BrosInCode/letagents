@@ -35,6 +35,12 @@ test("a passing run exits 0 and names its files", (t) => {
   assert.match(output, /Running 1 test files .*\n {2}src\/api\/__tests__\/a\.test\.ts/);
 });
 
+test("tests inside nested describes count", (t) => {
+  const source = 'import test from "node:test";\ntest.describe("outer", () => { test.describe("inner", () => { test("works", () => {}); }); });\n';
+  const { status, output } = run(t, { [FILE]: source }, "--without-database");
+  assert.equal(status, 0, output);
+});
+
 test("a failing test fails the run", (t) => {
   assert.equal(run(t, { [FILE]: 'import test from "node:test";\ntest("breaks", () => { throw new Error("no"); });\n' }, "--without-database").status, 1);
 });
@@ -46,6 +52,7 @@ test("a test that does not run fails the run, and is named", (t) => {
     ['test.describe("group", { skip: true }, () => { test("inside", () => {}); });', /"group" was skipped/],
     ['test("outer", async (t) => { await t.test("inner", { skip: true }, () => {}); });', /"inner" was skipped/],
     ['test("later", { todo: true }, () => { throw new Error("no"); });', /"later" is marked todo/],
+    ['test.describe("full", () => { test("inside", () => {}); });\ntest.describe("empty", () => {});', /"empty" holds no test/],
     ["void test;", /a\.test\.ts: the file ran no test/],
   ]) {
     const { status, output } = run(t, { [FILE]: `${PASSES}${body}\n`.replace(/^[\s\S]*void test;/, "void 0;") }, "--without-database");

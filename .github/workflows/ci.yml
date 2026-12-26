@@ -1356,7 +1356,7 @@ jobs:
           src/api/__tests__/focus-lineage-repair.test.ts
 
       - name: Test every other server file that needs a database
-        if: matrix.group == 4
+        if: matrix.group == 2
         timeout-minutes: 10
         run: node scripts/run-remaining-server-tests.mjs --with-database
 
