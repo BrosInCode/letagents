@@ -257,6 +257,28 @@ test("a guard that stays held is reported as held", (context) => lockDirectory(a
   assert.ok(tries.at(-1)! >= 95, "the lock gave up before its deadline");
 }));
 
+// The lock's files are in memory, so no real refusal or slow disk can move the outcome.
+// The first try is refused: at the deadline the live owner is the reason, not that refusal.
+test("a live lock of an older daemon is reported as held at the deadline, and stays", (context) => lockDirectory(async (directory) => {
+  const clock = pauseClock(context);
+  const tries: number[] = [];
+  let reads = 0;
+  const file = {
+    stat: async () => ({ dev: 1n, ino: 1n, birthtimeNs: 1n }),
+    readFile: async () => { reads += 1; return JSON.stringify({ pid: process.pid }); },
+    writeFile: async () => undefined, sync: async () => undefined, close: async () => undefined,
+  } as unknown as Awaited<ReturnType<typeof open>>;
+  await assert.rejects(withMutationLock(directory, async () => assert.fail("entered a held lock"), {
+    platform: "win32", waitMs: 100,
+    open: async () => file,
+    link: async (...args) => { tries.push(clock()); throw refusal(tries.length === 1 ? "EPERM" : "EEXIST", args[1]); },
+    rm: async (path) => { assert.ok(!isLock(path), "deleted the lock of a live owner"); },
+  }), WorkspaceFenceError);
+  assertRetriedUntil(tries, 100);
+  assert.ok(tries.at(-1)! >= 100, "the lock gave up before its deadline");
+  assert.equal(reads, tries.length - 1, "each try after the refusal must look at the owner");
+}));
+
 test("a folder that may not be written fails with that error", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => lockDirectory(async (directory) => {
   await chmod(directory, 0o500);
   try { await assert.rejects(withMutationLock(directory, async () => assert.fail("entered")), { code: "EACCES" }); }
