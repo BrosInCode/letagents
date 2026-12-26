@@ -247,8 +247,9 @@ export async function getAccountRoomsForAccount(
   // A room's name and activity are room data, so the list shows a room, with
   // its focus rooms, only to a person who may open it: a member of a room
   // that is not tied to a repository; for a repo room, a person the cached
-  // repository access check allows, or cannot decide yet (GitHub gave no
-  // answer). A definite refusal drops the room.
+  // repository access check allows. While that check cannot decide (GitHub gave
+  // no answer) only the entry itself stays, without focus rooms or activity. A
+  // definite refusal drops the room.
   const dropParent = (roomId: string) => {
     parentCandidates.delete(roomId);
     parentRoomIds.delete(roomId);
@@ -263,6 +264,7 @@ export async function getAccountRoomsForAccount(
     getGitRoomBindingsForRooms(unboundParentIds),
   ]);
   const repoParentIds: string[] = [];
+  const undecidedParentIds = new Set<string>();
   for (const [roomId, kind] of classifyTopLevelRooms([...parentCandidates.values()].map((candidate) => candidate.project), bindings)) {
     if (kind === "repo") repoParentIds.push(roomId);
     else if (!memberRoomIds.has(roomId)) dropParent(roomId);
@@ -273,18 +275,20 @@ export async function getAccountRoomsForAccount(
       await Promise.all(repoParentIds.slice(index, index + REPO_ACCESS_CHECK_CONCURRENCY).map(async (roomId) => {
         const access = await filterAccountIdsWithRoomAccess(roomId, [accountId]);
         if (!access.notify.includes(accountId)) dropParent(roomId);
+        else if (!access.recents.includes(accountId)) undecidedParentIds.add(roomId);
       }));
     }
   }
 
   const focusRoomsByParentId = new Map<string, AccountRoomListEntry["focus_rooms"]>();
-  if (parentRoomIds.size) {
+  const readableParentIds = [...parentRoomIds].filter((roomId) => !undecidedParentIds.has(roomId));
+  if (readableParentIds.length) {
     const focusRows = await db
       .select(roomSelectColumns)
       .from(rooms)
       .where(and(
         eq(rooms.kind, "focus"),
-        inArray(rooms.parent_room_id, [...parentRoomIds]),
+        inArray(rooms.parent_room_id, readableParentIds),
         sql`${rooms.focus_archived_at} IS NULL`
       ))
       .orderBy(asc(rooms.created_at));
@@ -325,7 +329,7 @@ export async function getAccountRoomsForAccount(
     .slice(0, limit);
 
   const latestMessagesByRoomId = await latestMessagesForRooms([
-    ...visibleParentCandidates.map((candidate) => candidate.project.id),
+    ...visibleParentCandidates.map((candidate) => candidate.project.id).filter((roomId) => !undecidedParentIds.has(roomId)),
     ...visibleParentCandidates.flatMap((candidate) =>
       (focusRoomsByParentId.get(candidate.project.id) ?? []).map((room) => room.room_id)
     ),
@@ -355,6 +359,7 @@ export async function getAccountRoomsForAccount(
           ...room,
           ...(latestMessagesByRoomId.get(room.room_id) ?? nullLatestRoomMessage()),
         })),
+        ...(undecidedParentIds.has(candidate.project.id) ? { access_unconfirmed: true as const } : {}),
       };
     });
 }

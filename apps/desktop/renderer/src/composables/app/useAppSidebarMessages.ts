@@ -217,10 +217,13 @@ export function useAppSidebarMessages(context: unknown) {
   function seedReadMarkersForKnownRooms(): void {
     let nextMarkers = readRoomMessageIds.value;
     let changed = false;
+    // No latest message because the server had no access answer is not an empty room: its baseline waits.
+    const unknown = new Set(accountRooms.value.filter((room) => room.accessUnconfirmed && !room.latestMessageId).map((room) => roomReadKey(room.roomIdentifier)));
     for (const project of app.projectEntries.value) {
       for (const entry of [project.parent, ...projectChildRooms(project)]) {
         // Wait for the local lookup before baselining its independent msg_N namespace.
         if (roomHistoryMode(entry.roomIdentifier) === "local" && !latestKnownMessageForEntry(entry)) continue;
+        if (unknown.has(roomReadKey(entry.roomIdentifier)) && !latestMessageIdForEntry(entry)) continue;
         const result = seedRoomReadMarker(nextMarkers, roomReadMarkerKey(entry.roomIdentifier, roomHistoryMode(entry.roomIdentifier)), latestMessageIdForEntry(entry));
         nextMarkers = result.readMarkers;
         changed = changed || result.changed;

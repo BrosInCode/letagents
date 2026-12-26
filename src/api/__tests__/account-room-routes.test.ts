@@ -662,3 +662,22 @@ test("delete route deletes account-owned invite rooms", async () => {
     deleted: true,
   });
 });
+
+test("account room route says when a room's access is unconfirmed, and only then", async () => {
+  const handlers = captureAccountRoomHandlers();
+  const listed = { kind: "main", display_name: "repo", latest_message_id: null, latest_message_at: null, focus_rooms: [] };
+  registerAccountRoomRoutes(handlers as never, {
+    getAccountRoomsForAccount: async () => [
+      { ...listed, room_id: "github.com/owner/undecided", access_unconfirmed: true },
+      { ...listed, room_id: "github.com/owner/empty" },
+    ],
+    getGitRoomBindingsForRooms: async () => new Map(),
+  } as never);
+  const res = responseStub();
+  await handlers.getHandler()({ query: {}, sessionAccount: { account_id: "acct_1", login: "EmmyMay" } }, res);
+  const rooms = (res.body as { rooms: Array<Record<string, unknown>> }).rooms;
+  assert.deepEqual(rooms.map((room) => [room.room_id, "access_unconfirmed" in room, room.latest_message_id, room.focus_rooms]), [
+    ["github.com/owner/undecided", true, null, []],
+    ["github.com/owner/empty", false, null, []],
+  ]);
+});

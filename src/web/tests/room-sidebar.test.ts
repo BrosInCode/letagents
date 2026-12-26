@@ -133,3 +133,23 @@ test('the compact sidebar does not block its own switcher shortcut, but a visibl
     assert.equal(press({ isComposing: true }), false)
   } finally { ctx.unmount() }
 })
+
+test('a room listed without an access answer is asked for again until its focus rooms are back', async context => {
+  const undecided = project('project', { access_unconfirmed: true })
+  fetchRooms = async () => Response.json({ rooms: [undecided] })
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const ctx = await mount()
+  try {
+    const first = requests.length
+    assert.deepEqual(ctx.vm.rooms.value.map((r: any) => [r.room_id, r.focus_rooms.length]), [['project', 0]])
+    context.mock.timers.tick(29_000); await flush()
+    assert.equal(requests.length, first)
+    context.mock.timers.tick(1_000); await flush()
+    assert.equal(requests.length, first + 1)
+    fetchRooms = async () => Response.json({ rooms: [project('project', { focus_rooms: [project('child')] })] })
+    context.mock.timers.tick(30_000); await flush()
+    assert.deepEqual(ctx.vm.rooms.value.map((r: any) => r.focus_rooms.length), [1])
+    context.mock.timers.tick(120_000); await flush()
+    assert.equal(requests.length, first + 2, 'a complete list is not polled')
+  } finally { ctx.unmount() }
+})

@@ -36,6 +36,13 @@ export interface AccountRoomListEntry {
   latest_message_id: string | null;
   latest_message_at: string | null;
   focus_rooms: AccountRoomListFocusRoom[];
+  /**
+   * Set while the access check of a repo room has no answer (GitHub is down, or
+   * the account has no GitHub credential). The entry then carries no room data:
+   * `focus_rooms` is empty and `latest_message_*` are null, which says nothing
+   * about what the room holds.
+   */
+  access_unconfirmed?: true;
 }
 
 export interface AccountRoomProject {

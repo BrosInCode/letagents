@@ -484,6 +484,12 @@ async function callSite(site: CallSite, world: World): Promise<string> {
         const entries = await roomList!.getAccountRoomsForAccount(accountId, { login: person.login, limit: 100 });
         const listed = entries.some((entry) => entry.room_id === project.id
           || entry.focus_rooms.some((focus) => focus.room_id === project.id));
+        // Undecided: the top-level entry alone, never a focus room or activity.
+        const bare = entries.find((entry) => entry.room_id === world.accessRoomId && entry.access_unconfirmed);
+        if (bare) {
+          assert.deepEqual([bare.focus_rooms, bare.latest_message_id, bare.latest_message_at], [[], null, null]);
+          return "entry_only";
+        }
         return listed ? "listed" : "hidden";
       });
   }
@@ -830,7 +836,7 @@ test("every room access call site answers a network failure as it answers a 503,
 // ------------------------------------------------ gap fix A: activity stream
 
 /** A real activity stream route over the real room list and leases, for one world's person. */
-async function openActivityStream(world: World, options: { ownerToken?: boolean } = {}) {
+async function openActivityStream(world: World, options: { ownerToken?: boolean; undecidedRetryMs?: number } = {}) {
   const express = (await import("express")).default;
   const { EventEmitter } = await import("node:events");
   const { AccountActivityHub } = await import("../account-activity/hub.js");
@@ -855,7 +861,7 @@ async function openActivityStream(world: World, options: { ownerToken?: boolean 
     Object.assign(req, { authKind: options.ownerToken ? "owner_token" : "session", sessionAccount: world.sessionAccount, agentSession: null });
     next();
   });
-  registerAccountActivityStreamRoute(app, { hub, getAccountRoomsForAccount: roomList!.getAccountRoomsForAccount });
+  registerAccountActivityStreamRoute(app, { hub, getAccountRoomsForAccount: roomList!.getAccountRoomsForAccount, undecidedRetryMs: options.undecidedRetryMs });
   const http = app.listen(0);
   await new Promise((resolve) => http.once("listening", resolve));
   const { port } = http.address() as import("node:net").AddressInfo;
@@ -923,6 +929,38 @@ function useFakeClock() {
   Date.now = () => realNow() + offset;
   return { advance(ms: number) { offset += ms; }, restore() { Date.now = realNow; } };
 }
+
+test("the activity snapshot leaves out a repo room GitHub cannot decide, and the stream closes when GitHub answers", { skip, concurrency: false }, async () => {
+  originMode = "stored";
+  const snapshotRooms = (text: string) => (JSON.parse(/event: snapshot\ndata: (.+)/.exec(text)![1]!) as { rooms: Array<{ room_id: string }> }).rooms.map((room) => room.room_id);
+  for (const outage of ["503", "network"] as const) {
+    for (const [principal, after] of [["gh_admin", "back"], ["stale_admin", "gone"]] as const) {
+      const world = await buildWorld("repo_focus", principal);
+      if (outage === "503") githubDown = true;
+      else githubUnreachable = () => new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+      let first: Awaited<ReturnType<typeof openActivityStream>> | null = null;
+      try {
+        first = await openActivityStream(world, { undecidedRetryMs: 50 });
+        assert.deepEqual(snapshotRooms(first.stream.text), [], `${outage} ${principal}: nothing about the room`);
+        await first.settle();
+        assert.equal(first.stream.ended, false, "the stream stays open during the outage");
+      } finally {
+        githubDown = false;
+        githubUnreachable = null;
+        repoAccessModule!.resetGitHubRepoVisibilityBackoffForTests();
+      }
+      try {
+        // The unanswered visibility is remembered for a few seconds; a webhook or that time clears it.
+        repoAccessModule!.clearGitHubRepoAccessCacheForRoom(world.accessRoomId);
+        await first.until(() => first!.stream.ended, `${outage} ${principal}: the stream closes`);
+      } finally { await first.close(); }
+      const second = await openActivityStream(world);
+      try {
+        assert.deepEqual(snapshotRooms(second.stream.text), after === "back" ? [world.accessRoomId, world.project.id] : [], `${outage} ${principal}: after recovery`);
+      } finally { await second.close(); }
+    }
+  }
+});
 
 test("the account activity stream drops a repo room after a GitHub webhook clears the cache, and shows it again when access returns", { skip, concurrency: false }, async () => {
   const { clearGitHubRepoAccessCacheForRoom } = await import("../github/repo-access.js");

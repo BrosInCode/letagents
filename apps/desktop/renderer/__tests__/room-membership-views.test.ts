@@ -698,3 +698,32 @@ test("a folder-derived local- id is cloud only when the server lists it and no l
     assert.equal(sidebarRoomIsLocalOnly({ roomIdentifier: "github.com/a/b" }), false);
   } finally { scope.stop(); }
 });
+
+test("a room listed without an access answer gets its unread baseline only when its latest message is known", async () => {
+  const module = await vite.ssrLoadModule("/renderer/src/composables/app/useAppSidebarMessages.ts") as {
+    useAppSidebarMessages(app: unknown): { seedReadMarkersForKnownRooms(): void };
+  };
+  const accountRooms = Vue.ref<Array<Record<string, unknown>>>([
+    { roomIdentifier: "undecided", source: "account", focusRooms: [], latestMessageId: null, accessUnconfirmed: true },
+    { roomIdentifier: "empty", source: "account", focusRooms: [], latestMessageId: null },
+  ]);
+  const readRoomMessageIds = Vue.ref<Record<string, string>>({});
+  const entry = (roomIdentifier: string, latestMessageId: string | null) => ({ parent: { roomIdentifier, latestMessageId }, branchRooms: [], focusRooms: [] });
+  const projectEntries = Vue.ref([entry("undecided", null), entry("empty", null)]);
+  const scope = Vue.effectScope();
+  const sidebar = scope.run(() => module.useAppSidebarMessages({
+    accountRooms, authStatus: Vue.ref(authStatus), chatStorageSettings: Vue.ref({ mode: "cloud", roomOverrides: {} }),
+    readRoomMessageIds, rememberRoomMessageIds() {}, selectedSnapshot: Vue.ref(null), sessionGeneration: Vue.ref(1),
+    sidebarLatestMessages: Vue.ref({}), sidebarMetadataRefresh: {}, windowFocused: Vue.ref(true), windowHidden: Vue.ref(false),
+    activeEntry: Vue.ref({ type: "system" }), projectEntries,
+    accountActivity: { index: Vue.ref(new Map()) }, unreadRoomCounts: Vue.ref({}), unreadRoomMentionCounts: Vue.ref({}),
+  }))!;
+  try {
+    sidebar.seedReadMarkersForKnownRooms();
+    assert.deepEqual(readRoomMessageIds.value, { empty: "__none__" });
+    accountRooms.value = [{ roomIdentifier: "undecided", source: "account", focusRooms: [], latestMessageId: "msg_9" }];
+    projectEntries.value = [entry("undecided", "msg_9")];
+    sidebar.seedReadMarkersForKnownRooms();
+    assert.equal(readRoomMessageIds.value.undecided, "msg_9");
+  } finally { scope.stop(); }
+});
