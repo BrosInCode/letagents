@@ -141,6 +141,14 @@ jobs:
       - name: Run verified dependency lifecycle scripts
         run: npm rebuild
 
+      # Test files are named one by one below and in integration-db-tests, so a
+      # new file that no step names would never run. Needs the yaml package.
+      - name: Test the server test coverage check
+        run: node --test scripts/verify-server-test-coverage.test.mjs
+
+      - name: Require every server test file to run in a CI job
+        run: node scripts/verify-server-test-coverage.mjs
+
       - name: Type check (server)
         run: npx tsc --noEmit
 
