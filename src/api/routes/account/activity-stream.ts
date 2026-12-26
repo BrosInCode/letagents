@@ -67,7 +67,7 @@ export interface AccountActivityStreamDeps {
    * undecided. True once there is an answer, yes or no.
    */
   roomAccessDecided?(accountId: string, roomId: string): Promise<boolean>;
-  /** How long to wait between two such checks. Defaults to 30 s. */
+  /** The first wait before such a check; it doubles up to 10 times this. Defaults to 30 s. */
   undecidedRetryMs?: number;
   /** Whether the stream's own credential still names the same account. Defaults to a fresh credential read. */
   credentialStillValid?(req: AuthenticatedRequest): Promise<boolean>;
@@ -159,15 +159,19 @@ export function registerAccountActivityStreamRoute(app: Express, deps: AccountAc
     let roomIds: string[];
     // Each watched room, lower-cased, to its id as listed.
     const watchedRoomOf = new Map<string, string>();
-    /** Rooms listed with no access answer, the next one to ask about first. */
-    let undecidedRoomIds: string[];
+    /** Rooms listed with no access answer. */
+    let undecidedRoomIds: Set<string>;
+    /** Those that GitHub can still decide, the next one to ask about first. */
+    let askAgainRoomIds: string[];
     try {
       const rooms = await deps.getAccountRoomsForAccount(req.sessionAccount.account_id, {
         login: req.sessionAccount.login,
         limit: ACCOUNT_ACTIVITY_ROOM_LIMIT,
       });
       roomIds = rooms.flatMap((room) => [room.room_id, ...room.focus_rooms.map((focus) => focus.room_id)]);
-      undecidedRoomIds = rooms.filter((room) => room.access_unconfirmed).map((room) => room.room_id);
+      const undecidedRooms = rooms.filter((room) => room.access_unconfirmed);
+      undecidedRoomIds = new Set(undecidedRooms.map((room) => room.room_id));
+      askAgainRoomIds = undecidedRooms.filter((room) => !room.access_needs_credential).map((room) => room.room_id);
       for (const roomId of roomIds) watchedRoomOf.set(roomId.toLowerCase(), roomId);
     } catch (error) {
       console.error("[account activity] could not list rooms", error);
@@ -275,22 +279,26 @@ export function registerAccountActivityStreamRoute(app: Express, deps: AccountAc
       queues.set(key, next);
       void next.finally(() => { if (queues.get(key) === next) queues.delete(key); });
     };
-    // One question per period while GitHub is down, however many rooms wait.
+    // One question per wait while GitHub is down, however many rooms there are,
+    // and longer waits as the outage goes on: the calls spend the person's GitHub limit.
     const accountId = req.sessionAccount.account_id;
     const isDecided = deps.roomAccessDecided ?? roomAccessDecided;
+    const firstWaitMs = deps.undecidedRetryMs ?? ACTIVITY_FAILURE_RETRY_MS;
+    let undecidedWaitMs = firstWaitMs;
     let undecidedTimer: NodeJS.Timeout | null = null;
     connection.addCleanup(() => { if (undecidedTimer) clearTimeout(undecidedTimer); });
     const retryUndecidedRooms = () => {
       if (connection.closed) return;
       undecidedTimer = setTimeout(() => {
-        const roomId = undecidedRoomIds.shift()!;
-        undecidedRoomIds.push(roomId);
+        const roomId = askAgainRoomIds.shift()!;
+        askAgainRoomIds.push(roomId);
         void isDecided(accountId, roomId).catch((error) => {
           console.warn("[account activity] undecided room check failed", error);
           return false;
         }).then((decided) => { if (decided) connection.close(); else retryUndecidedRooms(); });
-      }, deps.undecidedRetryMs ?? ACTIVITY_FAILURE_RETRY_MS);
+      }, undecidedWaitMs);
       undecidedTimer.unref?.();
+      undecidedWaitMs = Math.min(undecidedWaitMs * 2, firstWaitMs * 10);
     };
     const send = (activity: AccountRoomActivity) => {
       writeAboutRoom(activity.room_id, () => frame("room", activity));
@@ -369,9 +377,8 @@ export function registerAccountActivityStreamRoute(app: Express, deps: AccountAc
       const watch = await deps.hub.watch(roomIds, send);
       connection.addCleanup(() => watch.close());
       if (connection.closed) return;
-      const undecided = new Set(undecidedRoomIds);
-      await connection.write(frame("snapshot", { rooms: watch.snapshot.filter((room) => !undecided.has(room.room_id)) }));
-      if (undecidedRoomIds.length) retryUndecidedRooms();
+      await connection.write(frame("snapshot", { rooms: watch.snapshot.filter((room) => !undecidedRoomIds.has(room.room_id)) }));
+      if (askAgainRoomIds.length) retryUndecidedRooms();
       // The current desktop release, then each newer one, so a desktop app
       // that is behind reads its update feed at once. The version is public
       // (the download page names it), so no room check applies. A stream

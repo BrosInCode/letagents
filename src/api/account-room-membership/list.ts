@@ -14,6 +14,7 @@ import {
 } from "../db/schema.js";
 import { visibleMessageCondition } from "../db/messages/visibility.js";
 import { formatMessageId } from "../db/utils.js";
+import { getPushDeliveryAccount } from "../notifications/push-account.js";
 import {
   accountRoomDeleteReason,
   mergeAccountRoomCandidate,
@@ -280,6 +281,8 @@ export async function getAccountRoomsForAccount(
     }
   }
 
+  const needsCredential = undecidedParentIds.size > 0 && !(await getPushDeliveryAccount(accountId))?.provider_access_token;
+
   const focusRoomsByParentId = new Map<string, AccountRoomListEntry["focus_rooms"]>();
   const readableParentIds = [...parentRoomIds].filter((roomId) => !undecidedParentIds.has(roomId));
   if (readableParentIds.length) {
@@ -359,7 +362,10 @@ export async function getAccountRoomsForAccount(
           ...room,
           ...(latestMessagesByRoomId.get(room.room_id) ?? nullLatestRoomMessage()),
         })),
-        ...(undecidedParentIds.has(candidate.project.id) ? { access_unconfirmed: true as const } : {}),
+        ...(undecidedParentIds.has(candidate.project.id) ? {
+          access_unconfirmed: true as const,
+          ...(needsCredential ? { access_needs_credential: true as const } : {}),
+        } : {}),
       };
     });
 }

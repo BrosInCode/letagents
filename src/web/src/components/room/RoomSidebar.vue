@@ -71,7 +71,7 @@ import { useAuth } from '@/composables/useAuth'
 import { apiFetch } from '@/composables/room/api'
 import type { GitRoomInfo } from '@/composables/useRoom'
 
-interface SidebarRoom { room_id: string; display_name: string; pinned?: boolean; archived?: boolean; git_room?: GitRoomInfo | null; focus_rooms: SidebarRoom[]; access_unconfirmed?: boolean }
+interface SidebarRoom { room_id: string; display_name: string; pinned?: boolean; archived?: boolean; git_room?: GitRoomInfo | null; focus_rooms: SidebarRoom[]; access_unconfirmed?: boolean; access_needs_credential?: boolean }
 type Option = SidebarRoom & { parent?: string }
 const props = defineProps<{ open: boolean; compact?: boolean; activeRoomId: string }>()
 const emit = defineEmits<{ close: []; settings: []; activeRoomVisible: [visible: boolean] }>()
@@ -98,12 +98,28 @@ function preview(project: SidebarRoom) {
   if (active && !rows.includes(active)) rows.splice(2, 1, active)
   return rows
 }
-/** While GitHub gives no answer the server lists a repo room without its focus rooms: ask again until it can. */
-const UNCONFIRMED_RETRY_MS = 30_000
+/**
+ * While GitHub gives no answer the server lists a repo room without its focus rooms: ask again until it can.
+ * Every request asks GitHub about each such room, so the waits grow, and a hidden tab waits to be shown.
+ */
+const RETRY_MS = 30_000
+const RETRY_MAX_MS = 300_000
+let retryWait = RETRY_MS
 let retry: ReturnType<typeof setTimeout> | undefined
+let retryWhenShown = false
+function scheduleRetry() {
+  if (!rooms.value.some(room => room.access_unconfirmed && !room.access_needs_credential)) { retryWait = RETRY_MS; return }
+  retry = setTimeout(() => {
+    if (document.hidden) retryWhenShown = true
+    else void loadRooms()
+  }, retryWait)
+  retryWait = Math.min(retryWait * 2, RETRY_MAX_MS)
+}
+function visibilityChanged() { if (!document.hidden && retryWhenShown) void loadRooms() }
 let request: AbortController | null = null
 async function loadRooms() {
   clearTimeout(retry)
+  retryWhenShown = false
   request?.abort()
   const controller = new AbortController()
   request = controller
@@ -114,11 +130,10 @@ async function loadRooms() {
     const result = await apiFetch('/account/rooms?limit=100', { signal: controller.signal }, { reportRoomRefusal: false }) as { rooms: SidebarRoom[] }
     if (controller.signal.aborted) return
     rooms.value = result.rooms.filter(room => !room.archived).map(room => ({ ...room, focus_rooms: room.focus_rooms || [] }))
-    if (rooms.value.some(room => room.access_unconfirmed)) retry = setTimeout(() => { void loadRooms() }, UNCONFIRMED_RETRY_MS)
   } catch { if (!controller.signal.aborted) error.value = 'Could not load rooms.' }
-  finally { if (!controller.signal.aborted) loading.value = false }
+  finally { if (!controller.signal.aborted) { loading.value = false; scheduleRetry() } }
 }
-watch(() => auth.user.value?.id, () => { rooms.value = []; focused.value = false; collapsed.value = {}; expanded.value = {}; void loadRooms() }, { immediate: true })
+watch(() => auth.user.value?.id, () => { retryWait = RETRY_MS; rooms.value = []; focused.value = false; collapsed.value = {}; expanded.value = {}; void loadRooms() }, { immediate: true })
 watch(() => props.activeRoomId, () => { void loadRooms() })
 watch(() => currentProject.value?.room_id, id => { if (id) collapsed.value[id] = false })
 watch(() => Boolean(currentProject.value), visible => emit('activeRoomVisible', visible), { immediate: true })
@@ -174,8 +189,8 @@ function shortcut(event: KeyboardEvent) {
   if (!switcher.value?.open && Array.from(document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"]')).some(el => el !== sidebar.value && el.getClientRects().length)) return
   event.preventDefault(); openSwitcher()
 }
-onMounted(() => window.addEventListener('keydown', shortcut))
-onBeforeUnmount(() => { clearTimeout(retry); request?.abort(); window.removeEventListener('keydown', shortcut); switcher.value?.close() })
+onMounted(() => { window.addEventListener('keydown', shortcut); document.addEventListener('visibilitychange', visibilityChanged) })
+onBeforeUnmount(() => { clearTimeout(retry); document.removeEventListener('visibilitychange', visibilityChanged); request?.abort(); window.removeEventListener('keydown', shortcut); switcher.value?.close() })
 </script>
 
 <style src="./RoomSidebar.css"></style>

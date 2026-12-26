@@ -12,7 +12,7 @@ import type { WorkingPresence } from '../account-activity/hub.js';
 type Auth = 'session' | 'owner_token' | 'agent_session' | null;
 
 /** A real HTTP server with the stream route, a fake account, and rooms it is a member of. */
-async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boolean; undecided?: string[]; accessDecided?: (roomId: string) => boolean; desktopReleases?: import('../releases/desktop-release-watch.js').DesktopReleaseAnnouncer } = {}) {
+async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boolean; undecided?: string[]; needsCredential?: string[]; accessDecided?: (roomId: string) => boolean; desktopReleases?: import('../releases/desktop-release-watch.js').DesktopReleaseAnnouncer } = {}) {
   const working = new Map<string, string[]>();
   const presence = new EventEmitter();
   const messages = new EventEmitter();
@@ -84,7 +84,7 @@ async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boole
     getAccountRoomsForAccount: (async (accountId: string) => {
       listedFor.push(accountId);
       if (options.roomsFail) throw new Error('database unavailable');
-      if (options.undecided) return [...options.undecided.map(room_id => ({ room_id, focus_rooms: [], access_unconfirmed: true })), { room_id: 'invite-room', focus_rooms: [] }];
+      if (options.undecided) return [...options.undecided.map(room_id => ({ room_id, focus_rooms: [], access_unconfirmed: true, ...(options.needsCredential?.includes(room_id) ? { access_needs_credential: true } : {}) })), { room_id: 'invite-room', focus_rooms: [] }];
       return [
         { room_id: 'github.com/org/repo', focus_rooms: [{ room_id: 'focus_1' }] },
         { room_id: 'invite-room', focus_rooms: [] },
@@ -175,6 +175,18 @@ test('a room whose access is undecided is left out of the snapshot, and the stre
     const asks = s.decidedAsks.length;
     await new Promise(resolve => setTimeout(resolve, 80));
     assert.equal(s.decidedAsks.length, asks, 'a closed stream asks nothing more');
+  } finally { await s.close(); }
+});
+
+test('the stream asks less and less often, and never about a room that only needs a credential', async () => {
+  const s = await server({ undecided: ['github.com/org/a', 'github.com/org/b'], needsCredential: ['github.com/org/b'] });
+  try {
+    const response = await fetch(`${s.base}/account/activity/stream`);
+    await new Promise(resolve => setTimeout(resolve, 600));
+    const [snapshot] = await readEvents(response, 1);
+    assert.ok(s.decidedAsks.length >= 2 && s.decidedAsks.length <= 6, `growing waits (${s.decidedAsks.length})`);
+    assert.deepEqual(new Set(s.decidedAsks), new Set(['github.com/org/a']));
+    assert.deepEqual(snapshot!.data.rooms.map((room: any) => room.room_id), ['invite-room'], 'both rooms are left out');
   } finally { await s.close(); }
 });
 

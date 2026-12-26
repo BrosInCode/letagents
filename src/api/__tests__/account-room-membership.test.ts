@@ -50,7 +50,9 @@ let answerGitHub: () => Response = notFound;
 const signIn = (accountId: string) =>
   createSession!(accountId, `session-${accountId}`, new Date(Date.now() + 3_600_000).toISOString(), "test-token");
 const realFetch = globalThis.fetch;
+let githubCalls = 0;
 globalThis.fetch = (async (input: RequestInfo | URL) => {
+  githubCalls += 1;
   const url = new URL(input instanceof Request ? input.url : String(input));
   assert.equal(url.hostname, "api.github.com", `unexpected network call to ${url.hostname}`);
   return answerGitHub();
@@ -557,4 +559,30 @@ test("an undecided repo room shows only its entry; the rest comes back when GitH
   // A former member sees the same entry during the outage, and nothing after it.
   assert.deepEqual(await shown(outages["HTTP 503"]), entryOnly);
   assert.equal(await shown(notFound), null);
+});
+
+test("an account with no GitHub credential gets the bare entry without one GitHub call, and is told what is missing", { skip: requiresDatabase }, async () => {
+  requireTestDeps();
+  const person = await upsertAccount!({ provider: "github", provider_user_id: "acct-no-credential", login: "EmmyMay", display_name: "EmmyMay" });
+  const room = await createProjectWithName!("github.com/acct/no-credential");
+  const unsupported = await createProjectWithName!("gitlab.com/acct/no-credential");
+  for (const { id, display_name } of [room, unsupported]) {
+    await upsertAccountRoomRecent!({ accountId: person.id, roomId: id, displayName: display_name, source: "open_room" });
+  }
+  const marks = async () => {
+    githubCalls = 0;
+    const rooms = await getAccountRoomsForAccount!(person.id, { login: person.login });
+    return rooms.map((entry) => [entry.room_id, entry.access_unconfirmed, entry.access_needs_credential]);
+  };
+  assert.deepEqual(await marks(), [[room.id, true, true]]);
+  assert.equal(githubCalls, 0);
+  // Signed in again: now GitHub decides, and an outage is only an outage.
+  await signIn(person.id);
+  answerGitHub = () => new Response("unavailable", { status: 503 });
+  assert.deepEqual(await marks(), [[room.id, true, undefined]]);
+  assert.ok(githubCalls > 0);
+  answerGitHub = roleConfirmed;
+  const { clearGitHubRepoAccessCacheForRoom } = await import("../github/repo-access.js");
+  clearGitHubRepoAccessCacheForRoom(room.id);
+  assert.deepEqual(await marks(), [[room.id, undefined, undefined]]);
 });

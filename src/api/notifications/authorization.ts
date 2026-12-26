@@ -1,4 +1,5 @@
 import type { Project } from "../db/types.js";
+import { parseGitHubRepoName } from "../github/repo-access.js";
 import { decideRoomRead, type RoomAccessAccount } from "../rooms/access-decision.js";
 
 export interface DesktopPushAuthorizationDeps {
@@ -25,9 +26,12 @@ export async function authorizeDesktopPushNotification(
   ]);
   if (!project || !account) return "deny";
 
+  // Without a GitHub token no answer from GitHub can admit the person to a repo
+  // room, so it is not asked: token-less calls share one small budget per server.
+  const canAskGitHub = account.provider !== "github" || Boolean(account.provider_access_token);
   const access = await (deps.decideRead ?? decideRoomRead)({
     project,
-    principal: { kind: "person", account },
+    principal: canAskGitHub ? { kind: "person", account } : { kind: "account", accountId: account.account_id },
     freshness: (input.freshCollaboratorCheck ?? true) ? "fresh" : "cached",
   });
   if (access.kind === "allow") return "allow";
@@ -37,6 +41,7 @@ export async function authorizeDesktopPushNotification(
   // No account can open a repo room on a host other than github.com, so a
   // missing GitHub credential is not the cause and a retry cannot help.
   if (access.repo?.kind === "unsupported_repo_provider") return "deny";
+  if (!canAskGitHub && !parseGitHubRepoName(access.target.repoRoomName)) return "deny";
   // GitHub gave no answer to the role check (outage, rate limit, expired
   // token), and no recent positive answer stood in: not a refusal, retry.
   if (access.kind === "indeterminate") return "retry";

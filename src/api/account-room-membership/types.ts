@@ -43,6 +43,8 @@ export interface AccountRoomListEntry {
    * about what the room holds.
    */
   access_unconfirmed?: true;
+  /** Set beside it when the account has no GitHub credential: asking again changes nothing until the person signs in. */
+  access_needs_credential?: true;
 }
 
 export interface AccountRoomProject {

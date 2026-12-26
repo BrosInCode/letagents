@@ -14,7 +14,7 @@ const flush = async () => { await new Promise(resolve => setImmediate(resolve));
 const project = (id: string, extra = {}) => ({ room_id: id, display_name: id, focus_rooms: [], ...extra })
 before(async () => {
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { addEventListener() {}, removeEventListener() {} } })
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: { querySelector: () => null, getElementById: () => null, activeElement: null } })
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { querySelector: () => null, getElementById: () => null, activeElement: null, hidden: false, addEventListener() {}, removeEventListener() {} } })
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { platform: 'MacIntel' } })
   Object.defineProperty(globalThis, 'HTMLElement', { configurable: true, value: class {} })
   globalThis.fetch = async (url, options) => {
@@ -134,22 +134,64 @@ test('the compact sidebar does not block its own switcher shortcut, but a visibl
   } finally { ctx.unmount() }
 })
 
-test('a room listed without an access answer is asked for again until its focus rooms are back', async context => {
-  const undecided = project('project', { access_unconfirmed: true })
-  fetchRooms = async () => Response.json({ rooms: [undecided] })
+const undecided = () => Response.json({ rooms: [project('project', { access_unconfirmed: true })] })
+const complete = () => Response.json({ rooms: [project('project', { focus_rooms: [project('child')] })] })
+/** Mounts the sidebar with a hand-moved clock; `wait` moves it and returns how many requests that brought. */
+async function mountPolling(context: any, answer: () => Response) {
+  fetchRooms = async () => answer()
   context.mock.timers.enable({ apis: ['setTimeout'] })
   const ctx = await mount()
+  const wait = async (seconds: number) => {
+    const before = requests.length
+    for (let passed = 0; passed < seconds; passed += 5) { context.mock.timers.tick(5_000); await flush() }
+    return requests.length - before
+  }
+  const show = async (hidden: boolean) => { const before = requests.length; Object.assign(document, { hidden }); ctx.vm.visibilityChanged(); await flush(); return requests.length - before }
+  return { ...ctx, wait, show }
+}
+
+test('a room listed without an access answer is asked for again, less and less often, until its focus rooms are back', async context => {
+  const ctx = await mountPolling(context, undecided)
   try {
-    const first = requests.length
     assert.deepEqual(ctx.vm.rooms.value.map((r: any) => [r.room_id, r.focus_rooms.length]), [['project', 0]])
-    context.mock.timers.tick(29_000); await flush()
-    assert.equal(requests.length, first)
-    context.mock.timers.tick(1_000); await flush()
-    assert.equal(requests.length, first + 1)
-    fetchRooms = async () => Response.json({ rooms: [project('project', { focus_rooms: [project('child')] })] })
-    context.mock.timers.tick(30_000); await flush()
+    assert.deepEqual([await ctx.wait(25), await ctx.wait(5)], [0, 1], 'after 30 s')
+    assert.deepEqual([await ctx.wait(55), await ctx.wait(5)], [0, 1], 'then after 60 s')
+    const hour = await ctx.wait(3_600)
+    assert.ok(hour >= 11 && hour <= 15, `an hour of outage costs few requests (${hour})`)
+    fetchRooms = async () => complete()
+    assert.equal(await ctx.wait(300), 1, 'at most 5 minutes after GitHub is back')
     assert.deepEqual(ctx.vm.rooms.value.map((r: any) => r.focus_rooms.length), [1])
-    context.mock.timers.tick(120_000); await flush()
-    assert.equal(requests.length, first + 2, 'a complete list is not polled')
+    assert.equal(await ctx.wait(1_200), 0, 'a complete list is not polled')
+    fetchRooms = async () => undecided()
+    ctx.props.activeRoomId = 'other'; await flush()
+    assert.equal(await ctx.wait(30), 1, 'the next outage starts at 30 s again')
   } finally { ctx.unmount() }
+})
+
+test('a failed request does not end the asking', async context => {
+  const ctx = await mountPolling(context, undecided)
+  try {
+    fetchRooms = async () => new Response('bad gateway', { status: 502 })
+    assert.equal(await ctx.wait(30), 1)
+    fetchRooms = async () => complete()
+    assert.equal(await ctx.wait(60), 1)
+    assert.deepEqual(ctx.vm.rooms.value.map((r: any) => r.focus_rooms.length), [1])
+    assert.equal(ctx.vm.error.value, '')
+  } finally { ctx.unmount() }
+})
+
+test('a hidden tab asks nothing, and asks once when it is shown after its wait', async context => {
+  const ctx = await mountPolling(context, undecided)
+  try {
+    await ctx.show(true)
+    assert.equal(await ctx.wait(3_600), 0)
+    assert.equal(await ctx.show(false), 1)
+    assert.deepEqual([await ctx.show(true), await ctx.show(false), await ctx.show(true), await ctx.show(false)], [0, 0, 0, 0], 'switching tabs does not ask faster')
+    assert.equal(await ctx.wait(60), 1, 'then the usual waits go on')
+  } finally { Object.assign(document, { hidden: false }); ctx.unmount() }
+})
+
+test('a room that waits for a GitHub credential, not for GitHub, is never polled', async context => {
+  const ctx = await mountPolling(context, () => Response.json({ rooms: [project('project', { access_unconfirmed: true, access_needs_credential: true })] }))
+  try { assert.equal(await ctx.wait(3_600), 0) } finally { ctx.unmount() }
 })
