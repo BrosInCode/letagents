@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { Project, Task } from "../db.js";
-import { createGitHubFocusIsolationResolver } from "../github/focus-isolation.js";
+
+// The resolver's imports need DB_URL at import time, so it is imported after
+// this line. No test here opens a connection; the address is a closed port.
+process.env.DB_URL ??= "postgresql://test:test@127.0.0.1:1/test";
+
+const { createGitHubFocusIsolationResolver } = await import("../github/focus-isolation.js");
 
 function makeTask(id: string, roomId = "parent"): Pick<Task, "id" | "room_id"> {
   return { id, room_id: roomId };
