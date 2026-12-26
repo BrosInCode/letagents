@@ -1,3 +1,4 @@
+import { watch } from "vue";
 import { defaultMcpTargetSelection } from "../../domain/mcp-install";
 import { preserveRoomRepoStatistics } from "../../domain/repo-status";
 import { normalizeRoomIdentifier } from "../../domain/sidebar-rooms";
@@ -19,7 +20,7 @@ interface FullLoadParts {
   barrier: Omit<StreamBarrier, "syncSelectedRoomStream">;
   context: Pick<RootRoomContext, "loadRootRoomContext" | "recoverRootRoomSnapshot" | "selectedRootPath">;
   fullReads: Pick<FullReads, "noteFullReadOnScreen">;
-  lists: Pick<AccountRoomLists, "applyRooms" | "readRooms">;
+  lists: Pick<AccountRoomLists, "account" | "applyRooms" | "readRooms">;
   reads: Pick<SnapshotReads, "withSnapshotTimeout">;
   repairs: Pick<DeliveryRepairs, "acknowledgeStreamGapRepairFromSnapshot" | "pendingRepairTokenFor">;
   store: Pick<SelectedSnapshotStore, "cachedSelectedSnapshots" | "rememberFreshSelectedSnapshot">;
@@ -49,12 +50,30 @@ export function createFullLoad(
   // Loads can overlap: a sign-in starts one while the load of the session before still ends.
   let newestLoad = 0;
 
+  // A sign-in or sign-out can also change the sign-in state while a load runs. That state is
+  // newer than the load's answer. The state that a load writes itself does not count here.
+  let authWrites = 0;
+  let accountChanges = 0;
+  let writtenByLoad = false;
+  let account = lists.account();
+  watch(options.authStatus, () => {
+    const previous = account;
+    account = lists.account();
+    if (writtenByLoad) return;
+    authWrites += 1;
+    if (account !== previous) accountChanges += 1;
+  }, { flush: "sync" });
+
   async function refresh(): Promise<void> {
     if (options.mcpInstallState.value && !options.mcpInstallState.value.completed) {
       return;
     }
 
     const sessionGeneration = options.sessionGeneration.value;
+    const authWritesBefore = authWrites;
+    const accountChangesBefore = accountChanges;
+    /** A load for the account before, or for nobody, ends without a change: a sign-in starts its own load. */
+    const isCurrent = () => sessionIsCurrent(options, sessionGeneration) && accountChanges === accountChangesBefore;
     const load = ++newestLoad;
     options.loading.value = true;
     let rootBarrierToken: number | null = null;
@@ -64,14 +83,14 @@ export function createFullLoad(
       const preloadedRepoStatus = requestedRootRoomIdentifier
         ? null
         : await desktopIpc.repos.getStatus(requestedRootPath);
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
+      if (!isCurrent()) return;
       const barrierRoomIdentifier = requestedRootRoomIdentifier || preloadedRepoStatus?.roomIdentifier || null;
       if (barrierRoomIdentifier) {
         rootBarrierToken = await beginRoomSnapshotBarrier(barrierRoomIdentifier);
       }
       const rootRepairToken = pendingRepairTokenFor(barrierRoomIdentifier);
       const rootStreamToken = rootBarrierToken === null ? null : stream.token;
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
+      if (!isCurrent()) return;
       const [
         nextAppInfo,
         loadedRootRoomContext,
@@ -93,13 +112,13 @@ export function createFullLoad(
         desktopIpc.setup.getMcpInstallState(),
         lists.readRooms(),
       ]), "root room refresh");
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
+      if (!isCurrent()) return;
       const nextRootRoomSnapshot = await recoverRootRoomSnapshot(
         requestedRootRoomIdentifier,
         loadedRootRoomContext.snapshot,
         (nextRooms.rooms ?? []).filter((room) => !room.archived),
       );
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
+      if (!isCurrent()) return;
       const rootReadMatchesBarrier = Boolean(barrierRoomIdentifier)
         && normalizeRoomIdentifier(nextRootRoomSnapshot.roomIdentifier) === normalizeRoomIdentifier(barrierRoomIdentifier);
       await acknowledgeStreamGapRepairFromSnapshot(
@@ -107,7 +126,7 @@ export function createFullLoad(
         nextRootRoomSnapshot,
         rootReadMatchesBarrier ? rootRepairToken : null,
       );
-      if (!sessionIsCurrent(options, sessionGeneration)) return;
+      if (!isCurrent()) return;
       cachedSelectedSnapshots.noteFreshAccess(nextRootRoomSnapshot);
       const recoveredAlias = recoveredRootRoomAlias(requestedRootRoomIdentifier, nextRootRoomSnapshot);
       options.appInfo.value = nextAppInfo;
@@ -129,7 +148,11 @@ export function createFullLoad(
         meta: loadedRootRoomContext.openedRoom?.repoStatus?.branch || null,
       });
       options.diagnostics.value = nextDiagnostics;
-      options.authStatus.value = nextAuthStatus;
+      if (authWrites === authWritesBefore) {
+        writtenByLoad = true;
+        options.authStatus.value = nextAuthStatus;
+        writtenByLoad = false;
+      }
       options.mcpInstallState.value = nextMcpInstallState;
       // After the sign-in state: another account than before starts from empty lists.
       lists.applyRooms(nextRooms);
@@ -148,7 +171,7 @@ export function createFullLoad(
       }
       await selection;
       // The root read above is fresh; when it is the room shown, it may be kept.
-      if (sessionIsCurrent(options, sessionGeneration)) {
+      if (isCurrent()) {
         rememberFreshSelectedSnapshot(nextRootRoomSnapshot, [requestedRootRoomIdentifier]);
         noteFullReadOnScreen(nextRootRoomSnapshot, rootReadMatchesBarrier ? rootStreamToken : null);
       }
