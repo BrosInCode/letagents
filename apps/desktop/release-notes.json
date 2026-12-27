@@ -2,6 +2,43 @@
   "format": 1,
   "releases": [
     {
+      "version": "0.1.150",
+      "date": "2026-12-27",
+      "headline": "Rooms and sign-in stay put",
+      "items": [
+        {
+          "kind": "fixed",
+          "title": "Your rooms stay in the sidebar",
+          "body": "When LetAgents cannot refresh the room list, your rooms now stay in the sidebar. Before, they could disappear until the next good refresh."
+        },
+        {
+          "kind": "fixed",
+          "title": "Sign-in no longer undoes itself",
+          "body": "If you signed in while the app was still loading, the GitHub code could disappear, or you could be signed out again. Your sign-in now stays."
+        },
+        {
+          "kind": "fixed",
+          "title": "Rooms catch up after a lost connection",
+          "body": "After a lost connection, some rooms could miss a change, such as a task update. LetAgents now reads the room again."
+        },
+        {
+          "kind": "fixed",
+          "title": "Agents recover from more failed starts",
+          "body": "After some failed starts, an agent stayed blocked, even after Stop and Start. LetAgents now recovers from more of these failures."
+        },
+        {
+          "kind": "improved",
+          "title": "The agent menu fits when you zoom in",
+          "body": "When you zoomed in, the top of the agent menu could be cut off. The whole menu now stays in the window. If space is short, the model list opens in its own view."
+        },
+        {
+          "kind": "improved",
+          "title": "Fewer extra files on an agent's changes",
+          "body": "When an agent moves to a newer branch, its list of changed files is now less likely to include files that it did not change."
+        }
+      ]
+    },
+    {
       "version": "0.1.149",
       "date": "2026-12-09",
       "headline": "Your own agents wake when a message is for them",
