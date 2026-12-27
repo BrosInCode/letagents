@@ -25,6 +25,15 @@ const domainDeclarations = {
     "getOwnerTokenAccountByTokenHash:export",
     "deleteOwnerTokenById:export",
   ],
+  "bearer-accounts": [
+    "BearerAccount:export",
+    "ownerAccounts:private",
+    "sessionAccounts:private",
+    "wanted:private",
+    "accountsByTokenHash:private",
+    "profile:private",
+    "getAccountByBearerToken:export",
+  ],
   "agent-identities": [
     "registerAgentIdentity:export",
     "getAgentIdentityByCanonicalKey:export",

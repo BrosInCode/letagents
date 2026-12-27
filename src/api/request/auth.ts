@@ -2,6 +2,7 @@ import type { Request } from "express";
 import { parseBearerAuthorization } from "./bearer-authorization.js";
 
 import { inProcessPrincipal } from "../remote-mcp/in-process-dispatch.js";
+import { getAccountByBearerToken } from "../db/auth/bearer-accounts.js";
 import { getOwnerTokenAccountByTokenHash } from "../db/auth/owner-tokens.js";
 import { AGENT_SESSION_BEARER_TOKEN_PREFIX } from "../db/auth/room-agent-sessions.js";
 import { SUPERVISOR_GRANT_TOKEN_PREFIX } from "../db/auth/supervisor-grants.js";
@@ -11,7 +12,6 @@ import { grantSecretOf, looksLikeMcpAccessToken, safeEqual, sha256Hex } from "..
 import { getLiveApiPageTokenAccount } from "../db/api-page-tokens.js";
 import { isApiV1RequestPath, isWellFormedPageGrantToken, looksLikePageGrantToken, requestPathname } from "../v1/page-grant-token.js";
 import {
-  getOwnerTokenAccountByToken,
   getRoomAgentSessionBearerByToken,
   getSessionAccountByToken,
   getSupervisorHostGrantByToken,
@@ -63,26 +63,14 @@ export async function resolveRequestAuth(req: Request): Promise<ResolvedRequestA
   }
 
   // Each lookup answers a principal, a refusal, or null (not this kind).
-  const resolveOwnerToken = async (): Promise<ResolvedRequestAuth | null> => {
-    const ownerTokenAccount = await getOwnerTokenAccountByToken(providerToken);
-    if (ownerTokenAccount) {
-      return {
-        account: ownerTokenAccount,
-        authKind: "owner_token",
-      };
+  // Owner tokens and app sessions share one statement.
+  const resolveAccountToken = async (): Promise<ResolvedRequestAuth | null> => {
+    const found = await getAccountByBearerToken(providerToken);
+    if (!found) return null;
+    if (found.kind === "session" && cookieSessionAccount && cookieSessionAccount.id !== found.account.id) {
+      return { account: null, authKind: null };
     }
-    return null;
-  };
-
-  const resolveAppSession = async (): Promise<ResolvedRequestAuth | null> => {
-    const appSession = await getSessionAccountByToken(providerToken);
-    if (appSession) {
-      if (cookieSessionAccount && cookieSessionAccount.id !== appSession.id) {
-        return { account: null, authKind: null };
-      }
-      return { account: appSession, authKind: "session" };
-    }
-    return null;
+    return { account: found.account, authKind: found.kind };
   };
 
   const resolveSupervisorGrant = async (): Promise<ResolvedRequestAuth | null> => {
@@ -132,10 +120,10 @@ export async function resolveRequestAuth(req: Request): Promise<ResolvedRequestA
 
   // Workers and supervisors send most requests, and their tokens carry a
   // prefix that owner and session tokens (hex) never have. Ask the table the
-  // prefix names first, so a hit costs one lookup instead of four. On a miss
+  // prefix names first, so a hit costs one lookup instead of three. On a miss
   // the other tables still follow in their usual order, so every token gets
   // the same answer as when the order was fixed.
-  const lookups = [resolveOwnerToken, resolveAppSession, resolveSupervisorGrant, resolveWorkerBearer];
+  const lookups = [resolveAccountToken, resolveSupervisorGrant, resolveWorkerBearer];
   const first = providerToken.startsWith(AGENT_SESSION_BEARER_TOKEN_PREFIX)
     ? resolveWorkerBearer
     : providerToken.startsWith(SUPERVISOR_GRANT_TOKEN_PREFIX)

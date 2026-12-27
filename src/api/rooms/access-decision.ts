@@ -22,6 +22,7 @@
  */
 import type { GitRoomBinding, OwnerTokenAccount, Project, SessionAccount } from "../db.js";
 import { assignProjectAdmin, getGitRoomBindingForRoom, isProjectAdmin } from "../db.js";
+import type { RoomAccessFacts } from "../db/room-access-read.js";
 import { getRoomMemberRole, memberRoomIdsForAccount } from "../db/room-members.js";
 import {
   GitHubAccessUnavailableError,
@@ -121,6 +122,8 @@ export interface RoomAccessInput {
   freshness?: RoomAccessFreshness;
   /** A classification the caller already made, so the room is not classified twice. */
   target?: RoomAccessTarget;
+  /** Bindings and member role this request already read with the room, for this account. */
+  facts?: RoomAccessFacts;
 }
 
 export function getProjectAccessRoomId(project: Project): string {
@@ -292,10 +295,13 @@ async function decide(
     };
   }
 
-  const target = input.target ?? await classifyRoomAccess(project, deps);
   const accountId = principal.kind === "person" ? principal.account.account_id : principal.accountId;
+  const facts = input.facts?.accountId === accountId && input.facts.accessRoomId === accessRoomId ? input.facts : undefined;
+  const target = input.target ?? await classifyRoomAccess(project, facts
+    ? { getGitRoomBindingForRoom: async (roomId) => facts.bindings.get(roomId) ?? null }
+    : deps);
   if (target.kind === "membership") {
-    const memberRole = await getRoomMemberRole(target.accessRoomId, accountId);
+    const memberRole = facts ? facts.memberRole : await getRoomMemberRole(target.accessRoomId, accountId);
     return {
       decision: memberRole
         ? { kind: "allow", target, repo: null }

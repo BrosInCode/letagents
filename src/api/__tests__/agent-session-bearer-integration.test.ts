@@ -296,7 +296,7 @@ async function tablesRead<T>(run: () => Promise<T>): Promise<{ result: T; tables
   pool!.query = function (this: unknown, ...args: unknown[]) {
     const first = args[0] as string | { text?: string };
     const text = typeof first === "string" ? first : first?.text ?? "";
-    tables.push(/ from "([a-z_]+)"/i.exec(text)?.[1] ?? text);
+    tables.push(/ (?:from|join) "([a-z_]+)"/i.exec(text)?.[1] ?? text);
     return (original as (...rest: unknown[]) => unknown).apply(this, args);
   } as typeof original;
   try {
@@ -335,12 +335,13 @@ test("each credential kind resolves to its principal, and a prefixed token reads
   const owner = await tablesRead(() => resolveRequestAuth(bearerRequest(ownerToken)));
   assert.equal(owner.result.authKind, "owner_token");
   assert.equal(owner.result.account?.account_id, "acct_bearer_test");
+  // Owner tokens and app sessions are read in one statement; owner_tokens comes first in it.
   assert.deepEqual(owner.tables, ["owner_tokens"]);
 
   const appSession = await tablesRead(() => resolveRequestAuth(bearerRequest(sessionToken)));
   assert.equal(appSession.result.authKind, "session");
   assert.equal(appSession.result.account?.account_id, "acct_bearer_test");
-  assert.deepEqual(appSession.tables, ["owner_tokens", "auth_sessions"]);
+  assert.deepEqual(appSession.tables, ["owner_tokens"]);
 
   const host = await tablesRead(() => resolveRequestAuth(bearerRequest(grant.token)));
   assert.equal(host.result.authKind, "supervisor_grant");
@@ -372,20 +373,20 @@ test("an unknown, revoked or expired prefixed token is refused after every crede
   for (const token of [`lasb_${"Z".repeat(43)}`, `lashg_${"Z".repeat(43)}`]) {
     const unknown = await tablesRead(() => resolveRequestAuth(bearerRequest(token)));
     assert.deepEqual(unknown.result, refused);
-    assert.equal(unknown.tables.length, 4, token);
-    assert.deepEqual([...unknown.tables].sort(), ["auth_sessions", "owner_tokens", "room_agent_session_bearers", "supervisor_host_grants"]);
+    assert.equal(unknown.tables.length, 3, token);
+    assert.deepEqual([...unknown.tables].sort(), ["owner_tokens", "room_agent_session_bearers", "supervisor_host_grants"]);
   }
 
   await revokeSupervisorHostGrant!({ grant_id: grant.grant.grant_id, owner_account_id: "acct_bearer_test" });
   const revokedGrant = await tablesRead(() => resolveRequestAuth(bearerRequest(grant.token)));
   assert.deepEqual(revokedGrant.result, refused);
-  assert.deepEqual(revokedGrant.tables, ["supervisor_host_grants", "owner_tokens", "auth_sessions", "room_agent_session_bearers"]);
+  assert.deepEqual(revokedGrant.tables, ["supervisor_host_grants", "owner_tokens", "room_agent_session_bearers"]);
 
   await db!.update(room_agent_session_bearers!).set({ expires_at: new Date(Date.now() - 1000).toISOString() })
     .where(eq(room_agent_session_bearers!.session_id, session.session_id));
   const expiredBearer = await tablesRead(() => resolveRequestAuth(bearerRequest(session.worker_bearer!)));
   assert.deepEqual(expiredBearer.result, refused);
-  assert.deepEqual(expiredBearer.tables, ["room_agent_session_bearers", "owner_tokens", "auth_sessions", "supervisor_host_grants"]);
+  assert.deepEqual(expiredBearer.tables, ["room_agent_session_bearers", "owner_tokens", "supervisor_host_grants"]);
 
   // The prefix decides only the order: a prefixed string stored in another
   // credential table still resolves there.
@@ -400,7 +401,7 @@ test("an unknown, revoked or expired prefixed token is refused after every crede
   try {
     const flagOff = await tablesRead(() => resolveRequestAuth(bearerRequest(`lasb_${"X".repeat(43)}`)));
     assert.deepEqual(flagOff.result, refused);
-    assert.deepEqual(flagOff.tables, ["owner_tokens", "auth_sessions", "supervisor_host_grants"]);
+    assert.deepEqual(flagOff.tables, ["owner_tokens", "supervisor_host_grants"]);
   } finally {
     process.env.LETAGENTS_AGENT_SESSION_BEARER_ENABLED = "true";
   }
