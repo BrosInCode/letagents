@@ -212,17 +212,19 @@ test("a check that asks for a fresh answer does not use the facts", options, asy
 
 test("the token read uses only the token hash, however many tokens the account has", options, async () => {
   const heavy = await person("heavy");
+  // This run's own prefix: a second run on the same database finds the first run's accounts too.
+  const light = unique("light");
   await query(`INSERT INTO accounts (id, provider, provider_user_id, login, created_at, updated_at)
-    SELECT $1 || g, 'github', $1 || g, $1 || g, now(), now() FROM generate_series(1, 1000) g`, [unique("light")]);
+    SELECT $1 || g, 'github', $1 || g, $1 || g, now(), now() FROM generate_series(1, 1000) g`, [light]);
   await query(`INSERT INTO owner_tokens (token_id, account_id, github_user_id, token_hash, created_at, updated_at)
     SELECT $2 || g, $1, '1', $2 || g, now(), now() FROM generate_series(1, 5000) g`, [heavy.id, unique("heavy-owner")]);
   await query(`INSERT INTO auth_sessions (id, account_id, token_hash, expires_at, created_at)
     SELECT $2 || g, $1, $2 || g, now() + interval '1 day', now() FROM generate_series(1, 5000) g`, [heavy.id, unique("heavy-session")]);
   // Without this the average account looks heavy too, and the bad plan stays hidden.
   await query(`INSERT INTO owner_tokens (token_id, account_id, github_user_id, token_hash, created_at, updated_at)
-    SELECT 'l' || id, id, '1', 'l' || id, now(), now() FROM accounts WHERE id LIKE 'light-%'`, []);
+    SELECT 'l' || id, id, '1', 'l' || id, now(), now() FROM accounts WHERE starts_with(id, $1)`, [light]);
   await query(`INSERT INTO auth_sessions (id, account_id, token_hash, expires_at, created_at)
-    SELECT 'l' || id, id, 'l' || id, now() + interval '1 day', now() FROM accounts WHERE id LIKE 'light-%'`, []);
+    SELECT 'l' || id, id, 'l' || id, now() + interval '1 day', now() FROM accounts WHERE starts_with(id, $1)`, [light]);
   const [owner, session] = [unique("heavy-owner-token"), unique("heavy-session-token")];
   await db!.createOwnerToken({ accountId: heavy.id, githubUserId: "1", token: owner });
   await db!.createSession(heavy.id, session, later());
