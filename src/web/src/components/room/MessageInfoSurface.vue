@@ -150,6 +150,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useChatDialog } from './chat-message/useChatDialog'
+import { roomPath } from '../../composables/room/api'
 import {
   invalidationCoversMessage,
   lastMessageInfoInvalidation,
@@ -276,7 +277,8 @@ async function fetchInfo() {
   if (!infoData.value) loading.value = true
   error.value = null
   try {
-    const res = await fetch(`/api/rooms/${encodeURIComponent(props.roomId)}/messages/${encodeURIComponent(props.messageId)}/info`)
+    // The room routes have no /api prefix: with one, this read answered 404 and the card never loaded.
+    const res = await fetch(`${roomPath(props.roomId)}/messages/${encodeURIComponent(props.messageId)}/info`, { credentials: 'same-origin' })
     if (!res.ok) {
       throw new Error('Failed to load message info')
     }

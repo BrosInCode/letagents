@@ -1,3 +1,5 @@
+import { roomPath } from '../../composables/room/api'
+
 export interface ReadRangePayload {
   scope_kind: 'timeline' | 'thread'
   thread_root_id?: string
@@ -108,7 +110,8 @@ export function createReadEvidenceReporter(options: {
     const queue = [...loadReadOutbox(storage, roomIdentifier), ...fresh]
     if (queue.length === 0) return
     try {
-      const res = await fetchFn(`/api/rooms/${encodeURIComponent(roomIdentifier)}/messages/read`, {
+      // The room routes have no /api prefix: with one, this write answered 404 and no read was recorded.
+      const res = await fetchFn(`${roomPath(roomIdentifier)}/messages/read`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ranges: queue }),
