@@ -1,5 +1,5 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { unionAll } from "drizzle-orm/pg-core";
+import { eq, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 
 import { db } from "../client.js";
 import { accounts, auth_sessions, owner_tokens } from "../schema.js";
@@ -11,7 +11,15 @@ export type BearerAccount =
   | { kind: "owner_token"; account: OwnerTokenAccount }
   | { kind: "session"; account: SessionAccount };
 
-const tokenHashParam = sql.placeholder("tokenHash");
+const ownerAccounts = alias(accounts, "owner_accounts");
+const sessionAccounts = alias(accounts, "session_accounts");
+// One row with the wanted hash, so each token table is joined by its unique
+// token_hash only. A join by account_id would let PostgreSQL read every token
+// of an account that has thousands.
+const wanted = db
+  .select({ wanted_hash: sql<string>`${sql.placeholder("tokenHash")}::text`.as("wanted_hash") })
+  .from(sql`(SELECT 1) AS one`)
+  .as("wanted");
 
 // Every request with an owner token or app session bearer runs this, so
 // Drizzle builds the SQL text once. The empty name keeps it an unnamed
@@ -19,38 +27,33 @@ const tokenHashParam = sql.placeholder("tokenHash");
 const accountsByTokenHash = db
   .select({
     ownerToken: owner_tokens,
+    ownerAccount: ownerAccounts,
     session: auth_sessions,
-    account: {
-      provider: accounts.provider,
-      provider_user_id: accounts.provider_user_id,
-      login: accounts.login,
-      display_name: accounts.display_name,
-      avatar_url: accounts.avatar_url,
-    },
+    sessionAccount: sessionAccounts,
   })
-  .from(accounts)
-  .leftJoin(owner_tokens, and(eq(owner_tokens.account_id, accounts.id), eq(owner_tokens.token_hash, tokenHashParam)))
-  .leftJoin(auth_sessions, and(eq(auth_sessions.account_id, accounts.id), eq(auth_sessions.token_hash, tokenHashParam)))
-  .where(inArray(accounts.id, unionAll(
-    db.select({ account_id: owner_tokens.account_id }).from(owner_tokens).where(eq(owner_tokens.token_hash, tokenHashParam)),
-    db.select({ account_id: auth_sessions.account_id }).from(auth_sessions).where(eq(auth_sessions.token_hash, tokenHashParam)),
-  )))
+  .from(wanted)
+  .leftJoin(owner_tokens, eq(owner_tokens.token_hash, wanted.wanted_hash))
+  .leftJoin(ownerAccounts, eq(ownerAccounts.id, owner_tokens.account_id))
+  .leftJoin(auth_sessions, eq(auth_sessions.token_hash, wanted.wanted_hash))
+  .leftJoin(sessionAccounts, eq(sessionAccounts.id, auth_sessions.account_id))
   .prepare("");
+
+const profile = ({ provider, provider_user_id, login, display_name, avatar_url }: typeof accounts.$inferSelect) =>
+  ({ provider, provider_user_id, login, display_name, avatar_url });
 
 /**
  * getOwnerTokenAccountByToken, then getSessionAccountByToken, in one
  * statement. An owner token wins; an expired session is deleted and refused.
  */
 export async function getAccountByBearerToken(token: string): Promise<BearerAccount | null> {
-  const rows = await accountsByTokenHash.execute({ tokenHash: hashToken(token) });
-
-  for (const { ownerToken, account } of rows) {
-    if (ownerToken) return { kind: "owner_token", account: { ...ownerToken, ...account } };
+  const [row] = await accountsByTokenHash.execute({ tokenHash: hashToken(token) });
+  if (row?.ownerToken && row.ownerAccount) {
+    return { kind: "owner_token", account: { ...row.ownerToken, ...profile(row.ownerAccount) } };
   }
-  for (const { session, account } of rows) {
-    if (!session) continue;
-    if (new Date(session.expires_at).getTime() > Date.now()) return { kind: "session", account: { ...session, ...account } };
+  if (!row?.session || !row.sessionAccount) return null;
+  if (new Date(row.session.expires_at).getTime() <= Date.now()) {
     await deleteSessionByToken(token);
+    return null;
   }
-  return null;
+  return { kind: "session", account: { ...row.session, ...profile(row.sessionAccount) } };
 }

@@ -27,8 +27,11 @@ const domainDeclarations = {
   ],
   "bearer-accounts": [
     "BearerAccount:export",
-    "tokenHashParam:private",
+    "ownerAccounts:private",
+    "sessionAccounts:private",
+    "wanted:private",
     "accountsByTokenHash:private",
+    "profile:private",
     "getAccountByBearerToken:export",
   ],
   "agent-identities": [

@@ -18,6 +18,7 @@ const bearer = url ? await import("../db/auth/bearer-accounts.js") : null;
 const access = url ? await import("../rooms/access.js") : null;
 const decision = url ? await import("../rooms/access-decision.js") : null;
 const resolution = url ? await import("../rooms/resolution.js") : null;
+const heldFacts = url ? await import("../rooms/request-access-facts.js") : null;
 const requestAuth = url ? await import("../request/auth.js") : null;
 const options = { skip: !url ? "Set TEST_DB_URL for PostgreSQL integration tests." : false };
 
@@ -178,6 +179,72 @@ test("facts serve only the account and room they were read for", options, async 
   const moved = exchange({ ...insider, account_id: insider.id });
   await resolution!.resolveRoomRequestOrReply(room.id, moved.response);
   assert.equal(await access!.requireGitRoomParticipant(moved.req, moved.response, other), false);
+});
+
+test("facts of one focus room never serve its sibling, which may have its own repository", options, async () => {
+  const account = await person("sibling");
+  const parent = await db!.createProjectWithName(unique("access-siblings"));
+  await addMember(parent.id, account.id);
+  const [plain, bound] = [await addFocusRoom(parent.id), await addFocusRoom(parent.id)];
+  await bind(bound, "github.com", "sibling");
+  const found = (await reads!.getRoomWithAccessFactsByExactId(plain, account.id))!;
+  const sibling = (await roomsDb!.getRoomWithTombstoneByExactId(bound))!.project;
+
+  const held = () => {
+    const req = {};
+    heldFacts!.rememberRoomAccessFacts(req, found.project, found.access);
+    return req;
+  };
+  assert.equal(heldFacts!.takeRoomAccessFacts(held(), sibling, account.id), undefined);
+  assert.equal(heldFacts!.takeRoomAccessFacts(held(), found.project, "someone-else"), undefined);
+  assert.equal(heldFacts!.takeRoomAccessFacts(held(), found.project, account.id), found.access);
+});
+
+test("a check that asks for a fresh answer does not use the facts", options, async () => {
+  const account = await person("fresh");
+  const room = await db!.createProjectWithName(unique("access-fresh"));
+  await addMember(room.id, account.id);
+  const { req, response } = exchange({ ...account, account_id: account.id });
+  const { project } = await resolution!.resolveRoomRequestOrReply(room.id, response);
+  await query("DELETE FROM room_members WHERE room_id = $1 AND account_id = $2", [room.id, account.id]);
+  assert.equal(await access!.requireGitRoomParticipant(req, response, project!, { freshCollaboratorCheck: true }), false);
+});
+
+test("the token read uses only the token hash, however many tokens the account has", options, async () => {
+  const heavy = await person("heavy");
+  await query(`INSERT INTO accounts (id, provider, provider_user_id, login, created_at, updated_at)
+    SELECT $1 || g, 'github', $1 || g, $1 || g, now(), now() FROM generate_series(1, 1000) g`, [unique("light")]);
+  await query(`INSERT INTO owner_tokens (token_id, account_id, github_user_id, token_hash, created_at, updated_at)
+    SELECT $2 || g, $1, '1', $2 || g, now(), now() FROM generate_series(1, 5000) g`, [heavy.id, unique("heavy-owner")]);
+  await query(`INSERT INTO auth_sessions (id, account_id, token_hash, expires_at, created_at)
+    SELECT $2 || g, $1, $2 || g, now() + interval '1 day', now() FROM generate_series(1, 5000) g`, [heavy.id, unique("heavy-session")]);
+  // Without this the average account looks heavy too, and the bad plan stays hidden.
+  await query(`INSERT INTO owner_tokens (token_id, account_id, github_user_id, token_hash, created_at, updated_at)
+    SELECT 'l' || id, id, '1', 'l' || id, now(), now() FROM accounts WHERE id LIKE 'light-%'`, []);
+  await query(`INSERT INTO auth_sessions (id, account_id, token_hash, expires_at, created_at)
+    SELECT 'l' || id, id, 'l' || id, now() + interval '1 day', now() FROM accounts WHERE id LIKE 'light-%'`, []);
+  const [owner, session] = [unique("heavy-owner-token"), unique("heavy-session-token")];
+  await db!.createOwnerToken({ accountId: heavy.id, githubUserId: "1", token: owner });
+  await db!.createSession(heavy.id, session, later());
+  for (const table of ["accounts", "owner_tokens", "auth_sessions"]) await query(`ANALYZE ${table}`, []);
+
+  for (const token of [owner, session]) {
+    const pool = client!.pool;
+    const original = pool.query;
+    let sent: { text: string; values: unknown[] } | undefined;
+    pool.query = function (this: unknown, ...args: unknown[]) {
+      sent = { text: (args[0] as { text: string }).text, values: args[1] as unknown[] };
+      return (original as (...rest: unknown[]) => unknown).apply(this, args);
+    } as typeof original;
+    try {
+      assert.equal((await bearer!.getAccountByBearerToken(token))?.account.account_id, heavy.id);
+    } finally {
+      pool.query = original;
+    }
+    const plan = (await query(`EXPLAIN ${sent!.text}`, sent!.values)).rows.map((row) => row["QUERY PLAN"]).join("\n");
+    assert.match(plan, /token_hash/);
+    assert.doesNotMatch(plan, /account_id_idx|Seq Scan on (owner_tokens|auth_sessions)/, plan);
+  }
 });
 
 test("one statement finds an owner token or an app session, with the answers of the separate reads", options, async () => {
