@@ -18,7 +18,7 @@ import {
   canUseBundledDesktopReleaseFallback,
 } from "./desktop-release-high-water.js";
 
-const CURRENT_RELEASE_URL = `${MAC_DESKTOP_PUBLIC_BASE_URL}/desktop/current.json`;
+export const CURRENT_RELEASE_URL = `${MAC_DESKTOP_PUBLIC_BASE_URL}/desktop/current.json`;
 const CURRENT_RELEASE_CACHE_MS = 45_000;
 const CURRENT_RELEASE_FAILURE_CACHE_MS = 10_000;
 const CURRENT_RELEASE_MAX_BYTES = 64 * 1024;

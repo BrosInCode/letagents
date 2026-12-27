@@ -10,6 +10,7 @@ import {
   type AgentInspectorConfigurationResource,
 } from "../../../../domain/agent-inspector-settings";
 import { desktopIpc } from "../../../../ipc/index.js";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 interface ConfigurationApplyProjection {
   entryId: string;
@@ -157,7 +158,7 @@ export function useAgentInspectorConfigurationApply<Operation extends Configurat
         entryId: operation.entryId,
         kind: "apply_settings",
         status: "error",
-        message: error instanceof Error ? error.message : "Could not apply your saved settings.",
+        message: safeUserVisibleErrorDetail(error, "Could not apply your saved settings."),
       };
     }
   }

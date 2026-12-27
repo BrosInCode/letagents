@@ -293,6 +293,72 @@ test("during a GitHub outage a rule runs for an owner with a stored admin row, a
   await assert.rejects(outage(new Set(["acct_1"]))(repoRoom, "acct_1", { outage: "throw" }), GitHubAccessUnavailableError);
 });
 
+/** Answers every GitHub request with `answer(request number)` while `run` works. */
+async function withGitHubAnswers<T>(answer: (request: number) => Response, run: () => Promise<T>): Promise<T> {
+  const realFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    assert.equal(new URL(input instanceof Request ? input.url : String(input)).hostname, "api.github.com");
+    return answer(++requests);
+  }) as typeof fetch;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+const githubDropped = (): never => {
+  throw new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+};
+const githubRepo = (body: Record<string, unknown>) => Response.json({ owner: { login: "acme" }, ...body });
+
+test("when GitHub cannot be reached no rule runs, even with a stored admin row; a 503 keeps the stored row's answer", async () => {
+  const { isRoomAdminAccount } = await import("../connectors/rules/engine.js");
+  const runsWhen = async (name: string, answer: (request: number) => Response) => {
+    const repoRoom = `github.com/acme/rules-${name}-${Date.now()}`;
+    const harness = engineHarness([loadedRule], {
+      ownerIsRoomAdmin: ((roomId: string, accountId: string) => isRoomAdminAccount(roomId, accountId, {
+        getProject: async (id) => ({ id, parent_room_id: null }) as never,
+        isProjectAdmin: async () => true,
+        getAccount: async (id) => ({ account_id: id, provider: "github", login: id, provider_access_token: "token" }),
+        access: { getGitRoomBindingForRoom: async () => null } as never,
+      })) as never,
+    });
+    const input = { ...keyedInput, task: { ...keyedInput.task, room_id: repoRoom } };
+    const { runs } = await withGitHubAnswers(answer, () => harness.engine.runForRepoEvent(input));
+    await harness.settle();
+    return { runs: runs.length, writes: harness.reserved.length > 0 };
+  };
+  const ran = { runs: 1, writes: true };
+  const none = { runs: 0, writes: false };
+  const unavailable = () => Response.json({ message: "unavailable" }, { status: 503 });
+  assert.deepEqual(await runsWhen("503", unavailable), ran, "HTTP 503");
+  assert.deepEqual(await runsWhen("offline", githubDropped), none, "the first request drops");
+  assert.deepEqual(await runsWhen("timeout", () => { throw new DOMException("timed out", "TimeoutError"); }), none, "the first request times out");
+  // GitHub says the repository is private, then the role request gets no response.
+  const privateThen = (rest: () => Response) => (request: number) => request === 1 ? githubRepo({ private: true }) : rest();
+  assert.deepEqual(await runsWhen("role-503", privateThen(unavailable)), ran, "HTTP 503 at the role request");
+  assert.deepEqual(await runsWhen("role-dropped", privateThen(githubDropped)), none, "the role request drops");
+});
+
+test("an old admin row does not cancel someone else's job when GitHub drops between the two access checks", async () => {
+  // The v1 cancel asks twice: may the caller read the room, then is the caller an admin of it. Both use the
+  // cached "yes", so the second one asks GitHub only when a webhook cleared that "yes" in between.
+  const { decideRoomAdmin, decideRoomRead, resolveRepoRoomAccessDecision } = await import("../rooms/access-decision.js");
+  const { clearGitHubRepoAccessCacheForRoom, GitHubAccessUnavailableError } = await import("../github/repo-access.js");
+  const deps = { getGitRoomBindingForRoom: async () => null, resolveRepoRoomAccessDecision, isProjectAdmin: async () => true };
+  const roomId = `github.com/acme/cancel-${Date.now()}`;
+  const input = {
+    project: { id: roomId, parent_room_id: null } as never,
+    principal: { kind: "person", account: { account_id: "acct_1", provider: "github", login: "dev", provider_access_token: "token" } } as const,
+  };
+  const confirmed = await withGitHubAnswers(() => githubRepo({ private: false, permissions: { triage: true } }), () => decideRoomRead(input, deps));
+  assert.equal(confirmed.kind, "allow");
+  clearGitHubRepoAccessCacheForRoom(roomId);
+  await withGitHubAnswers(githubDropped, () =>
+    assert.rejects(decideRoomAdmin({ ...input, outage: "stored_row" }, deps), GitHubAccessUnavailableError));
+});
+
 test("a retryable failure waits; once the sweep settles it the next action runs", async () => {
   const harness = engineHarness([loadedRule], { outcomes: { 0: ["failed"] } });
   await harness.engine.runForRepoEvent(keyedInput);

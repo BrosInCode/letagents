@@ -7,6 +7,7 @@ import {
   applySidebarRoomOrder,
   isSidebarRoomReorderEnabled,
   orderedSidebarChildRooms,
+  promoteSidebarChildRoom,
   promoteSidebarProject,
   replaceSidebarProjectId,
   readStoredSidebarRoomOrder,
@@ -168,6 +169,46 @@ describe("sidebar room order", () => {
       targetProjectId: "pinned-a",
       placement: "before",
     }), null);
+  });
+
+  it("puts a focus room made from the sidebar first under its main room, before the list holds it", () => {
+    const projects = applySidebarRoomOrder([
+      project("repo", { branches: ["branch-a"], focuses: ["focus-a", "focus-b"] }),
+      project("other", { focuses: ["focus-x"] }),
+    ], {
+      pinnedParentIds: [],
+      roomParentIds: [],
+      childIdsByProject: { repo: ["focus-b", "branch-a"], other: ["focus-x"] },
+    });
+    const order: SidebarRoomOrder = {
+      pinnedParentIds: [],
+      roomParentIds: ["repo", "other"],
+      childIdsByProject: { repo: ["focus-b", "branch-a"], other: ["focus-x"] },
+    };
+
+    const next = promoteSidebarChildRoom(projects, order, "repo", ["room:focus:focus_9", "room:focus:focus_9", ""]);
+    assert.deepEqual(next?.childIdsByProject, {
+      repo: ["room:focus:focus_9", "focus-b", "branch-a", "focus-a"],
+      other: ["focus-x"],
+    });
+    assert.deepEqual(next?.roomParentIds, ["repo", "other"], "the main rooms keep their order");
+
+    // Once the room list holds it, it is the first child row.
+    const listed = applySidebarRoomOrder([
+      project("repo", { branches: ["branch-a"], focuses: ["focus-a", "focus-b", "room:focus:focus_9"] }),
+    ], next!);
+    assert.deepEqual(orderedSidebarChildRooms(listed[0]).map((entry) => entry.id), [
+      "room:focus:focus_9", "focus-b", "branch-a", "focus-a",
+    ]);
+    // A preview of three still shows it.
+    assert.equal(previewSidebarProjectRooms({
+      rooms: orderedSidebarChildRooms(listed[0]),
+      activeEntryId: "none",
+      expanded: false,
+    })[0]?.id, "room:focus:focus_9");
+
+    assert.equal(promoteSidebarChildRoom(projects, order, "missing", ["room:focus:focus_9"]), null);
+    assert.equal(promoteSidebarChildRoom(projects, order, "repo", []), null);
   });
 
   it("reorders subrooms inside one parent and rejects cross-parent moves", () => {

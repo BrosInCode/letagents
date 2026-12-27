@@ -49,6 +49,7 @@ function settingsOptions(activeEntry: RoomEntry, refresh: () => Promise<void>) {
     settingsEntry,
     openRoomSnapshot: () => undefined,
     refresh,
+    forgetRoom: () => undefined,
     refreshAccountRooms: refresh,
   };
 }

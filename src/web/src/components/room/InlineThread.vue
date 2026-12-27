@@ -27,6 +27,7 @@ import type { RoomMessage, RoomReasoningSession, StalePromptTaskState } from '@/
 import { apiFetch, roomPath } from '@/composables/room/api'
 import { isVisibleRoomMessage } from '@/composables/room/identity'
 import { messageThreadParentId, type MessageThreadSummary } from './messageThreading'
+import { compareMessages } from './messageOrder'
 import ChatMessage from './ChatMessage.vue'
 
 const props = defineProps<{
@@ -75,7 +76,7 @@ const replies = computed(() => {
   const merged = new Map([...fetched.value, ...props.messages]
     .filter(message => messageThreadParentId(message) === props.parent.id && isVisibleRoomMessage(message))
     .map(message => [message.id, message]))
-  return [...merged.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp) || Number(a.id.slice(4)) - Number(b.id.slice(4)))
+  return [...merged.values()].sort(compareMessages)
 })
 function updateScrollState() {
   const el = body.value

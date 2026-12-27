@@ -105,6 +105,8 @@ import RoomBoardTaskDialog from "./room-board/RoomBoardTaskDialog.vue";
 import type { TaskAction } from "./room-board/types";
 import { useBoardGovernance } from "./room-board/useBoardGovernance";
 import { useRoomBoardController } from "./room-board/useRoomBoardController";
+import { safeUserVisibleErrorDetail } from "../../../domain/user-visible-error";
+import { taskDeletionPlan, taskDeletionConfirmText, runTaskDeletion, taskDeletionFailureMessage } from "./room-board/task-deletion";
 
 const props = defineProps<{
   /** Cloud rooms only: local rooms cannot store ticket keys. */
@@ -149,15 +151,29 @@ const {
 async function deleteSelectedTask(): Promise<void> {
   const task = modalTask.value;
   if (!task || busyAction.value) return;
-  if (!window.confirm(`Permanently delete “${task.title}”? This cannot be undone. Repository files and pull requests will be kept.`)) return;
+  // An active task, or one an agent still holds, is released and cancelled
+  // first: the server refuses to delete it before that.
+  const plan = taskDeletionPlan(task);
+  if (!window.confirm(taskDeletionConfirmText(task, plan))) return;
+  const room = props.roomIdentifier;
+  const reason = `Released for deletion of ${task.id} from desktop board.`;
   busyAction.value = "delete";
   errorMessage.value = null;
   try {
-    await desktopIpc.room.deleteContent(props.roomIdentifier, { kind: "task", id: task.id });
-    clearTaskSelection();
+    const outcome = await runTaskDeletion(task, plan, {
+      releaseWork: async leaseId => (await desktopIpc.room.updateTaskLease(room, task.id, { action: "release", lease_id: leaseId, reason })).task,
+      releaseReview: async lease => (await desktopIpc.room.updateTaskReviewLease(room, task.id, { action: "release", lease_id: lease.id, reason })).task,
+      cancel: async () => (await desktopIpc.room.updateTask(room, task.id, { status: "cancelled" })).task,
+      remove: () => desktopIpc.room.deleteContent(room, { kind: "task", id: task.id }),
+    });
+    if (room !== props.roomIdentifier) return;
+    if (outcome.deleted) {
+      clearTaskSelection();
+    } else {
+      errorMessage.value = taskDeletionFailureMessage(outcome.changed, safeUserVisibleErrorDetail(outcome.error, "Task could not be deleted."));
+    }
     emit("refresh-room");
-  } catch (error) { errorMessage.value = error instanceof Error ? error.message : "Task could not be deleted."; }
-  finally { busyAction.value = null; }
+  } finally { busyAction.value = null; }
 }
 
 const workspace = ref<{ snapshot: BoardPlanningSnapshot | null; selectedSprintId: string; applyCreatedPlanning: (id: string, planning: BoardTaskPlanningFields) => Promise<boolean>; savePlanning: (document: BoardPlanningDocument) => Promise<boolean>; revealTask?: (taskId: string) => Promise<void> } | null>(null);

@@ -269,6 +269,12 @@ export async function releaseWorkspaceTree(workspace, identity, timeout = GIT_TI
 export async function captureWorkspaceHead(workspace) {
     return git(workspace, ['rev-parse', '--verify', 'HEAD^{commit}'], AbortSignal.timeout(GIT_TIMEOUT_MS)).then(value => value.trim(), () => null);
 }
+/**
+ * How long the remotes get to list their branches. A large repository can need more than
+ * five seconds (7.8 s was measured for this one), and without an answer a turn that moves
+ * to a newer base is charged with all of it. Nothing waits for the answer when work starts.
+ */
+export const REMOTE_QUESTION_TIMEOUT_MS = 20_000;
 const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const noPrompt = (ssh) => ({ GIT_SSH_COMMAND: `${ssh} -o BatchMode=yes -o ConnectTimeout=5`, GIT_ASKPASS: '', SSH_ASKPASS: '', SSH_ASKPASS_REQUIRE: 'never', GCM_INTERACTIVE: 'never' });
 const branchTips = (listed) => [...new Set(listed.flatMap(lines => lines.split('\n').map(line => line.split('\t')[0])))].filter(tip => objectId.test(tip));
@@ -277,7 +283,7 @@ const branchTips = (listed) => [...new Set(listed.flatMap(lines => lines.split('
  * themselves before a piece of work starts. It is the only evidence of "upstream"
  * the capture accepts: remote-tracking branches and reflogs are local files that
  * the work can move or clear. Resolves to null when there is no remote or when a
- * remote does not answer; all of them together get five seconds, and then Git is
+ * remote does not answer; all of them together get `timeoutMs`, and then Git is
  * killed. It never rejects and never asks for a password, a passphrase or a host
  * key. Start it without waiting, so that a slow remote cannot delay the work, and
  * await it when the work has settled.
@@ -288,8 +294,8 @@ const branchTips = (listed) => [...new Set(listed.flatMap(lines => lines.split('
  * tools). A supervisor that must not take the workspace's word asks the remote it
  * recorded itself: captureRecordedRemoteTips.
  */
-export async function captureRemoteTips(workspace, { onNoAnswer = noteNoAnswer } = {}) {
-    const signal = AbortSignal.timeout(5_000);
+export async function captureRemoteTips(workspace, { onNoAnswer = noteNoAnswer, timeoutMs = REMOTE_QUESTION_TIMEOUT_MS } = {}) {
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
         const remotes = (await git(workspace, ['remote'], signal)).split('\n').filter(Boolean);
         if (!remotes.length) {
@@ -300,14 +306,14 @@ export async function captureRemoteTips(workspace, { onNoAnswer = noteNoAnswer }
         return branchTips(await Promise.all(remotes.map(remote => remoteGit(workspace, ['-c', 'credential.interactive=false', 'ls-remote', '--heads', '--', remote], signal, noPrompt(ssh)))));
     }
     catch (error) {
-        onNoAnswer(noAnswerReason(error, signal));
+        onNoAnswer(noAnswerReason(error, signal, timeoutMs));
         return null;
     }
 }
 /** Why the remotes gave no answer: a silent null would hide a capture that is compared plainly for a fixable reason. */
-function noAnswerReason(error, signal) {
+function noAnswerReason(error, signal, timeoutMs) {
     if (signal.aborted)
-        return 'the remotes did not answer within 5 seconds';
+        return `the remotes did not answer within ${timeoutMs / 1000} seconds`;
     const message = error instanceof Error ? error.message.split('\n')[0] : String(error);
     return `${error?.code ? `${error.code}: ` : ''}${message}`;
 }
@@ -325,8 +331,8 @@ const noteNoAnswer = (reason) => console.error(`[letagents] The remotes could no
  * `directory`, which is not the workspace; with no repository it does not matter
  * where.
  */
-export async function captureRecordedRemoteTips(url, directory = tmpdir(), { onNoAnswer = noteNoAnswer } = {}) {
-    const signal = AbortSignal.timeout(5_000);
+export async function captureRecordedRemoteTips(url, directory = tmpdir(), { onNoAnswer = noteNoAnswer, timeoutMs = REMOTE_QUESTION_TIMEOUT_MS } = {}) {
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
         if (typeof url !== 'string' || !url) {
             onNoAnswer('no remote was recorded');
@@ -344,7 +350,7 @@ export async function captureRecordedRemoteTips(url, directory = tmpdir(), { onN
         return branchTips([await remoteGit(directory, ['-c', 'credential.interactive=false', 'ls-remote', '--heads', '--', url], signal, quiet)]);
     }
     catch (error) {
-        onNoAnswer(noAnswerReason(error, signal));
+        onNoAnswer(noAnswerReason(error, signal, timeoutMs));
         return null;
     }
 }
@@ -380,21 +386,30 @@ const parents = (path) => path.split('/').slice(0, -1).map((_, index, parts) => 
  * Every other path is measured from S as before.
  *
  * So a path leaves the comparison only when its settled content is, byte for
- * byte, content that a remote already held before the turn started. Nothing made
- * during the turn can be hidden, whatever happens to local refs afterwards.
+ * byte, content that a remote held when it answered, whatever happens to local refs
+ * afterwards. An answer that was complete before the turn began holds nothing the turn
+ * made. One that arrived later can hold a commit that the turn itself pushed meanwhile.
+ * For such an answer `workSince` is the second the turn began, and N may then not be,
+ * or contain, a gained commit with a committer date from that second on: it may be the
+ * turn's own work. A teammate's commit that is as new is counted too; a card may count
+ * too much, never too little. (A commit that the turn gives an older committer date on
+ * purpose, and pushes before the remote answers, is not recognized.)
  * Without that certainty the result is `start`, the plain comparison: no answer
  * from the remotes, an unknown starting commit, no tip or more than one
  * independent tip gained, or any Git failure.
  */
-async function ownStartingTree(workspace, start, startingHead, remoteTips, deadline) {
-    if (!objectId.test(start ?? '') || !objectId.test(startingHead ?? '') || !Array.isArray(remoteTips))
+async function ownStartingTree(workspace, start, startingHead, settledHead, remoteTips, workSince, deadline) {
+    if (!objectId.test(start ?? '') || !objectId.test(startingHead ?? '') || !objectId.test(settledHead ?? '') || !Array.isArray(remoteTips))
         return start;
     const signal = AbortSignal.any([AbortSignal.timeout(WORKSPACE_CAPTURE_TIMEOUT_MS), deadline]);
     let scratch;
     try {
         const root = await realpath(workspace);
-        const gained = new Set((await git(root, ['rev-list', 'HEAD', `^${startingHead}`], signal)).split('\n'));
-        const candidates = [...new Set(remoteTips)].filter(tip => objectId.test(tip) && gained.has(tip));
+        // commit -> committer date, in seconds.
+        const gained = new Map((await git(root, ['rev-list', '--timestamp', settledHead, `^${startingHead}`], signal)).split('\n').filter(Boolean)
+            .map(line => { const [date, id] = line.split(' '); return [id, Number(date)]; }));
+        const older = (date) => workSince === null || date < workSince;
+        const candidates = [...new Set(remoteTips)].filter(tip => objectId.test(tip) && gained.has(tip) && older(gained.get(tip)));
         if (!candidates.length || candidates.length > 256)
             return start;
         // A tip that another gained tip already contains is not a second base.
@@ -402,6 +417,8 @@ async function ownStartingTree(workspace, start, startingHead, remoteTips, deadl
         if (newest.length !== 1)
             return start;
         const [base] = newest;
+        if (workSince !== null && (await git(root, ['rev-list', base, `^${startingHead}`], signal)).split('\n').filter(Boolean).some(id => !older(gained.get(id))))
+            return start;
         const old = (await git(root, ['merge-base', startingHead, base], signal)).trim();
         // A sparse checkout leaves files out: an untouched file would look deleted against the
         // new base, so the plain comparison is kept for it. The trees hold text files as Git
@@ -441,34 +458,63 @@ async function ownStartingTree(workspace, start, startingHead, remoteTips, deadl
             await rm(scratch, { recursive: true, force: true });
     }
 }
+const preview = (snapshot) => ({ ...snapshot,
+    files: snapshot.files.slice(0, 200), hidden_files: snapshot.hidden_files + Math.max(0, snapshot.files.length - 200),
+    patch: snapshot.patch.slice(0, 48 * 1024), patch_truncated: snapshot.patch_truncated || snapshot.patch.length > 48 * 1024 });
+const settledPair = (full, changes) => ({ workspace: preview(full), contribution: { changes: preview(changes), summary: null },
+    review: { version: 1, workspace: full, contribution: changes } });
 /**
- * `startingHead` and `remoteTips` describe the moment `baseline` was captured:
- * the commit HEAD was on, and what the remotes held (the answer, or the pending
- * question). Without both, the turn's changes are the plain difference between
- * the two trees. The changes since the workspace started are always the plain
- * difference.
+ * The first half of a settled turn: the settled files are pinned and compared with the
+ * workspace's start. It never waits for a remote. A turn whose HEAD is where it began
+ * gained no commit, so no answer can change its comparison: its `pair` is complete here.
+ * Otherwise `pending` is what compareSettledTurn needs, and the settled files stay
+ * pinned until that has run, or until the caller releases `${identity}:settled`.
  */
-export async function captureWorkspacePair(workspace, startingRevision, baseline, identity, startingHead = null, remoteTips = null) {
-    // One budget for the whole settled turn, whatever Defender or a slow disk does to each command.
+export async function captureSettledTurn(workspace, startingRevision, baseline, identity, startingHead = null) {
+    // One budget for the whole settled turn, whatever Defender or a slow disk does to each
+    // command. The second half gets what is left of it; a wait for the remotes between the
+    // two halves is not part of it.
+    const ends = Date.now() + WORKSPACE_SETTLE_TIMEOUT_MS;
     const deadline = AbortSignal.timeout(WORKSPACE_SETTLE_TIMEOUT_MS);
-    const tree = await captureWorkspaceTree(workspace, `${identity}:settled`, deadline);
+    let pending = null;
     try {
+        const tree = await captureWorkspaceTree(workspace, `${identity}:settled`, deadline);
         const full = tree ? await captureWorkspaceChanges(workspace, startingRevision, tree, true, deadline) : unavailableWorkspace();
-        const turn = async () => {
-            // The settled files are already captured: a remote that is still silent delays only this
-            // comparison, and a question that failed in any way leaves the plain one.
-            const from = await ownStartingTree(workspace, baseline, startingHead, await Promise.resolve(remoteTips).catch(() => null), deadline);
-            const own = from === baseline ? null : await captureWorkspaceChanges(workspace, from, tree, true, deadline);
-            return own?.state === 'ready' ? { ...own, base_revision: baseline } : captureWorkspaceChanges(workspace, baseline, tree, true, deadline);
-        };
-        const changes = tree && baseline ? await turn() : unavailableWorkspace();
-        const preview = (snapshot) => ({ ...snapshot,
-            files: snapshot.files.slice(0, 200), hidden_files: snapshot.hidden_files + Math.max(0, snapshot.files.length - 200),
-            patch: snapshot.patch.slice(0, 48 * 1024), patch_truncated: snapshot.patch_truncated || snapshot.patch.length > 48 * 1024 });
-        return { workspace: preview(full), contribution: { changes: preview(changes), summary: null },
-            review: { version: 1, workspace: full, contribution: changes } };
+        const head = tree && baseline && startingHead ? await captureWorkspaceHead(workspace) : null;
+        if (head && head !== startingHead) {
+            pending = { workspace, baseline, identity, startingHead, tree, head, full, budgetMs: Math.max(1, ends - Date.now()) };
+            return { pair: null, pending };
+        }
+        return { pending: null, pair: settledPair(full, tree && baseline ? await captureWorkspaceChanges(workspace, baseline, tree, true, deadline) : unavailableWorkspace()) };
+    }
+    finally {
+        if (!pending)
+            await releaseWorkspaceTree(workspace, `${identity}:settled`, 5_000);
+    }
+}
+/** The second half: the turn's own changes, with the remotes' answer (or null). It releases the settled files. */
+export async function compareSettledTurn({ workspace, baseline, identity, startingHead, tree, head, full, budgetMs }, remoteTips = null, workSince = null) {
+    const deadline = AbortSignal.timeout(budgetMs);
+    try {
+        const from = await ownStartingTree(workspace, baseline, startingHead, head, remoteTips, workSince, deadline);
+        const own = from === baseline ? null : await captureWorkspaceChanges(workspace, from, tree, true, deadline);
+        return settledPair(full, own?.state === 'ready' ? { ...own, base_revision: baseline } : await captureWorkspaceChanges(workspace, baseline, tree, true, deadline));
     }
     finally {
         await releaseWorkspaceTree(workspace, `${identity}:settled`, 5_000);
     }
+}
+/**
+ * Both halves of a settled turn. `startingHead` and `remoteTips` describe the moment
+ * `baseline` was captured: the commit HEAD was on, and what the remotes held (the answer,
+ * or the pending question). `workSince` is for an answer that was not complete when the
+ * work began: that moment, in epoch seconds (see ownStartingTree). Without a starting
+ * commit and an answer, the turn's changes are the plain difference between the two
+ * trees. The changes since the workspace started are always the plain difference.
+ */
+export async function captureWorkspacePair(workspace, startingRevision, baseline, identity, startingHead = null, remoteTips = null, workSince = null) {
+    // A question that fails in any way is no answer, also while nothing waits for it yet.
+    const answer = Promise.resolve(remoteTips).catch(() => null);
+    const { pair, pending } = await captureSettledTurn(workspace, startingRevision, baseline, identity, startingHead);
+    return pair ?? compareSettledTurn(pending, await answer, workSince);
 }

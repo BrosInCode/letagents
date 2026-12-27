@@ -67,7 +67,7 @@ export function useAppInboxActions(context: unknown) {
         openBySnapshot: app.openRoomFromAppAgent,
       });
       attentionIntent.value = intent;
-    } catch (error) { app.needsYouError.value = String(error); }
+    } catch (error) { app.needsYouError.value = safeUserVisibleErrorDetail(error, "Inbox could not be loaded."); }
   }
   function openMyWork() { app.activeEntry.value = myWorkEntry; }
   /** A My work row opens its card, or a linked thread, in its room as an Inbox item does. */

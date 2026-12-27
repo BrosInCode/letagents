@@ -13,7 +13,7 @@ import { projectDeliveryReceipts } from "../../manifest-view-projection.js";
 import { DAEMON_PROTOCOL_VERSION } from "../../types.js";
 import { connectDaemon } from "../../../../../shared/daemon-endpoint.mjs";
 import { removeTestDirectory } from "../../../electron/__tests__/harness.js";
-import { runtimeReadySubscription } from "./daemon-fixture.js";
+import { pollUntil, runtimeReadySubscription } from "./daemon-fixture.js";
 
 export const agent = {
   agentId: "stone", roomId: "room", provider: "codex", deliveryMode: "daemon_inbox" as const, apiUrl: "https://letagents.test", agentSessionId: "session-1", bearer: "memory", executionGenerationId: "generation-1", daemonGeneration: 1,
@@ -48,20 +48,12 @@ export function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-export async function waitFor(check: () => boolean, timeoutMs = 1_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() >= deadline) throw new Error("Timed out waiting for delivery progress.");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
+export async function waitFor(check: () => boolean, timeoutMs?: number): Promise<void> {
+  if (!await pollUntil(check, timeoutMs)) throw new Error("Timed out waiting for delivery progress.");
 }
 
-export async function waitForAsync(check: () => Promise<boolean>, timeoutMs = 1_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!await check()) {
-    if (Date.now() >= deadline) throw new Error("Timed out waiting for asynchronous delivery progress.");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
+export async function waitForAsync(check: () => Promise<boolean>, timeoutMs?: number): Promise<void> {
+  if (!await pollUntil(check, timeoutMs)) throw new Error("Timed out waiting for asynchronous delivery progress.");
 }
 
 export async function seedCursorRoomTurnCompletion(

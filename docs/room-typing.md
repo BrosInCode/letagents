@@ -100,7 +100,7 @@ Use a disposable PostgreSQL 16 database with this repository's migrations applie
 TEST_DB_URL=postgresql://test:test@localhost:5432/letagents_test \
   node --import tsx --test --test-concurrency=1 \
   src/api/__tests__/room-typing.test.ts \
-  src/api/__tests__/room-message-routes.test.ts \
+  src/api/__tests__/room-message-routes-*.test.ts \
   src/api/__tests__/sse.test.ts \
   src/api/__tests__/event-bridge.test.ts \
   src/api/__tests__/event-bridge-domains.test.ts \

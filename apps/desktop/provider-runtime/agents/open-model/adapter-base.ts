@@ -132,6 +132,15 @@ export abstract class OpenModelAdapterBase {
     return current;
   }
 
+  /**
+   * A handle that can be observed: the current one, or one whose process has ended. The process can end before the
+   * caller of spawn() has the handle, and `finish` has then already let go of it. That caller must still get the
+   * exit and the execution facts it retained.
+   */
+  protected observable(handle: ProviderHandle): OpenModelHandle {
+    return handle instanceof OpenModelHandle && handle.terminal ? handle : this.required(handle);
+  }
+
   protected withContinuation(handle: OpenModelHandle, continuationId: string): OpenModelHandle {
     const replacement = new OpenModelHandle(
       handle.workAttemptId,

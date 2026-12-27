@@ -146,8 +146,11 @@ export class RoomWorkPublisher {
   private readonly pendingDispatchAuthority = new Map<string, PublicationAuthority>();
   private readonly pendingPublishSettlements = new Map<string, PendingPublishSettlement>();
   private readonly pendingGroupedSettlements = new Map<string, PendingGroupedSettlement>();
-  /** The commit each open turn started on, and what the remotes held then. Like the delivery's own baseline, neither outlives this process. */
-  private readonly turnStarts = new Map<string, { head: string; remoteTips: Promise<string[] | null> }>();
+  /**
+   * The commit each open turn started on, and what the remotes held then. Like the delivery's own baseline, neither outlives this process.
+   * `workSince` (epoch seconds) is null when they had answered before the turn began; otherwise a commit from then on may be the turn's own.
+   */
+  private readonly turnStarts = new Map<string, { head: string; remoteTips: Promise<string[] | null>; workSince: number | null }>();
   /** One set of answers for all agents and turns of this daemon. It does not outlive this process either. */
   private readonly remoteAnswers = new RecordedRemoteAnswers(
     // A remote that gives no answer leaves the turn compared plainly; the reason goes to the daemon's diagnostics, not to a stderr nobody reads.
@@ -233,13 +236,15 @@ export class RoomWorkPublisher {
       const ref = JSON.stringify([agent.agentId, sourceMessageId, inboxItemId]);
       // Decided now, before the agent runs, and not awaited: a slow remote must not delay the turn.
       const remoteTips = location.remote ? this.remoteAnswers.forTurn(location.remote) : Promise.resolve(null);
+      let answered = false;
+      void remoteTips.then(() => { answered = true; });
       const tree = await this.workspaceCapture.begin(location.path, ref);
       const head = tree ? await captureWorkspaceHead(location.path) : null;
       await this.options.assertCurrent();
       const current = this.captureAuthority(agent, sourceMessageId);
       if (current?.authority.worker !== context.authority.worker || current?.authority.grant !== context.authority.grant) return null;
       this.workspaces.setBaseline(identity, tree);
-      if (head) this.turnStarts.set(ref, { head, remoteTips });
+      if (head) this.turnStarts.set(ref, { head, remoteTips, workSince: answered ? null : Math.floor(Date.now() / 1000) });
       return tree;
     } catch { this.report("storage_unavailable"); return null; }
   }
@@ -258,7 +263,7 @@ export class RoomWorkPublisher {
       timing.mark("location");
       const ref = JSON.stringify([agent.agentId, sourceMessageId, inboxItemId]);
       const start = this.turnStarts.get(ref);
-      const pair = await this.workspaceCapture.settle(location.path, location.revision, invocationBaseline && invocationBaseline === this.workspaces.baseline(identity) ? invocationBaseline : null, ref, start?.head, start?.remoteTips);
+      const pair = await this.workspaceCapture.settle(location.path, location.revision, invocationBaseline && invocationBaseline === this.workspaces.baseline(identity) ? invocationBaseline : null, ref, start?.head, start?.remoteTips, start?.workSince);
       timing.mark("capture");
       pair.contribution.summary = readableContributionText(summaryText);
       await this.options.assertCurrent();

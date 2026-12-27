@@ -4,14 +4,16 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { loadProviderReplayTranscript } from "../../electron/__tests__/provider-replay/transcript.js";
 import {
   EDGE_DAEMON_UNSUPPORTED_REASON,
   findProcessesReferencingPath,
+  resolveDefaultDaemonCommand,
   startEdgeDaemon,
   type EdgeAgentRegistration,
+  type EdgeDaemonCommand,
   type EdgeDaemonHarness,
 } from "./edge/daemon-edge-harness.js";
 
@@ -73,6 +75,7 @@ async function waitForFileImmediate(dir: string, filename: string, timeoutMs = 2
 async function startOpenModelScenario(
   scenario: string,
   overrides: Partial<EdgeAgentRegistration> = {},
+  daemonCommand?: EdgeDaemonCommand,
 ): Promise<{
   harness: EdgeDaemonHarness;
   controlDir: string;
@@ -85,6 +88,7 @@ async function startOpenModelScenario(
 
   const controlDir = await mkdtemp(join(tmpdir(), `letagents-om-ctrl-${scenario}-`));
   const harness = await startEdgeDaemon({
+    ...(daemonCommand ? { daemonCommand } : {}),
     shims: [
       {
         name: "opencode",
@@ -686,5 +690,40 @@ describe(
         await harness.dispose();
       }
     });
+
+    test(
+      "8. a provider that exits before its handle is returned reaches backoff and quarantine as a normal exit",
+      {
+        timeout: 90_000,
+        skip: process.env.LETAGENTS_EDGE_DAEMON_CMD?.trim()
+          ? "loads a module into the built-in Node daemon; an external daemon command cannot take it"
+          : false,
+      },
+      async () => {
+        const command = resolveDefaultDaemonCommand();
+        const { harness, agentConfig } = await startOpenModelScenario("crash-loop", {}, {
+          ...command,
+          args: ["--import", pathToFileURL(join(OPEN_MODEL_EDGE_DIR, "hold-session-until-exit.mjs")).href, ...command.args],
+        });
+        try {
+          await harness.startAgent(agentConfig);
+          const quarantined = await harness.waitForEntry(
+            agentConfig.entryId,
+            (entry) => entry.condition === "quarantined",
+            75_000,
+            "open-model quarantine after early exits",
+            { failOnStartError: false },
+          );
+          const exitTimes = [...(quarantined.reconciliation?.exit_timestamps_ms ?? [])].sort((a, b) => a - b);
+          // One record for each exit: the crash-loop limit is reached by five exits, not by one exit counted twice.
+          assert.equal(exitTimes.length, 5, `exits=${JSON.stringify(exitTimes)}`);
+          const gaps = exitTimes.slice(1).map((at, index) => at - exitTimes[index]!);
+          assert.ok(gaps.every((gap) => gap >= 500), `expected backoff before every restart, got gaps=${JSON.stringify(gaps)}`);
+          assert.ok(Math.max(...gaps) >= 4_000, `expected exponential backoff, got gaps=${JSON.stringify(gaps)}`);
+        } finally {
+          await harness.dispose();
+        }
+      },
+    );
   },
 );

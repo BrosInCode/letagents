@@ -1,4 +1,5 @@
 import { execSync } from "child_process";
+import { COMMAND_TIMEOUT_MS, CommandTimeoutError, finishedCommandOutput } from "../../../command-output.js";
 import { currentSessionScope, requireScopeWhenHosted } from "../session-scope.js";
 
 import {
@@ -25,18 +26,29 @@ export const AGENT_OWNER_LABEL = (
 ).trim();
 export const EXPLICIT_AGENT_IDENTITY_KEY = getExplicitAgentIdentityStorageKey();
 
-export function readCommandOutput(command: string, cwd = process.cwd()): string | null {
+/**
+ * What a local command printed, or null when it printed nothing or failed.
+ * Throws CommandTimeoutError when it did not finish, so that no caller takes
+ * that for "there is no value".
+ */
+export function readCommandOutput(
+  command: string,
+  cwd = process.cwd(),
+  timeoutMs = COMMAND_TIMEOUT_MS,
+): string | null {
   // A remote session never runs programs on the API server.
   if (currentSessionScope()) return null;
   requireScopeWhenHosted("A local program");
   try {
-    const output = execSync(command, {
+    const output = finishedCommandOutput(() => execSync(command, {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       encoding: "utf-8",
-    }).trim();
+      timeout: timeoutMs,
+    })).trim();
     return output || null;
-  } catch {
+  } catch (error) {
+    if (error instanceof CommandTimeoutError) throw error;
     return null;
   }
 }

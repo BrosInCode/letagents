@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import test, { afterEach } from "node:test";
 
 import {
@@ -1603,4 +1605,120 @@ test("a flip to public seen by any other read refuses a read-only collaborator o
     assert.deepEqual(await decide(), { kind: "repo_collaborator_required" }, "refused at once, 2 minutes after the flip, not after the refresh");
     assert.ok(state.calls.every((call) => !call.startsWith("anon")), "the shared answer is reused, no extra visibility read");
   } finally { clock.restore(); }
+});
+
+// ---- GitHub cannot be reached at all (no HTTP answer) and nothing is remembered
+
+const networkFailures: Array<[string, () => Error]> = [
+  ["a failed connection", () => new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) })],
+  ["a timeout", () => new DOMException("The operation was aborted due to timeout", "TimeoutError")],
+];
+
+for (const [label, failure] of networkFailures) {
+  test(`${label} with nothing remembered gives the same decision as a 503`, async () => {
+    const accounts = {
+      token: { provider: "github", provider_access_token: "token", login: "dev" },
+      noToken: { provider: "github", provider_access_token: null, login: "dev" },
+      otherProvider: { provider: "google", provider_access_token: "token", login: "dev" },
+      signedOut: null,
+    };
+    for (const [name, sessionAccount] of Object.entries(accounts)) {
+      for (const freshCollaboratorCheck of [false, true]) {
+        const decide = async (kind: string, reply: () => Response) => {
+          globalThis.fetch = (async () => reply()) as typeof fetch;
+          const roomName = `github.com/acme/${kind}-${name}-${freshCollaboratorCheck}-${label.replace(/ /g, "-")}-${Date.now()}`;
+          return resolveGitHubRepoRoomAccessDecision({ roomName, sessionAccount, freshCollaboratorCheck });
+        };
+        const unanswered = await decide("down", () => jsonResponse(503, { message: "unavailable" }));
+        assert.deepEqual(await decide("net", () => { throw failure(); }), unanswered, `${name}, fresh ${freshCollaboratorCheck}`);
+        if (name === "token") assert.deepEqual(unanswered, { kind: "repo_access_unavailable" });
+      }
+    }
+  });
+
+  test(`authority revalidation still throws on ${label}, so a grant is never revoked on doubt`, async () => {
+    globalThis.fetch = (async () => { throw failure(); }) as typeof fetch;
+    await assert.rejects(resolveGitHubRepoRoomAccessDecision({
+      roomName: `github.com/acme/strict-${Date.now()}`,
+      sessionAccount: { provider: "github", provider_access_token: "token", login: "dev" },
+      freshCollaboratorCheck: true,
+      throwOnIndeterminate: true,
+    }));
+  });
+}
+
+test("authority revalidation never stands in a remembered public role for a role check that got no answer", async () => {
+  const sessionAccount = { provider: "github", provider_access_token: "token", login: "dev" };
+  const outcomes: Record<string, string> = {};
+  for (const [name, roleAnswer] of Object.entries({
+    "503": () => jsonResponse(503, { message: "unavailable" }),
+    dropped: () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) }); },
+  } as Record<string, () => Response>)) {
+    const roomName = `github.com/acme/strict-role-${name}-${Date.now()}`;
+    // GitHub confirms the role once, so it is remembered for an hour.
+    globalThis.fetch = (async () => jsonResponse(200, { private: false, owner: { login: "acme" }, permissions: { triage: true } })) as typeof fetch;
+    assert.deepEqual(await resolveGitHubRepoRoomAccessDecision({ roomName, sessionAccount }), { kind: "allow" });
+    // Then the strict check: the first request says the token is dead, the role request gets no answer.
+    let requests = 0;
+    globalThis.fetch = (async () => (++requests === 1 ? jsonResponse(401, { message: "Bad credentials" }) : roleAnswer())) as typeof fetch;
+    outcomes[name] = await resolveGitHubRepoRoomAccessDecision({
+      roomName, sessionAccount, freshCollaboratorCheck: true, throwOnIndeterminate: true,
+    }).then((decision) => decision.kind, () => "throws");
+    assert.ok(requests >= 2, "the role request was made");
+  }
+  assert.deepEqual(outcomes, { "503": "throws", dropped: "throws" });
+});
+
+test("the errors Node really raises for a refused connection and a lost body are no answer", async () => {
+  const previousBase = process.env.GITHUB_API_BASE_URL;
+  const sessionAccount = { provider: "github", provider_access_token: "token", login: "dev" };
+  let loseBodyFrom = 1;
+  let requests = 0;
+  const server = createServer((_req, res) => {
+    requests += 1;
+    res.writeHead(200, { "content-type": "application/json", "content-length": "500" });
+    if (requests < loseBodyFrom) return void res.end(JSON.stringify({ private: true, owner: { login: "acme" } }).padEnd(500));
+    res.write('{"private":');
+    setTimeout(() => res.destroy(), 20);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  process.env.GITHUB_API_BASE_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    // The body is lost at the visibility read (1), then at the permission read of the role check (2).
+    for (const at of [1, 2, 3]) {
+      loseBodyFrom = at;
+      requests = 0;
+      assert.deepEqual(
+        await resolveGitHubRepoRoomAccessDecision({ roomName: `github.com/acme/lost-${at}-${Date.now()}`, sessionAccount }),
+        { kind: "repo_access_unavailable" },
+        `body lost from request ${at}`,
+      );
+    }
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    assert.deepEqual(
+      await resolveGitHubRepoRoomAccessDecision({ roomName: `github.com/acme/refused-${Date.now()}`, sessionAccount }),
+      { kind: "repo_access_unavailable" },
+    );
+  } finally {
+    server.close();
+    if (previousBase === undefined) delete process.env.GITHUB_API_BASE_URL;
+    else process.env.GITHUB_API_BASE_URL = previousBase;
+  }
+});
+
+test("a programming error in the visibility lookup is thrown, not reported as an outage", async () => {
+  const sessionAccount = { provider: "github", provider_access_token: "token", login: "dev" };
+  const bugs = [
+    new TypeError("Cannot read properties of undefined (reading 'private')"),
+    new TypeError("fetch failed", { cause: new Error("unknown scheme") }),
+    new RangeError("boom"),
+    new SyntaxError("Unexpected token < in JSON"),
+  ];
+  for (const bug of bugs) {
+    await assert.rejects(resolveGitHubRepoRoomAccessDecision({ roomName: "github.com/acme/bug", sessionAccount }, {
+      getVisibility: async () => { throw bug; },
+      isCollaborator: async () => true,
+    }), bug);
+  }
 });

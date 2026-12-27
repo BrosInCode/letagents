@@ -4,6 +4,7 @@ import { appAgentEntry } from "../../domain/desktop-navigation";
 import { appAgentRefreshTargets } from "../../domain/app-agent";
 import { desktopIpc } from "../../ipc/index.js";
 import type { AppContextOf } from "./context";
+import { safeUserVisibleErrorDetail } from "../../domain/user-visible-error";
 
 /** Settings surface: chat storage, the App Agent, and desktop updates. */
 export function useAppSettingsActions(context: unknown) {
@@ -48,9 +49,7 @@ export function useAppSettingsActions(context: unknown) {
       chatStorageFeedback.value = {
         state: "error",
         message:
-          error instanceof Error
-            ? error.message
-            : "Chat storage settings could not be loaded.",
+          safeUserVisibleErrorDetail(error, "Chat storage settings could not be loaded."),
       };
     }
   }
@@ -62,9 +61,7 @@ export function useAppSettingsActions(context: unknown) {
       appAgentFeedback.value = {
         state: "error",
         message:
-          error instanceof Error
-            ? error.message
-            : "App Agent settings could not be loaded.",
+          safeUserVisibleErrorDetail(error, "App Agent settings could not be loaded."),
       };
     }
   }
@@ -76,9 +73,7 @@ export function useAppSettingsActions(context: unknown) {
       appAgentFeedback.value = {
         state: "error",
         message:
-          error instanceof Error
-            ? error.message
-            : "App Agent actions could not be loaded.",
+          safeUserVisibleErrorDetail(error, "App Agent actions could not be loaded."),
       };
     }
   }
@@ -96,9 +91,7 @@ export function useAppSettingsActions(context: unknown) {
       appAgentFeedback.value = {
         state: "error",
         message:
-          error instanceof Error
-            ? error.message
-            : "App Agent settings could not be saved.",
+          safeUserVisibleErrorDetail(error, "App Agent settings could not be saved."),
       };
     } finally {
       appAgentBusy.value = false;
@@ -127,6 +120,11 @@ export function useAppSettingsActions(context: unknown) {
   async function installDesktopUpdate(): Promise<void> {
     if (!desktopIpc.updates?.install) return;
     updateStatus.value = await desktopIpc.updates.install();
+  }
+
+  async function cancelDesktopUpdateInstall(): Promise<void> {
+    if (!desktopIpc.updates?.cancelInstall) return;
+    updateStatus.value = await desktopIpc.updates.cancelInstall();
   }
 
   function openAppAgentSettings(): void {
@@ -181,9 +179,7 @@ export function useAppSettingsActions(context: unknown) {
       appAgentResult.value = {
         state: "error",
         message:
-          error instanceof Error
-            ? error.message
-            : "The App Agent could not complete that request.",
+          safeUserVisibleErrorDetail(error, "The App Agent could not complete that request."),
       };
     } finally {
       appAgentBusy.value = false;
@@ -227,9 +223,7 @@ export function useAppSettingsActions(context: unknown) {
       chatStorageFeedback.value = {
         state: "error",
         message:
-          error instanceof Error
-            ? error.message
-            : "Chat storage mode could not be updated.",
+          safeUserVisibleErrorDetail(error, "Chat storage mode could not be updated."),
       };
     } finally {
       chatStorageBusy.value = false;
@@ -273,9 +267,7 @@ export function useAppSettingsActions(context: unknown) {
       chatStorageFeedback.value = {
         state: "error",
         message:
-          error instanceof Error
-            ? error.message
-            : "Local chat could not be published.",
+          safeUserVisibleErrorDetail(error, "Local chat could not be published."),
       };
     } finally {
       chatStorageBusy.value = false;
@@ -284,7 +276,7 @@ export function useAppSettingsActions(context: unknown) {
   return {
     getChatStorageBridge, loadChatStorageSettings, loadAppAgentSettingsStatus, loadAppAgentActions,
     saveAppAgentSettings, refreshSettingsSurface, refreshDesktopUpdateStatus, checkDesktopUpdate,
-    installDesktopUpdate, openAppAgentSettings, runAppAgent,
+    installDesktopUpdate, cancelDesktopUpdateInstall, openAppAgentSettings, runAppAgent,
     refreshActiveRoomAfterChatStorageChange, setChatStorageMode, syncLocalChat,
   };
 }

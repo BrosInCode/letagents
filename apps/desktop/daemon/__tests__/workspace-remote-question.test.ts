@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
+import { Worker } from 'node:worker_threads';
 import { dirname, join } from 'node:path';
-import { captureRecordedRemoteTips, captureRemoteTips } from '../../../../shared/workspace-turn-capture.mjs';
+import { captureRecordedRemoteTips, captureRemoteTips, REMOTE_QUESTION_TIMEOUT_MS } from '../../../../shared/workspace-turn-capture.mjs';
 import { needsProcessTreeHelper } from '../../electron/__tests__/platform.js';
-import { OWN, OWN_ROWS, STAGING_FILES, assertPlain, assertPlainRows, commit, count, fixture, git, listed, recorded, turn } from './fixtures/workspace-turns.js';
+import { OWN, OWN_ROWS, STAGING_FILES, assertPlain, assertPlainRows, commit, count, environment, fixture, git, lines, listed, recorded, turn } from './fixtures/workspace-turns.js';
 import { removeTestDirectory } from "../../electron/__tests__/harness.js";
 
 // What the capture takes for "upstream" is the answer of the remote that the daemon
@@ -211,8 +213,8 @@ test('the question cannot prompt, and a transport that hangs does not outlive it
   t.after(() => { if (saved === undefined) delete process.env.GIT_SSH_COMMAND; else process.env.GIT_SSH_COMMAND = saved; for (const pid of started) if (alive(pid)) process.kill(pid, 'SIGKILL'); });
   process.env.GIT_SSH_COMMAND = transport;
   const begun = Date.now();
-  assert.deepEqual(await Promise.all([captureRecordedRemoteTips('ssh://git.example.invalid/team/project'), captureRemoteTips(workspace)]), [null, null]);
-  assert.ok(Date.now() - begun < 7_500);
+  assert.deepEqual(await Promise.all([captureRecordedRemoteTips('ssh://git.example.invalid/team/project', undefined, { timeoutMs: 3_000 }), captureRemoteTips(workspace, { timeoutMs: 3_000 })]), [null, null]);
+  assert.ok(Date.now() - begun < 6_000);
   const runs = readdirSync(seen);
   assert.equal(runs.length, 2, 'the daemon\'s question and the MCP worker\'s question each started the transport');
   for (const run of runs) {
@@ -239,14 +241,156 @@ test('a remote that does not answer in time gives no answer and delays nothing',
   git(workspace, 'config', 'protocol.ext.allow', 'always');
   git(workspace, 'remote', 'add', 'slow', 'ext::sleep 8');
   const started = Date.now();
-  const pending = [captureRecordedRemoteTips(`git://127.0.0.1:${(silent.address() as AddressInfo).port}/repository`), captureRemoteTips(workspace)];
+  const pending = [captureRecordedRemoteTips(`git://127.0.0.1:${(silent.address() as AddressInfo).port}/repository`, undefined, { timeoutMs: 1_500 }), captureRemoteTips(workspace, { timeoutMs: 1_500 })];
   assert.ok(Date.now() - started < 1_000, 'the question is asked without waiting for the answer');
   assert.deepEqual(await Promise.all(pending), [null, null]);
   const waited = Date.now() - started;
-  assert.ok(waited >= 4_000 && waited < 7_500, `five seconds in total, waited ${waited} ms`);
+  assert.ok(waited >= 1_400 && waited < 6_000, `one limit for the whole question, waited ${waited} ms`);
   assert.equal(sockets.length, 1, 'the recorded remote was really asked');
   recorded.set(workspace, `git://127.0.0.1:${(silent.address() as AddressInfo).port}/repository`);
-  const result = await turn(workspace, f.first, () => { git(workspace, 'pull', '-q', '--ff-only', 'origin', 'staging'); commit(workspace, 'own work', OWN); });
+  const result = await turn(workspace, f.first, () => { git(workspace, 'pull', '-q', '--ff-only', 'origin', 'staging'); commit(workspace, 'own work', OWN); }, { timeoutMs: 1_500 });
   assert.equal(result.tips, null);
   assertPlain(result);
+});
+
+/**
+ * A remote that lists its branches only when the test says so, reached through a real
+ * transport, and a clock for the time limits that only the test moves. So "the answer
+ * came after five seconds" takes no seconds.
+ */
+function slowRemote(t: TestContext, f: ReturnType<typeof fixture>) {
+  const gate = join(f.root, 'answer-now'), script = join(f.root, 'transport.mjs');
+  // Git may first call its transport with -G to learn which program it is.
+  writeFileSync(script, [
+    `import { existsSync } from 'node:fs';`, `import { spawn } from 'node:child_process';`,
+    `if (process.argv.includes('-G')) process.exit(1);`,
+    `const wait = setInterval(() => {`, `  if (!existsSync(${JSON.stringify(gate)})) return;`, `  clearInterval(wait);`,
+    `  spawn('git', ['upload-pack', ${JSON.stringify(f.remote)}], { stdio: 'inherit' }).once('exit', code => process.exit(code ?? 1));`,
+    `}, 10);`, `setTimeout(() => process.exit(1), 60_000).unref();`,
+  ].join('\n'));
+  const saved = process.env.GIT_SSH_COMMAND;
+  process.env.GIT_SSH_COMMAND = `"${process.execPath.replaceAll('\\', '/')}" "${script.replaceAll('\\', '/')}"`;
+  t.after(() => { if (saved === undefined) delete process.env.GIT_SSH_COMMAND; else process.env.GIT_SSH_COMMAND = saved; });
+  let now = 0;
+  const limits: Array<{ at: number; controller: AbortController }> = [];
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const controller = new AbortController();
+    limits.push({ at: now + ms, controller });
+    return controller.signal;
+  });
+  return {
+    url: 'ssh://git.example.invalid/team/project',
+    pass(ms: number) { now += ms; for (const limit of limits) if (limit.at <= now) limit.controller.abort(); },
+    answer() { writeFileSync(gate, ''); },
+  };
+}
+
+test('an answer that takes more than five seconds, and less than twenty, is used', { skip: needsProcessTreeHelper }, async t => {
+  const f = fixture(t);
+  const workspace = f.clone();
+  f.landOnStaging();
+  const expected = [...await captureRecordedRemoteTips(f.remote) ?? []].sort();
+  git(workspace, 'checkout', '-q', '-b', 'fix/own', 'origin/staging');
+  const slow = slowRemote(t, f);
+  git(workspace, 'config', 'remote.origin.url', slow.url);
+  const questions = [captureRecordedRemoteTips(slow.url), captureRemoteTips(workspace)];
+  slow.pass(19_000);
+  slow.answer();
+  const [recordedTips, configuredTips] = await Promise.all(questions);
+  assert.deepEqual([...recordedTips ?? []].sort(), expected, 'the daemon\'s question');
+  assert.deepEqual([...configuredTips ?? []].sort(), expected, 'the MCP worker\'s question');
+  git(workspace, 'config', 'remote.origin.url', f.remote);
+  const result = await turn(workspace, f.first, () => {
+    git(workspace, 'pull', '-q', '--ff-only', 'origin', 'staging'); commit(workspace, 'own work', OWN);
+  }, { tips: recordedTips });
+  assert.equal(count(result.before), STAGING_FILES + 2);
+  assert.deepEqual(listed(result.after), OWN_ROWS);
+});
+
+test('twenty seconds is the limit of the question', { skip: needsProcessTreeHelper }, async t => {
+  assert.equal(REMOTE_QUESTION_TIMEOUT_MS, 20_000);
+  const f = fixture(t);
+  const slow = slowRemote(t, f);
+  const reasons: string[] = [];
+  const question = captureRecordedRemoteTips(slow.url, undefined, { onNoAnswer: reason => { reasons.push(reason); } });
+  slow.pass(20_000);
+  assert.equal(await question, null);
+  assert.deepEqual(reasons, ['the remotes did not answer within 20 seconds']);
+});
+
+// The question is not awaited when the turn starts. So what the turn pushes in its first
+// seconds can be in the answer, and then the answer alone would make it a base.
+const minutesAgo = (minutes: number) => Math.floor(Date.now() / 1000) - minutes * 60;
+for (const shape of ['on the old base', 'on a base that the turn merged first'] as const) {
+  test(`a commit that the turn pushed before the remote answered stays on the card - ${shape}`, async t => {
+    const f = fixture(t);
+    const workspace = f.clone();
+    git(workspace, 'checkout', '-q', '-b', 'fix/own', 'origin/staging');
+    const landed = shape === 'on the old base' ? null : f.landOnStaging();
+    let answer!: (tips: string[] | null) => void;
+    const tips = new Promise<string[] | null>(resolve => { answer = resolve; });
+    // The teammate's commits must be older than the turn, and Git dates them in whole seconds.
+    if (landed) await new Promise(done => setTimeout(done, 1_100 - Date.now() % 1_000));
+    const workSince = Math.floor(Date.now() / 1000);
+    const result = await turn(workspace, f.first, async () => {
+      if (landed) { git(workspace, 'fetch', '-q', 'origin'); git(workspace, 'merge', '-q', '--no-edit', 'origin/staging'); }
+      const own = commit(workspace, 'own work', OWN);
+      git(workspace, 'push', '-q', '-u', 'origin', 'fix/own');
+      const late = await captureRecordedRemoteTips(f.remote);
+      assert.ok(late?.includes(own), 'the late answer holds the turn\'s own commit');
+      answer(late);
+    }, { tips, workSince });
+    assert.deepEqual(listed(result.after), OWN_ROWS);
+  });
+}
+
+test('a late answer is no base when a commit under the tip is as new as the turn', async t => {
+  const f = fixture(t);
+  const workspace = f.clone();
+  git(workspace, 'checkout', '-q', '-b', 'fix/own', 'origin/staging');
+  let answer!: (tips: string[] | null) => void;
+  const tips = new Promise<string[] | null>(resolve => { answer = resolve; });
+  const result = await turn(workspace, f.first, async () => {
+    commit(workspace, 'own work', OWN);
+    // A tip with an old date on top of the turn's own commit.
+    execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'old date'], { cwd: workspace, env: { ...environment, GIT_COMMITTER_DATE: `${minutesAgo(60)} +0000` } });
+    git(workspace, 'push', '-q', '-u', 'origin', 'fix/own');
+    answer(await captureRecordedRemoteTips(f.remote));
+  }, { tips, workSince: minutesAgo(1) });
+  assert.deepEqual(listed(result.after), OWN_ROWS);
+});
+
+test('the MCP capture worker keeps a commit on the card that was pushed before the remote answered', async t => {
+  const f = fixture(t);
+  const workspace = f.clone();
+  const directory = join(f.root, 'prepared');
+  const capture = { capture_id: 'capture', preparation_id: 'preparation', workspace, base_revision: f.first, baseline: null as string | null };
+  const run = async (data: object) => {
+    const worker = new Worker(new URL('../../../../shared/mcp-workspace-capture-worker.mjs', import.meta.url), { execArgv: [], workerData: { capture, ...data } });
+    const [message] = await once(worker, 'message') as [{ baseline?: string; error?: string }];
+    await worker.terminate();
+    assert.equal(message.error, undefined);
+    return message;
+  };
+  capture.baseline = (await run({ operation: 'begin' })).baseline ?? null;
+  assert.ok(capture.baseline);
+  const workSince = Math.floor(Date.now() / 1000);
+  commit(workspace, 'own work', OWN);
+  git(workspace, 'push', '-q', 'origin', 'HEAD:fix/own');
+  await run({ operation: 'finish', text: 'Done', directory, workSince, remoteTips: await captureRemoteTips(workspace) });
+  assert.deepEqual(listed(JSON.parse(readFileSync(join(directory, 'prepared.json'), 'utf8')).summary.contribution.changes), OWN_ROWS);
+});
+
+test('what still counts too much: a turn that leaves an old local branch is charged with what that branch had changed', async t => {
+  const f = fixture(t);
+  const workspace = f.clone();
+  git(workspace, 'checkout', '-q', '-b', 'old/local');
+  const old = commit(workspace, 'never pushed', { 'src/old-local.ts': lines(4, 'old') });
+  f.landOnStaging();
+  const result = await turn(workspace, old, () => {
+    git(workspace, 'fetch', '-q', 'origin'); git(workspace, 'checkout', '-q', '-b', 'fix/own', 'origin/staging');
+    commit(workspace, 'own work', OWN);
+  });
+  assert.equal(count(result.before), STAGING_FILES + 3, 'without an answer: the whole difference between the branches');
+  assert.deepEqual(listed(result.after), [...OWN_ROWS, 'deleted src/old-local.ts +0 -4'].sort());
 });

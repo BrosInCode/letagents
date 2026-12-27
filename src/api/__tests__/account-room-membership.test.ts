@@ -36,7 +36,29 @@ const getAccountRoomsForAccount = accountRoomModule?.getAccountRoomsForAccount;
 const updateAccountRoomPreferences = accountRoomModule?.updateAccountRoomPreferences;
 const upsertAccountRoomRecent = accountRoomModule?.upsertAccountRoomRecent;
 
+const createSession = testDatabaseUrl ? (await import("../db/auth/account-sessions.js")).createSession : undefined;
+
 const migrationsFolder = path.resolve(process.cwd(), "drizzle");
+
+// Every GitHub call is answered here; nothing in this file uses the network.
+// By default GitHub does not know the repository, as for any made-up name.
+const notFound = (): Response => new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+/** GitHub confirms a role on every (public) repository. */
+const roleConfirmed = (): Response => Response.json({ private: false, owner: { login: "acct" }, permissions: { triage: true } });
+let answerGitHub: () => Response = notFound;
+/** Gives the account a GitHub credential, so its repo rooms can be checked. */
+const signIn = (accountId: string) =>
+  createSession!(accountId, `session-${accountId}`, new Date(Date.now() + 3_600_000).toISOString(), "test-token");
+const realFetch = globalThis.fetch;
+let githubCalls = 0;
+globalThis.fetch = (async (input: RequestInfo | URL) => {
+  githubCalls += 1;
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  assert.equal(url.hostname, "api.github.com", `unexpected network call to ${url.hostname}`);
+  return answerGitHub();
+}) as typeof fetch;
+test.afterEach(() => { answerGitHub = notFound; });
+test.after(() => { globalThis.fetch = realFetch; });
 
 function requireTestDeps(): asserts db is NonNullable<typeof db> {
   assert.ok(db);
@@ -109,6 +131,8 @@ test(
       login: "EmmyMay",
       display_name: "EmmyMay",
     });
+    await signIn(account.id);
+    answerGitHub = roleConfirmed;
 
     const adminRoom = await createProjectWithName("github.com/acct/admin-room");
     await assignProjectAdmin(adminRoom.id, account.id);
@@ -235,6 +259,8 @@ test(
       login: "EmmyMay",
       display_name: "EmmyMay",
     });
+    await signIn(account.id);
+    answerGitHub = roleConfirmed;
 
     const unrelatedRoom = await createProjectWithName("github.com/acct/unrelated-room");
     const rejected = await archiveAccountRoomForAccount({
@@ -444,6 +470,8 @@ test(
 test("parent association can archive and restore an unopened focus room without hiding its sibling", { skip: requiresDatabase }, async () => {
   requireTestDeps();
   const account = await upsertAccount!({ provider: "github", provider_user_id: "archive-focus", login: "EmmyMay", display_name: "EmmyMay" });
+  await signIn(account.id);
+  answerGitHub = roleConfirmed;
   const parent = await createProjectWithName!("github.com/acct/archive-focus");
   await assignProjectAdmin!(parent.id, account.id);
   const task = await createTask!(parent.id, "Archive this", "EmmyMay");
@@ -459,4 +487,102 @@ test("parent association can archive and restore an unopened focus room without 
   await updateAccountRoomPreferences!({ accountId: account.id, roomId: child.id, archived: false });
   const restored = await getAccountRoomsForAccount!(account.id, { login: "EmmyMay" });
   assert.equal(restored.find(room => room.room_id === parent.id)?.focus_rooms.length, 2);
+});
+
+test("a repo room stays in the list when GitHub gives no answer, and leaves it when GitHub refuses", { skip: requiresDatabase }, async () => {
+  requireTestDeps();
+  const signedIn = await upsertAccount!({ provider: "github", provider_user_id: "acct-net", login: "EmmyMay", display_name: "EmmyMay" });
+  await signIn(signedIn.id);
+  const noCredential = await upsertAccount!({ provider: "github", provider_user_id: "acct-net-2", login: "Other", display_name: "Other" });
+  const listedWhen = async (name: string, answer: () => Response) => {
+    const listed: boolean[] = [];
+    for (const account of [signedIn, noCredential]) {
+      // A new room each time: nothing about it is remembered from an earlier answer.
+      const room = await createProjectWithName!(`github.com/acct/${name}-${account.login!.toLowerCase()}`);
+      await upsertAccountRoomRecent!({ accountId: account.id, roomId: room.id, displayName: room.display_name, source: "open_room" });
+      answerGitHub = answer;
+      const rooms = await getAccountRoomsForAccount!(account.id, { login: account.login });
+      listed.push(rooms.some((entry) => entry.room_id === room.id));
+    }
+    return { signedIn: listed[0], noCredential: listed[1] };
+  };
+
+  const kept = { signedIn: true, noCredential: true };
+  assert.deepEqual(await listedWhen("down", () => new Response("unavailable", { status: 503 })), kept, "HTTP 503");
+  assert.deepEqual(await listedWhen("offline", () => { throw new TypeError("fetch failed"); }), kept, "the connection failed");
+  assert.deepEqual(await listedWhen("timeout", () => { throw new DOMException("timed out", "TimeoutError"); }), kept, "the request timed out");
+  assert.equal((await listedWhen("refused", notFound)).signedIn, false, "a 404 to the person's own token is a refusal");
+});
+
+test("an undecided repo room shows only its entry; the rest comes back when GitHub confirms, and the entry goes when it refuses", { skip: requiresDatabase }, async () => {
+  requireTestDeps();
+  const { clearGitHubRepoAccessCacheForRoom } = await import("../github/repo-access.js");
+  const person = await upsertAccount!({ provider: "github", provider_user_id: "acct-undecided", login: "EmmyMay", display_name: "EmmyMay" });
+  await signIn(person.id);
+  const room = await createProjectWithName!("github.com/acct/undecided");
+  await upsertAccountRoomRecent!({ accountId: person.id, roomId: room.id, displayName: room.display_name, source: "open_room" });
+  const task = await createTask!(room.id, "Secret plan", "EmmyMay");
+  const focus = (await createFocusRoomForTask!(room.id, task.id))!.room;
+  await dbModule!.addMessage(room.id, "someone", "hello");
+  await dbModule!.addMessage(focus.id, "someone", "in the focus room");
+  const other = await createProject!();
+  await assignProjectAdmin!(other.id, person.id);
+  await dbModule!.addMessage(other.id, "someone", "not a repo room");
+
+  const shown = async (answer: () => Response, remembered = false) => {
+    // Without this the "yes" of an earlier step would answer for 30 minutes.
+    if (!remembered) clearGitHubRepoAccessCacheForRoom(room.id);
+    answerGitHub = answer;
+    const rooms = await getAccountRoomsForAccount!(person.id, { login: person.login });
+    assert.ok(rooms.find((entry) => entry.room_id === other.id)?.latest_message_id, "a room without a repository is never affected");
+    const entry = rooms.find((candidate) => candidate.room_id === room.id);
+    return entry ? {
+      name: entry.display_name,
+      focus: entry.focus_rooms.map((child) => child.room_id),
+      latest: [Boolean(entry.latest_message_id), Boolean(entry.latest_message_at)],
+      unconfirmed: "access_unconfirmed" in entry,
+    } : null;
+  };
+  const full = { name: room.display_name, focus: [focus.id], latest: [true, true], unconfirmed: false };
+  const entryOnly = { name: room.display_name, focus: [], latest: [false, false], unconfirmed: true };
+  const outages = {
+    "HTTP 503": () => new Response("unavailable", { status: 503 }),
+    "connection failed": () => { throw new TypeError("fetch failed"); },
+    timeout: () => { throw new DOMException("timed out", "TimeoutError"); },
+  };
+  assert.deepEqual(await shown(roleConfirmed), full);
+  for (const [name, outage] of Object.entries(outages)) {
+    assert.deepEqual(await shown(outage, true), full, `${name}: a remembered "yes" loses nothing`);
+    assert.deepEqual(await shown(outage), entryOnly, name);
+    assert.deepEqual(await shown(roleConfirmed), full, `${name}: everything is back`);
+  }
+  // A former member sees the same entry during the outage, and nothing after it.
+  assert.deepEqual(await shown(outages["HTTP 503"]), entryOnly);
+  assert.equal(await shown(notFound), null);
+});
+
+test("an account with no GitHub credential gets the bare entry without one GitHub call, and is told what is missing", { skip: requiresDatabase }, async () => {
+  requireTestDeps();
+  const person = await upsertAccount!({ provider: "github", provider_user_id: "acct-no-credential", login: "EmmyMay", display_name: "EmmyMay" });
+  const room = await createProjectWithName!("github.com/acct/no-credential");
+  const unsupported = await createProjectWithName!("gitlab.com/acct/no-credential");
+  for (const { id, display_name } of [room, unsupported]) {
+    await upsertAccountRoomRecent!({ accountId: person.id, roomId: id, displayName: display_name, source: "open_room" });
+  }
+  const marks = async () => {
+    githubCalls = 0;
+    const rooms = await getAccountRoomsForAccount!(person.id, { login: person.login });
+    return rooms.map((entry) => [entry.room_id, entry.access_unconfirmed, entry.access_needs_credential]);
+  };
+  assert.deepEqual(await marks(), [[room.id, true, true]]);
+  assert.equal(githubCalls, 0);
+  // Signed in again: now GitHub decides, and an outage is only an outage.
+  await signIn(person.id);
+  answerGitHub = () => new Response("unavailable", { status: 503 });
+  assert.deepEqual(await marks(), [[room.id, true, undefined]]);
+  assert.ok(githubCalls > 0);
+  answerGitHub = roleConfirmed;
+  const { clearGitHubRepoAccessCacheForRoom } = await import("../github/repo-access.js");
+  clearGitHubRepoAccessCacheForRoom(room.id);
+  assert.deepEqual(await marks(), [[room.id, undefined, undefined]]);
 });

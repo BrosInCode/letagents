@@ -7,6 +7,10 @@ const sidebarSource = readFileSync(fileURLToPath(new URL(
   "../src/components/desktop/sidebar/DesktopSidebar.vue",
   import.meta.url,
 )), "utf8");
+const switcherLogicSource = readFileSync(fileURLToPath(new URL(
+  "../src/composables/useSidebarRoomSwitcher.ts",
+  import.meta.url,
+)), "utf8");
 const sidebarStyles = readFileSync(fileURLToPath(new URL(
   "../src/styles/app-shell/sidebar.css",
   import.meta.url,
@@ -71,6 +75,6 @@ describe("desktop sidebar search contract", () => {
   });
 
   it("delegates shortcut handling to canOpenRoomSwitcher predicate with lazy modal evaluation", () => {
-    assert.match(sidebarSource, /canOpenRoomSwitcher\(\s*\{[\s\S]*?event,[\s\S]*?hasOpenModal:\s*\(\)\s*=>\s*Boolean\(document\.querySelector\('\[role="dialog"\]\[aria-modal="true"\]'\)\),[\s\S]*?isSwitcherOpen:\s*switcherOpen\.value,[\s\S]*?\}\)/);
+    assert.match(switcherLogicSource, /canOpenRoomSwitcher\(\s*\{[\s\S]*?event,[\s\S]*?hasOpenModal:\s*\(\)\s*=>\s*Boolean\(document\.querySelector\('\[role="dialog"\]\[aria-modal="true"\]'\)\),[\s\S]*?isSwitcherOpen:\s*switcherOpen\.value,[\s\S]*?\}\)/);
   });
 });

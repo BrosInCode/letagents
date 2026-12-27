@@ -26,6 +26,7 @@ import {
 } from "../desktop-chat-message/github-event";
 import type { GitHubEventPresentation } from "../desktop-chat-message/types";
 import type { RoomTab, RoomTabId } from "./types";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 type RoomTabIndicatorTone = NonNullable<NonNullable<RoomTab["indicator"]>["tone"]>;
 
@@ -141,7 +142,7 @@ export function useDesktopRoomGitHubEvents(options: {
       eventsPage.value = mergeDesktopGitHubEventsPage(eventsPage.value, nextPage);
     } catch (error) {
       if (options.room.value.identifier !== identifier || activityUnread.scope !== scope) return;
-      eventsError.value = error instanceof Error ? error.message : "GitHub events could not be loaded.";
+      eventsError.value = safeUserVisibleErrorDetail(error, "GitHub events could not be loaded.");
     } finally {
       if (options.room.value.identifier === identifier && activityUnread.scope === scope) eventsLoading.value = false;
     }
@@ -167,7 +168,7 @@ export function useDesktopRoomGitHubEvents(options: {
       );
     } catch (error) {
       if (options.room.value.identifier !== identifier || activityUnread.scope !== scope) return;
-      eventsError.value = error instanceof Error ? error.message : "Older GitHub events could not be loaded.";
+      eventsError.value = safeUserVisibleErrorDetail(error, "Older GitHub events could not be loaded.");
     } finally {
       if (options.room.value.identifier === identifier && activityUnread.scope === scope) eventsLoadingOlder.value = false;
     }

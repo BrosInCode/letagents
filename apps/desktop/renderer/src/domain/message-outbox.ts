@@ -8,6 +8,7 @@ import type {
 } from "../../../electron/ipc-types";
 import { desktopIpc } from "../ipc/index.js";
 import { restoreDesktopMessageDraftText } from "./desktop-message-drafts.js";
+import { safeUserVisibleErrorDetail } from "./user-visible-error";
 
 export interface OutgoingMessage {
   roomIdentifier: string;
@@ -347,15 +348,13 @@ export async function persistAndEnqueueDesktopMessage(
   });
 }
 
-const ELECTRON_IPC_ERROR_PREFIX = /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/;
 const PRECOMMIT_REFUSAL_MARKER = "precommit_refusal:";
 
 export function parseOutgoingSendError(error: unknown): {
   status: "uncertain" | "refused";
   message: string;
 } {
-  const raw = error instanceof Error ? error.message : "Could not confirm delivery.";
-  const withoutIpc = raw.replace(ELECTRON_IPC_ERROR_PREFIX, "").trim();
+  const withoutIpc = safeUserVisibleErrorDetail(error, "Could not confirm delivery.");
   const refusalIndex = withoutIpc.indexOf(PRECOMMIT_REFUSAL_MARKER);
   if (refusalIndex >= 0) {
     const cleaned = withoutIpc.slice(refusalIndex + PRECOMMIT_REFUSAL_MARKER.length).trim()

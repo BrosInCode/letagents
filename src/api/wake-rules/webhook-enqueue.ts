@@ -155,6 +155,38 @@ async function enqueueMcpEventMatchTx(
  * an hourly budget is spent, when the budget has room again. One match at a
  * time per rule. An MCP event is never folded (see above).
  */
+/**
+ * A local rule's match: one queued row per rule, later matches fold into it
+ * (the newest message, a count). It carries no sender or text: the agent's
+ * own MCP server claims ids only and reads the message in the room. No send
+ * budget applies, since nothing leaves the server; the MCP server paces its
+ * wakes itself.
+ */
+async function enqueueLocalMatchTx(
+  tx: MessageCreateTransaction,
+  rule: Pick<RuleRow, "id" | "owner_account_id">,
+  message: Pick<MessageRow, "room_id" | "number">,
+  now: Date,
+): Promise<WakeWebhookEnqueueResult> {
+  const nowIso = now.toISOString();
+  const result = await tx.execute<{ inserted: boolean }>(sql`
+    INSERT INTO wake_webhook_deliveries (
+      id, rule_id, room_id, kind, purpose, message_number, first_message_number, sender, text_preview, match_count, state, attempt_count,
+      scheduled_at, next_attempt_at, created_at, updated_at, owner_account_id, host_fingerprint, held_by_cap
+    ) VALUES (
+      ${`whd_${randomUUID().replace(/-/g, "")}`}, ${rule.id}, ${message.room_id}, 'local', 'message', ${message.number}, ${message.number},
+      '', '', 1, 'queued', 0, ${nowIso}, ${nowIso}, ${nowIso}, ${nowIso}, ${rule.owner_account_id}, NULL, false
+    )
+    ON CONFLICT (rule_id, purpose) WHERE state = 'queued' DO UPDATE
+       SET message_number = GREATEST(wake_webhook_deliveries.message_number, EXCLUDED.message_number),
+           first_message_number = LEAST(COALESCE(wake_webhook_deliveries.first_message_number, wake_webhook_deliveries.message_number), EXCLUDED.first_message_number),
+           match_count = wake_webhook_deliveries.match_count + 1,
+           updated_at = EXCLUDED.updated_at
+    RETURNING (xmax = 0) AS inserted
+  `);
+  return result.rows[0]?.inserted ? "queued" : "coalesced";
+}
+
 export async function enqueueWakeWebhookMatchTx(
   tx: MessageCreateTransaction,
   rule: Pick<RuleRow, "id" | "delivery_kind" | "owner_account_id" | "delivery_host_fingerprint">,
@@ -163,6 +195,7 @@ export async function enqueueWakeWebhookMatchTx(
 ): Promise<WakeWebhookEnqueueResult> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`wake-webhook:${rule.id}`}, 0))`);
   if (rule.delivery_kind === "mcp_event") return enqueueMcpEventMatchTx(tx, rule, message, now);
+  if (rule.delivery_kind === "local") return enqueueLocalMatchTx(tx, rule, message, now);
   const nowIso = now.toISOString();
   const sender = oneLine(message.sender, WAKE_WEBHOOK_SENDER_MAX);
   const preview = wakeWebhookTextPreview(message.text);
@@ -279,6 +312,54 @@ export async function enqueueWakeWebhooksForMessageTx(
     return wanted.length;
   }).catch((error: unknown) => {
     console.warn(`[wake webhooks] could not queue deliveries for message ${message.number} in ${message.room_id}`,
+      error instanceof Error ? error.message : error);
+    return 0;
+  });
+}
+
+/**
+ * Receipts that routing adds after the send (a Jev election, or the deferred
+ * heuristic when Jev did not answer) are routing decisions too: a
+ * `mentions_me` rule of an agent they newly route to matches, exactly as a
+ * send-time receipt would have. Runs in the routing job's transaction, with
+ * the agent keys it just inserted receipts for, so an agent already routed
+ * at send time is never matched twice. `any` rules matched at send time.
+ */
+export async function enqueueWakeDeliveriesForDeferredReceiptsTx(
+  tx: MessageCreateTransaction,
+  input: { roomId: string; messageNumber: number; agentKeys: readonly string[] },
+): Promise<number> {
+  const agentKeys = [...new Set(input.agentKeys)];
+  if (agentKeys.length === 0) return 0;
+  // Every read and write in a savepoint: a failure here never rolls back the
+  // routing job (its receipts and its completion), which would hold the room.
+  return tx.transaction(async (savepoint) => {
+    const rules = (await savepoint.execute<RuleRow>(sql`
+      SELECT id, agent_key, agent_name, arguments, delivery_kind, owner_account_id, delivery_host_fingerprint
+        FROM agent_wake_rules
+       WHERE room_id = ${input.roomId} AND event = 'room.message' AND status = 'active'
+         AND (expires_at IS NULL OR expires_at > now())
+         AND agent_key IN (${sql.join(agentKeys.map((key) => sql`${key}`), sql`, `)})
+         AND arguments->'mentions_me' = 'true'::jsonb
+    `)).rows;
+    if (rules.length === 0) return 0;
+    const [message] = (await savepoint.execute<Pick<MessageRow, "room_id" | "number" | "sender" | "text"> & {
+      publisher_agent_key: string | null; publisher_account_id: string | null; restricted: boolean;
+    }>(sql`
+      SELECT room_id, number, sender, text, publisher_agent_key, publisher_account_id,
+             (visibility IS NOT NULL OR rental_session_id IS NOT NULL) AS restricted
+        FROM messages WHERE room_id = ${input.roomId} AND number = ${input.messageNumber}
+    `)).rows;
+    if (!message || message.restricted) return 0;
+    // As at send time: an agent's own message never wakes it, and an MCP Events
+    // subscription never gets its own person's workers' posts back.
+    const wanted = rules.filter((rule) => rule.agent_key !== message.publisher_agent_key
+      && !(rule.delivery_kind === "mcp_event" && message.publisher_agent_key
+        && message.publisher_account_id && rule.owner_account_id === message.publisher_account_id));
+    for (const rule of wanted) await enqueueWakeWebhookMatchTx(savepoint, rule, message);
+    return wanted.length;
+  }).catch((error: unknown) => {
+    console.warn(`[wake webhooks] could not queue deliveries for routed message ${input.messageNumber} in ${input.roomId}`,
       error instanceof Error ? error.message : error);
     return 0;
   });

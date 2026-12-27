@@ -230,6 +230,7 @@ test("account room route returns parent rooms with nested focus rooms", async ()
               room_id: "github.com/owner/repo/focus/task_1",
               display_name: "Focus: task_1",
               kind: "focus",
+              archived: true,
               parent_room_id: "github.com/owner/repo",
               focus_key: "task_1",
               source_task_id: "task_1",
@@ -345,6 +346,7 @@ test("account room route returns parent rooms with nested focus rooms", async ()
             id: "github.com/owner/repo/focus/task_1",
             display_name: "Focus: task_1",
             name: "github.com/owner/repo/focus/task_1",
+            archived: true,
             kind: "focus",
             parent_room_id: "github.com/owner/repo",
             focus_key: "task_1",
@@ -362,6 +364,7 @@ test("account room route returns parent rooms with nested focus rooms", async ()
             id: branchRoomId,
             display_name: "Branch: codex/GitRooms",
             name: branchRoomId,
+            archived: false,
             kind: "focus",
             parent_room_id: "github.com/owner/repo",
             focus_key: "git:branch:Y29kZXgvR2l0Um9vbXM",
@@ -661,4 +664,25 @@ test("delete route deletes account-owned invite rooms", async () => {
     room_id: "ABCD-1234",
     deleted: true,
   });
+});
+
+test("account room route says when a room's access is unconfirmed, and only then", async () => {
+  const handlers = captureAccountRoomHandlers();
+  const listed = { kind: "main", display_name: "repo", latest_message_id: null, latest_message_at: null, focus_rooms: [] };
+  registerAccountRoomRoutes(handlers as never, {
+    getAccountRoomsForAccount: async () => [
+      { ...listed, room_id: "github.com/owner/undecided", access_unconfirmed: true },
+      { ...listed, room_id: "github.com/owner/locked", access_unconfirmed: true, access_needs_credential: true },
+      { ...listed, room_id: "github.com/owner/empty" },
+    ],
+    getGitRoomBindingsForRooms: async () => new Map(),
+  } as never);
+  const res = responseStub();
+  await handlers.getHandler()({ query: {}, sessionAccount: { account_id: "acct_1", login: "EmmyMay" } }, res);
+  const rooms = (res.body as { rooms: Array<Record<string, unknown>> }).rooms;
+  assert.deepEqual(rooms.map((room) => [room.room_id, "access_unconfirmed" in room, "access_needs_credential" in room, room.latest_message_id, room.focus_rooms]), [
+    ["github.com/owner/undecided", true, false, null, []],
+    ["github.com/owner/locked", true, true, null, []],
+    ["github.com/owner/empty", false, false, null, []],
+  ]);
 });

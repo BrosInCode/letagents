@@ -161,6 +161,8 @@ import DesktopSelectField from "../controls/DesktopSelectField.vue";
 import RentProviderDashboard from "./RentProviderDashboard.vue";
 import SupervisedAgentsUnavailableNotice from "./SupervisedAgentsUnavailableNotice.vue";
 import { supervisedAgentsSupported, thisComputerLabel } from "../../../domain/supervised-agents-support";
+import { safeUserVisibleErrorDetail, errorTextForMatching } from "../../../domain/user-visible-error";
+import { isDesktopIpcError } from "../../../../../electron/ipc-error.js";
 
 const props = defineProps<{ rooms: DesktopAccountRoomEntry[]; initialRole?: "renter" | "provider" }>();
 type ViewState = "loading" | "ready" | "error";
@@ -276,7 +278,7 @@ async function submitRequest(): Promise<void> {
     taskTitle.value = "";
     taskPrompt.value = "";
   } catch (error) {
-    requestError.value = error instanceof Error ? error.message : "Could not send this request.";
+    requestError.value = safeUserVisibleErrorDetail(error, "Could not send this request.");
   } finally {
     submitting.value = false;
   }
@@ -287,11 +289,11 @@ function runtimeLabel(provider: DesktopRentalMarketplaceProvider): string { retu
 function providerSummary(provider: DesktopRentalMarketplaceProvider): string { return `${runtimeLabel(provider)} available`; }
 function availabilityLabel(value: DesktopRentalMarketplaceProvider["availability"]): string { return value === "available" ? "Available" : value === "busy" ? "Busy" : "Offline"; }
 function marketplaceErrorMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message : "";
+  const message = errorTextForMatching(error);
   if (message.includes("response_not_json") || message.includes("Rental marketplace failed")) {
     return "This build is not connected to a rental-enabled API.";
   }
-  if (message.includes("Authentication required") || message.includes("401")) {
+  if ((isDesktopIpcError(error) && error.code === "unauthorized") || message.includes("Authentication required") || message.includes("401")) {
     return "Sign in to see available providers.";
   }
   return "Could not load rental availability. Check your connection and try again.";

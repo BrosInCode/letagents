@@ -118,15 +118,17 @@ if (testDatabaseUrl) {
 const v1 = (room: string, suffix = "") => `${origin}/api/v1/rooms/${encodeURIComponent(room)}/jobs${suffix}`;
 const agentRoute = (room: string, suffix: string) => `${origin}/rooms/${encodeURIComponent(room)}/jobs/${suffix}`;
 
-async function call(url: string, init: { method?: string; cookie?: string; token?: string; body?: unknown } = {}) {
+/** `body` is sent as JSON; `json` is JSON text sent as it is. */
+async function call(url: string, init: { method?: string; cookie?: string; token?: string; body?: unknown; json?: string } = {}) {
+  const payload = init.json ?? (init.body === undefined ? undefined : JSON.stringify(init.body));
   const res = await fetch(url, {
-    method: init.method ?? (init.body === undefined ? "GET" : "POST"),
+    method: init.method ?? (payload === undefined ? "GET" : "POST"),
     headers: {
       ...(init.cookie ? { cookie: init.cookie, origin } : {}),
       ...(init.token ? { authorization: `Bearer ${init.token}` } : {}),
-      ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+      ...(payload === undefined ? {} : { "content-type": "application/json" }),
     },
-    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+    ...(payload === undefined ? {} : { body: payload }),
   });
   return { status: res.status, body: await res.json() as Record<string, any> };
 }
@@ -362,9 +364,12 @@ test("an instruction cannot carry a job id or a footer-like line", { skip }, asy
 
 test("deep or prototype-shaped input is refused as invalid input, not a server fault", { skip }, async () => {
   const eve = await member("eve");
-  let deepSchema: Record<string, unknown> = { type: "string" };
-  for (let i = 0; i < 5_000; i++) deepSchema = { type: "array", items: deepSchema };
-  const deep = await start(eve, { instruction: "x", resultSchema: deepSchema });
+  // Built as text: JSON.stringify recurses, so on a small stack it overflows
+  // here in the client and nothing reaches the server.
+  const nested = (open: string, leaf: string, close: string) => `${open.repeat(5_000)}${leaf}${close.repeat(5_000)}`;
+  const startText = (json: string) => call(v1(roomId), { cookie: eve.cookie, json });
+
+  const deep = await startText(`{"instruction":"x","resultSchema":${nested('{"type":"array","items":', '{"type":"string"}', "}")}}`);
   assert.equal(deep.status, 400);
   assert.equal(deep.body.code, "invalid_input");
 
@@ -379,9 +384,7 @@ test("deep or prototype-shaped input is refused as invalid input, not a server f
     assert.equal(res.body.code, "invalid_input", name);
   }
 
-  let deepInput: unknown = 1;
-  for (let i = 0; i < 5_000; i++) deepInput = [deepInput];
-  const input = await start(eve, { instruction: "x", input: deepInput });
+  const input = await startText(`{"instruction":"x","input":${nested("[", "1", "]")}}`);
   assert.equal(input.status, 400);
   assert.equal(input.body.code, "invalid_input");
 });

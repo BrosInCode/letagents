@@ -7,6 +7,8 @@ import test from "node:test";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { REQUIRE_BUNDLED_RUNTIME_SEALS_ENV } from "./windows-packaging.mjs";
+
 const scriptsDirectory = dirname(fileURLToPath(import.meta.url));
 const desktopRoot = resolve(scriptsDirectory, "../..");
 const repositoryRoot = resolve(desktopRoot, "../..");
@@ -58,6 +60,13 @@ test("the Windows release job installs, smoke-checks and uploads the installer w
   }
   assert.match(job.steps[packageStep].run, /LETAGENTS_PROCESS_TREE_HELPER_BUILD="\$\{RUNNER_TEMP\}\/process-tree\/letagents-process-tree\.exe"/);
   assert.match(job.steps[packageStep].run, /LETAGENTS_DAEMON_PIPE_ADDON_BUILD="\$\{RUNNER_TEMP\}\/daemon-pipe\/letagents-daemon-pipe\.node"/);
+  // The release fails when the bundled MCP runtime would refuse those pieces. It is exported
+  // before the packager runs, on every trigger, and the packager reads the same name.
+  const packageCommands = job.steps[packageStep].run.split("\n").map(line => line.trim());
+  const requireSeals = packageCommands.indexOf(`export ${REQUIRE_BUNDLED_RUNTIME_SEALS_ENV}=1`);
+  assert.ok(requireSeals >= 0 && requireSeals < packageCommands.indexOf("npm --prefix apps/desktop run package:win"));
+  assert.equal(job.steps[packageStep].if, undefined);
+  assert.equal(job.steps[packageStep]["continue-on-error"], undefined);
   const openCode = job.steps.find(step => step.name === "Install the locked OpenCode runtime").run;
   assert.match(openCode, /LETAGENTS_OPENCODE_BIN=\$\{RUNNER_TEMP\}\/opencode\/node_modules\/opencode-ai\/bin\/opencode\.exe/);
 });

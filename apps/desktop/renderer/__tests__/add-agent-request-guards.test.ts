@@ -176,6 +176,9 @@ test("provider switching invalidates an in-flight setup preflight", async (t) =>
     assert.equal(preflightCalls, before + 1, "actual repository/ref changes refresh setup");
   }
 
+  // The last ref change's check settles before the person clicks again.
+  for (let tick = 0; tick < 10 && setup.loadingPreflight.value; tick++) await Promise.resolve();
+  assert.equal(setup.loadingPreflight.value, false);
   const sameProviderSnapshot = setup.preflight.value;
   actions.selectProvider("cursor");
   assert.equal(setup.preflight.value, sameProviderSnapshot, "clicking the selected provider is a no-op");

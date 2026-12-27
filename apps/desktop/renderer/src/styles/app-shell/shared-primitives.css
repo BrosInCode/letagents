@@ -91,15 +91,26 @@
   font-weight: 600;
 }
 
+/* The strongest action in both themes: the text colour as the fill, the page
+   colour as the label. A fixed light fill was a pale pill on a light page. */
 .primary-button {
-  background: #f5f5f5;
-  color: #09090b;
-  border-color: rgba(255, 255, 255, 0.24);
+  background: var(--text);
+  color: var(--bg);
+  border-color: transparent;
 }
 
 .primary-button:disabled {
   opacity: 0.55;
   cursor: wait;
+}
+
+/* 01-base.css removes every button outline; keyboard focus needs a ring. The
+   onboarding's own primary button shows focus with its sweep (first-run.css).
+   :where() keeps this at one class, so a surface with its own focus style
+   (the App Agent's glow) still wins. */
+:where(.primary-button:not(.onboarding-primary), .ghost-button):focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
 }
 
 .ghost-button {

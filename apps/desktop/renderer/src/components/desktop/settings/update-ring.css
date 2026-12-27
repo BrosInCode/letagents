@@ -1,0 +1,93 @@
+.update-ring {
+  --update-ring-ink: var(--blue);
+  display: block;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
+.update-ring[data-state="ready"],
+.update-ring[data-state="current"] { --update-ring-ink: var(--green); }
+.update-ring[data-state="installing"] { --update-ring-ink: var(--text-secondary); }
+.update-ring[data-state="error"] { --update-ring-ink: var(--red); }
+.update-ring[data-state="off"] { --update-ring-ink: var(--text-muted); }
+
+.update-ring circle,
+.update-ring path {
+  fill: none;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.update-ring-track {
+  stroke: var(--border-strong);
+}
+
+.update-ring-arc {
+  stroke: var(--update-ring-ink);
+  stroke-dasharray: var(--progress, 0) 1;
+  transform: rotate(-90deg);
+  transform-origin: 9px 9px;
+  transition: stroke-dasharray 320ms var(--ease-out), stroke 200ms ease;
+}
+
+.update-ring-check {
+  stroke: var(--update-ring-ink);
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  transition: stroke-dashoffset 280ms var(--ease-out) 200ms, stroke 200ms ease;
+}
+
+.update-ring:is([data-state="ready"], [data-state="current"]) .update-ring-check {
+  stroke-dashoffset: 0;
+}
+
+.update-ring-alert {
+  stroke: var(--update-ring-ink);
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.update-ring[data-state="error"] .update-ring-alert {
+  opacity: 1;
+}
+
+.update-ring:is([data-state="checking"], [data-state="installing"]) .update-ring-arc {
+  animation: update-ring-turn 800ms linear infinite;
+}
+
+@keyframes update-ring-turn {
+  from { transform: rotate(-90deg); }
+  to { transform: rotate(270deg); }
+}
+
+/* A state's words leave quickly and the next ones arrive: old out first,
+   so two lines never overlap. Shared by the sidebar row and Settings. */
+.update-swap-enter-active { transition: opacity 180ms ease, filter 180ms ease, transform 220ms var(--ease-out); }
+.update-swap-leave-active { transition: opacity 90ms ease, filter 90ms ease; }
+.update-swap-enter-from { opacity: 0; filter: blur(2px); transform: translateY(3px); }
+.update-swap-leave-to { opacity: 0; filter: blur(2px); }
+
+@media (prefers-reduced-motion: reduce) {
+  .update-swap-enter-active,
+  .update-swap-leave-active {
+    transition: opacity 120ms ease;
+  }
+
+  .update-swap-enter-from,
+  .update-swap-leave-to {
+    filter: none;
+    transform: none;
+  }
+
+  .update-ring-arc,
+  .update-ring-check {
+    transition: none;
+  }
+
+  .update-ring:is([data-state="checking"], [data-state="installing"]) .update-ring-arc {
+    animation: none;
+  }
+}

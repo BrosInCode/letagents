@@ -18,6 +18,7 @@ import { heldWorkerConnection } from "../../worker-call-context.js";
 import { apiCall, isMissingRouteError } from "./api.js";
 import { agentInstanceUuid } from "./identity.js";
 import { currentSessionScope, type McpSessionScope } from "./session-scope.js";
+import { autoLocalWakeEnabled, localWakeHost, type LocalWakeHost } from "./local-wake/index.js";
 
 export type WakeUpStatus = "polling_only" | "webhook" | "email" | "mcp_events";
 export type WakeUpPlatform = "grok" | "chatgpt" | "generic";
@@ -26,7 +27,25 @@ export interface WakeUp {
   status: WakeUpStatus;
   /** What the bot does about it, in plain words; under 400 characters. */
   how: string;
+  /**
+   * Set when this local MCP server can wake the agent's own chat (Claude Code,
+   * Codex, Antigravity) for its wake rules, and whether this server sets the
+   * chat's mention rule by itself.
+   */
+  local_wake?: { host: LocalWakeHost; how: string };
 }
+
+/** The same, when this server sets the mention rule by itself (runtime/local-wake/auto.ts). */
+export const LOCAL_WAKE_AUTO_HOW = "A room message for you (a mention, a reply to you, a message Jev routes to you) wakes this chat "
+  + "after you end your turn: this server adds room.message {mentions_me: true} for you once you use a room tool with "
+  + "your worker_id, and renews it while it runs (LETAGENTS_LOCAL_WAKE_AUTO=0 turns this off). For other waits (CI, a review, a task, a later time), add a wake rule "
+  + "with add_wake_rule and end your turn: LetAgents wakes you here with a short \"LetAgents wake\" note when it fires.";
+
+export const LOCAL_WAKE_HOW = "For a wait (CI, a review, a task, a later time), add a wake rule with add_wake_rule and end "
+  + "your turn: LetAgents wakes you in this chat with a short \"LetAgents wake\" note when it fires. "
+  + "To be woken the same way when a room message is for you after you end your turn, add room.message "
+  + "{mentions_me: true} with no webhook or email (it lasts 24 hours; add it again to renew it). "
+  + "Without it, room messages need the way above.";
 
 /** The one step after a join that left the chat without a worker in the room. */
 export const JOIN_NEXT_STEP =
@@ -118,7 +137,14 @@ export function describeWakeUp(input: {
   agentName: string | null | undefined;
   agentKeys: Iterable<string>;
   rules: readonly WakeRule[];
+  /** The chat app this local MCP server can wake, if any. */
+  localWakeHost?: LocalWakeHost | null;
+  /** This server sets the mention rule by itself. */
+  localWakeAuto?: boolean;
 }): WakeUp {
+  const local = input.localWakeHost
+    ? { local_wake: { host: input.localWakeHost, how: input.localWakeAuto ? LOCAL_WAKE_AUTO_HOW : LOCAL_WAKE_HOW } }
+    : {};
   const keys = new Set(input.agentKeys);
   const found = new Set<Exclude<WakeUpStatus, "polling_only">>();
   for (const rule of input.rules) {
@@ -127,8 +153,8 @@ export function describeWakeUp(input: {
     if (status) found.add(status);
   }
   const status = STATUS_ORDER.find((candidate) => found.has(candidate));
-  if (status) return { status, how: DELIVERY_HOW[status] };
-  return { status: "polling_only", how: pollingOnlyHow(wakeUpPlatform(input.clientName), input.roomId, input.agentName) };
+  if (status) return { status, how: DELIVERY_HOW[status], ...local };
+  return { status: "polling_only", how: pollingOnlyHow(wakeUpPlatform(input.clientName), input.roomId, input.agentName), ...local };
 }
 
 /**
@@ -153,7 +179,10 @@ export async function wakeUpForAgents(input: {
   } catch (error) {
     if (!isMissingRouteError(error)) return null;
   }
-  return describeWakeUp({ clientName, roomId: input.roomId, agentName: input.agentName, agentKeys: keys, rules });
+  return describeWakeUp({
+    clientName, roomId: input.roomId, agentName: input.agentName, agentKeys: keys, rules, localWakeHost: localWakeHost(),
+    localWakeAuto: autoLocalWakeEnabled(),
+  });
 }
 
 /**

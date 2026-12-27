@@ -4,8 +4,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { parse } from "@vue/compiler-sfc";
 import ts from "typescript";
-import { createServer } from "vite";
-import { createRenderer, ssrContextKey } from "vue";
+import { mountApp } from "./mount-app";
 
 // App.vue fills one shared context in order: each composable reads the names it
 // needs at once from the context, and later names only through `app.` inside
@@ -62,66 +61,14 @@ test("each App.vue composable reads at once only names that earlier composables 
 });
 
 test("App.vue mounts and unmounts with a stub desktop bridge without an error", async () => {
-  const stubCalls: string[] = [];
-  // Subscriptions (onX) hand back an unsubscribe function; every other call resolves empty.
-  const method = (path: string) => new Proxy(function () {}, {
-    apply: () => { stubCalls.push(path); return /\.on[A-Z]/.test(path) ? () => {} : Promise.resolve(undefined); },
-  });
-  const namespace = (path: string) => new Proxy({}, {
-    get: (_target, key) => (typeof key === "symbol" || key === "then" ? undefined : method(`${path}.${String(key)}`)),
-    has: () => true,
-  });
-  const bridge = new Proxy({}, {
-    get: (_target, key) => (typeof key === "symbol" || key === "then" ? undefined : namespace(String(key))),
-    has: () => true,
-  });
-  const storage = new Map<string, string>();
-  const localStorage = {
-    getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => { storage.set(key, value); },
-    removeItem: (key: string) => { storage.delete(key); },
-  };
-  const element = () => ({ style: {}, setAttribute() {}, appendChild() {}, content: {}, classList: { add() {}, remove() {} } });
-  const globals = globalThis as Record<string, unknown>;
-  const previous = { window: globals.window, document: globals.document, localStorage: globals.localStorage };
-  const onUnhandled = () => {};
-  process.on("unhandledRejection", onUnhandled);
-  Object.assign(globals, {
-    window: Object.assign(new EventTarget(), {
-      letagentsDesktop: bridge, localStorage,
-      setInterval: () => 1, clearInterval: () => {}, setTimeout, clearTimeout,
-      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    }),
-    document: {
-      hasFocus: () => true, hidden: false, visibilityState: "visible",
-      addEventListener() {}, removeEventListener() {}, querySelector: () => null, querySelectorAll: () => [],
-      documentElement: { style: {}, classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, dataset: {} },
-      body: { style: {}, appendChild() {}, classList: { add() {}, remove() {} } }, head: { appendChild() {} },
-      createElement: element, createElementNS: element, createTextNode: () => ({}), createComment: () => ({}),
-    },
-    localStorage,
-  });
-  const vite = await createServer({ root: fileURLToPath(new URL("../..", import.meta.url)), appType: "custom", logLevel: "silent", server: { middlewareMode: true } });
+  const mounted = await mountApp();
   try {
-    const App = (await vite.ssrLoadModule("/renderer/src/App.vue")).default;
-    const errors: string[] = [];
-    const renderer = createRenderer<any, any>({
-      patchProp() {}, insert() {}, remove() {}, createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
-      setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null, setScopeId() {}, cloneNode: (node: unknown) => node,
-    });
-    const app = renderer.createApp(App);
-    app.provide(ssrContextKey, { modules: new Set() });
-    app.config.errorHandler = (error, _instance, info) => { errors.push(`${info}: ${error instanceof Error ? error.message : String(error)}`); };
-    app.config.warnHandler = () => {};
-    app.mount({});
     await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.deepEqual(errors, [], "setup and mount finish without an error");
-    assert.ok(stubCalls.includes("room.getNeedsYou") && stubCalls.includes("auth.getStatus"), "the mounted app talks to the bridge");
-    app.unmount();
-    assert.deepEqual(errors, [], "unmount finishes without an error");
+    assert.deepEqual(mounted.errors, [], "setup and mount finish without an error");
+    assert.ok(mounted.calls.includes("room.getNeedsYou") && mounted.calls.includes("auth.getStatus"), "the mounted app talks to the bridge");
+    mounted.unmount();
+    assert.deepEqual(mounted.errors, [], "unmount finishes without an error");
   } finally {
-    await vite.close();
-    process.off("unhandledRejection", onUnhandled);
-    Object.assign(globals, previous);
+    await mounted.close();
   }
 });

@@ -142,6 +142,8 @@ function toAccountRoomResponse(
         gitRoomBindings?.get(focusRoom.room_id)
       )
     ),
+    ...(room.access_unconfirmed ? { access_unconfirmed: true } : {}),
+    ...(room.access_needs_credential ? { access_needs_credential: true } : {}),
   };
 }
 

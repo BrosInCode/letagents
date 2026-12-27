@@ -1,6 +1,7 @@
 import { getCurrentScope, onScopeDispose, ref, type Ref } from "vue";
 import type { DesktopAuthStatus } from "../../../electron/ipc-types";
 import { desktopIpc } from "../ipc/index.js";
+import { safeUserVisibleErrorDetail } from "../domain/user-visible-error";
 
 interface DesktopAuthFlowOptions {
   authStatus?: Ref<DesktopAuthStatus | null>;
@@ -67,7 +68,7 @@ export function useDesktopAuthFlow(options: DesktopAuthFlowOptions) {
       scheduleAuthPoll();
     } catch (error) {
       if (generation !== authGeneration) return;
-      authFeedback.value = error instanceof Error ? error.message : "Could not start sign-in.";
+      authFeedback.value = safeUserVisibleErrorDetail(error, "Could not start sign-in.");
     } finally {
       if (generation === authGeneration) authBusy.value = false;
     }
@@ -81,7 +82,7 @@ export function useDesktopAuthFlow(options: DesktopAuthFlowOptions) {
       await desktopIpc.auth.openVerification(url);
     } catch (error) {
       if (generation !== authGeneration) return;
-      authFeedback.value = error instanceof Error ? error.message : "Could not open your browser.";
+      authFeedback.value = safeUserVisibleErrorDetail(error, "Could not open your browser.");
     } finally {
       if (generation === authGeneration) authBusy.value = false;
     }
@@ -102,7 +103,7 @@ export function useDesktopAuthFlow(options: DesktopAuthFlowOptions) {
     } catch (error) {
       if (generation !== authGeneration) return;
       authStatus.value = previousStatus;
-      authFeedback.value = error instanceof Error ? error.message : "Could not cancel GitHub sign-in.";
+      authFeedback.value = safeUserVisibleErrorDetail(error, "Could not cancel GitHub sign-in.");
       scheduleAuthPoll();
     } finally {
       if (generation === authGeneration) authBusy.value = false;
@@ -167,7 +168,7 @@ export function useDesktopAuthFlow(options: DesktopAuthFlowOptions) {
       if (authStatus.value?.pendingDeviceAuth) {
         retryApproval();
       } else if (!expired) {
-        authFeedback.value = error instanceof Error ? error.message : "Could not finish sign-in.";
+        authFeedback.value = safeUserVisibleErrorDetail(error, "Could not finish sign-in.");
       }
     } finally {
       if (pollingGeneration === generation) pollingGeneration = null;
@@ -199,7 +200,7 @@ export function useDesktopAuthFlow(options: DesktopAuthFlowOptions) {
       await options.onSignedOut();
     } catch (error) {
       if (generation !== authGeneration) return;
-      authFeedback.value = error instanceof Error ? error.message : "Could not sign out.";
+      authFeedback.value = safeUserVisibleErrorDetail(error, "Could not sign out.");
     } finally {
       if (generation === authGeneration) authBusy.value = false;
     }

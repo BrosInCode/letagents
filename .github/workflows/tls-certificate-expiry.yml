@@ -1,0 +1,75 @@
+name: TLS certificate expiry
+
+# Daily alert for the public LetAgents TLS certificates (letagents.chat,
+# www.letagents.chat, x.letagents.chat). Certbot renews 30 days before expiry,
+# so fewer than 21 days left means renewals have failed for about 9 days. The
+# check reads the certificate each host serves, so it also catches a renewal
+# that nginx never loaded, and an expired or wrong certificate fails the TLS
+# handshake.
+#
+# A failed run alerts twice: it pushes the report to ntfy (NTFY_URL secret, and
+# NTFY_TOKEN if the topic needs one), and GitHub emails the failed scheduled run
+# to the person who last changed the cron line. GitHub runs schedules only from
+# the default branch, so the daily check starts once this file is on main.
+# To test the alert by hand, run the workflow with a high min_days, such as 120.
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      min_days:
+        description: Alert when fewer days than this remain
+        type: number
+        default: 21
+  pull_request:
+    paths:
+      - .github/workflows/tls-certificate-expiry.yml
+      - scripts/check-tls-certificate-expiry.mjs
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check the certificates the hosts serve
+        env:
+          TLS_MIN_DAYS: ${{ inputs.min_days || 21 }}
+          TLS_REPORT_FILE: ${{ runner.temp }}/tls-report.txt
+        run: node scripts/check-tls-certificate-expiry.mjs
+
+      - name: Push the alert to ntfy
+        if: failure() && github.event_name != 'pull_request'
+        env:
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          REPORT_FILE: ${{ runner.temp }}/tls-report.txt
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$NTFY_URL" ]; then
+            echo "::error::The NTFY_URL secret is not set, so no ntfy alert was sent."
+            exit 1
+          fi
+          if [ ! -s "$REPORT_FILE" ]; then
+            echo "The TLS certificate check stopped before it wrote a report." > "$REPORT_FILE"
+          fi
+          auth=()
+          if [ -n "$NTFY_TOKEN" ]; then
+            auth=(-H "Authorization: Bearer $NTFY_TOKEN")
+          fi
+          curl --fail --silent --show-error --retry 3 --max-time 30 \
+            "${auth[@]}" \
+            -H "Title: LetAgents TLS certificate alert" \
+            -H "Priority: high" \
+            -H "Tags: warning,lock" \
+            -H "Click: $RUN_URL" \
+            --data-binary "@$REPORT_FILE" \
+            "$NTFY_URL" > /dev/null
+          echo "ntfy alert sent."

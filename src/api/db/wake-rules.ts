@@ -96,14 +96,15 @@ export function initialNextCheckAt(input: Pick<ParsedWakeRuleInput, "event" | "a
   return input.event === "timer" ? input.arguments.at! : input.expires_at;
 }
 
-/** A delivery target (webhook or email) sealed for the rule it belongs to. */
+/** A delivery target (webhook or email) sealed for the rule it belongs to; a local rule has none. */
 export interface WakeRuleDeliverySeal {
   kind: WakeRuleDeliveryKind;
   /** Keyed fingerprint of the target (the URL without its query, or the address); part of the rule's identity. */
   targetFingerprint: string;
   /** Keyed fingerprint of the target's host (the URL's host, or the address's domain). */
   hostFingerprint: string;
-  seal(ruleId: string): EncryptedCredentials;
+  /** The sealed target; null for a `local` rule, which sends nothing. */
+  seal(ruleId: string): EncryptedCredentials | null;
   /** Webhook: the receiver's sender key, sealed for this rule, or null when it needs none. */
   sealBearer?(ruleId: string): EncryptedCredentials | null;
   /**
@@ -195,7 +196,9 @@ export async function createWakeRule(input: {
   const now = nowDate.toISOString();
   const delivery = input.delivery ?? null;
   if (delivery && (!input.credential || !input.agent.owner_account_id)) {
-    throw new WakeRuleError("A webhook or email rule needs an agent that signed in with an account.", 403);
+    throw new WakeRuleError(delivery.kind === "local"
+      ? "A local room.message rule needs an agent that signed in with an account."
+      : "A webhook or email rule needs an agent that signed in with an account.", 403);
   }
   const ownerAccountId = input.agent.owner_account_id ?? null;
   const identityKey = `${wakeRuleIdentityKey(input.rule.event, input.rule.arguments)}${delivery ? `:${delivery.kind}:${delivery.targetFingerprint}` : ""}`;
@@ -212,10 +215,11 @@ export async function createWakeRule(input: {
       eq(agent_wake_rules.identity_key, identityKey),
       inArray(agent_wake_rules.status, [...HELD_STATUSES]),
     )).limit(1);
-    if (delivery && !existing) {
+    // Local rules are bounded per agent (activePerAgent) and send nothing; the account budget is for targets outside.
+    if (delivery && delivery.kind !== "local" && !existing) {
       const [{ held }] = await tx.select({ held: sql<number>`count(*)::int` }).from(agent_wake_rules).where(and(
         eq(agent_wake_rules.owner_account_id, ownerAccountId!),
-        sql`${agent_wake_rules.delivery_kind} IS NOT NULL`,
+        sql`${agent_wake_rules.delivery_kind} IS NOT NULL AND ${agent_wake_rules.delivery_kind} <> 'local'`,
         inArray(agent_wake_rules.status, [...HELD_STATUSES]),
       ));
       if (held >= WAKE_RULE_LIMITS.deliveryRulesPerAccount) {

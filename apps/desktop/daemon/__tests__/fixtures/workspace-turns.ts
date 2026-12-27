@@ -119,10 +119,10 @@ export const card = (changes: Changes) => hasReviewableRoomContribution({ versio
  * capture is told.
  */
 export async function turn(workspace: string, startingRevision: string, work: () => void | Promise<void>,
-  evidence: { head?: string | null; tips?: string[] | null | Promise<string[] | null> } = {}) {
+  evidence: { head?: string | null; tips?: string[] | null | Promise<string[] | null>; workSince?: number; timeoutMs?: number } = {}) {
   const identity = randomUUID();
   // The daemon asks the remote it recorded, with a real `git ls-remote`.
-  const tips = await captureRecordedRemoteTips(recorded.get(workspace));
+  const tips = await captureRecordedRemoteTips(recorded.get(workspace), undefined, { timeoutMs: evidence.timeoutMs });
   const baseline = await captureWorkspaceTree(workspace, identity);
   assert.ok(baseline);
   const head = await captureWorkspaceHead(workspace);
@@ -130,7 +130,7 @@ export async function turn(workspace: string, startingRevision: string, work: ()
   await work();
   const plain = await captureWorkspacePair(workspace, startingRevision, baseline, identity);
   const own = await captureWorkspacePair(workspace, startingRevision, baseline, identity,
-    'head' in evidence ? evidence.head : head, 'tips' in evidence ? evidence.tips : tips);
+    'head' in evidence ? evidence.head : head, 'tips' in evidence ? evidence.tips : tips, evidence.workSince ?? null);
   await releaseWorkspaceTree(workspace, identity);
   // Changes since the workspace started are the plain comparison, whatever the turn did.
   assert.deepEqual(timeless(own.workspace), timeless(plain.workspace));

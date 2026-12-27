@@ -1,4 +1,5 @@
 import type { CalmNoticeInput } from "./room-activity";
+import { errorTextForMatching } from "../../../../domain/user-visible-error";
 
 /**
  * Why a file did not attach, in the room's own words. The raw error text from
@@ -18,8 +19,7 @@ const RESTART = /^Restart LetAgents Desktop to enable drag and drop attachments\
 
 /** The message main threw, without Electron's IPC wrapper or "Error:" prefixes. */
 function thrownText(error: unknown): string {
-  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  return raw.replace(/^Error invoking remote method '[^']*':\s*/, "").replace(/^(?:[A-Za-z]*Error:\s*)+/, "").trim();
+  return errorTextForMatching(error);
 }
 
 /** Map a failed attach to a known problem. Anything unknown is a plain "Couldn't attach". */

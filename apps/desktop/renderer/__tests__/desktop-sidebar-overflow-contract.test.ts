@@ -7,6 +7,10 @@ const sidebarSource = readFileSync(fileURLToPath(new URL(
   "../src/components/desktop/sidebar/DesktopSidebar.vue",
   import.meta.url,
 )), "utf8");
+const selectionFooter = readFileSync(fileURLToPath(new URL(
+  "../src/components/desktop/sidebar/SidebarSelectionFooter.vue",
+  import.meta.url,
+)), "utf8");
 const sidebarStyles = readFileSync(fileURLToPath(new URL(
   "../src/styles/app-shell/sidebar.css",
   import.meta.url,
@@ -31,9 +35,10 @@ describe("desktop sidebar overflow contract", () => {
   });
 
   it("keeps selection controls together in the fixed footer", () => {
-    const footerStart = sidebarSource.indexOf('class="sidebar-footer sidebar-selection-footer"');
+    const footerStart = sidebarSource.indexOf("<SidebarSelectionFooter");
     const navigation = sidebarSource.slice(0, footerStart);
-    const selectionFooter = sidebarSource.slice(footerStart, sidebarSource.indexOf('<div v-else class="sidebar-footer">', footerStart));
+    assert.match(sidebarSource.slice(footerStart), /^<SidebarSelectionFooter\s+v-if="selectionActive"[^<]*\/>\s*<div v-else class="sidebar-footer">/);
+    assert.match(selectionFooter, /^<template>\s*<div class="sidebar-footer sidebar-selection-footer">/);
     for (const control of ["sidebar-selection-summary", "sidebar-selection-close", "sidebar-select-visible", "sidebar-batch-mark-read"]) {
       assert.ok(selectionFooter.includes(control), `${control} stays in the footer`);
       assert.ok(!navigation.includes(control), `${control} does not replace navigation`);

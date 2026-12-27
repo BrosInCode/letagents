@@ -40,7 +40,7 @@ export function registerRoomResumeTool(server: McpServer): void {
           savedRoom.room_id,
           savedRoom.joined_via
         );
-        const agentIdentity = await ensureAgentIdentity();
+        const agentIdentity = await ensureAgentIdentity({ allowUnconfirmed: true });
 
         return jsonToolResponse(
           withJoinRoomAgentPrompt({

@@ -1,0 +1,153 @@
+/* The update row at the foot of the sidebar: one ring for every state
+   (it fills while the update downloads, draws a check when it is ready,
+   turns while the app restarts) on a quiet card, with Restart at hand. */
+
+.sidebar-update {
+  position: relative;
+  animation: sidebar-update-in 280ms var(--ease-out) both;
+}
+
+.sidebar-row.sidebar-update-card {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: center;
+  gap: 11px;
+  min-height: 50px;
+  padding: 8px 12px 8px 11px;
+  border-color: var(--border);
+  background: var(--bg-card);
+}
+
+.sidebar-row.sidebar-update-card[data-action="true"] {
+  padding-right: 92px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-row.sidebar-update-card:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-card);
+  }
+}
+
+.sidebar-update-card:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.update-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.update-title,
+.update-detail {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.update-title {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 16px;
+  letter-spacing: -.005em;
+}
+
+.update-detail {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Restart ---- */
+
+.sidebar-update-action {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  display: grid;
+  height: 26px;
+  margin-top: 3px;
+  padding: 0 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  letter-spacing: -.005em;
+  cursor: pointer;
+  transform: translateY(-50%);
+  transition: transform 120ms var(--ease-out), opacity 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.sidebar-update-action > span {
+  grid-area: 1 / 1;
+  align-self: center;
+  justify-self: center;
+  transition: opacity 120ms ease, filter 120ms ease;
+}
+
+.sidebar-update-action > span[aria-hidden="true"] {
+  opacity: 0;
+  filter: blur(2px);
+}
+
+.sidebar-update-action:active {
+  transform: translateY(-50%) scale(.96);
+}
+
+.sidebar-update-action:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.sidebar-update-action[data-confirming="true"] {
+  border-color: color-mix(in srgb, var(--red) 45%, transparent);
+  color: var(--red);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-update-action:hover {
+    border-color: var(--text-muted);
+  }
+}
+
+/* ---- Motion ---- */
+
+
+.update-action-enter-active { transition: opacity 200ms ease 160ms, transform 260ms var(--ease-out) 160ms; }
+.update-action-leave-active { transition: opacity 120ms ease; }
+.update-action-enter-from { opacity: 0; transform: translateY(-50%) translateX(6px); }
+.update-action-leave-to { opacity: 0; }
+
+@keyframes sidebar-update-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-update {
+    animation: none;
+  }
+
+  .update-action-enter-active,
+  .update-action-leave-active {
+    transition: opacity 120ms ease;
+  }
+
+  .update-action-enter-from {
+    filter: none;
+    transform: none;
+  }
+
+  .update-action-enter-from {
+    transform: translateY(-50%);
+  }
+}

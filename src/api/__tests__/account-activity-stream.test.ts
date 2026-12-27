@@ -12,7 +12,7 @@ import type { WorkingPresence } from '../account-activity/hub.js';
 type Auth = 'session' | 'owner_token' | 'agent_session' | null;
 
 /** A real HTTP server with the stream route, a fake account, and rooms it is a member of. */
-async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boolean } = {}) {
+async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boolean; undecided?: string[]; needsCredential?: string[]; accessDecided?: (roomId: string) => boolean; desktopReleases?: import('../releases/desktop-release-watch.js').DesktopReleaseAnnouncer } = {}) {
   const working = new Map<string, string[]>();
   const presence = new EventEmitter();
   const messages = new EventEmitter();
@@ -28,7 +28,7 @@ async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boole
       }
       return result;
     },
-    async loadLatest() { return new Map(); },
+    async loadLatest(roomIds) { return new Map(roomIds.map(id => [id, { latest_message_id: 'msg_7', latest_message_at: '2026-11-07T00:00:00.000Z' }])); },
   }, { coalesceMs: 5 });
   hub.attach({ presence, messages });
   const listedFor: string[] = [];
@@ -36,6 +36,7 @@ async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boole
   // answers it, `invalidate` fires its invalidation handlers.
   const readable = new Map<string, boolean | 'error'>();
   const checks: string[] = [];
+  const decidedAsks: string[] = [];
   const invalidationHandlers = new Map<string, Set<() => void>>();
   const stale = new Set<string>();
   const leaseChecksSince = new Map<string, number>();
@@ -52,6 +53,9 @@ async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boole
     mentionEvents,
     isRoomAdmin: async (accountId, roomId) => { adminChecks.push(`${accountId}:${roomId}`); return options.admin ?? false; },
     credentialStillValid: async () => credentialValid,
+    roomAccessDecided: async (_accountId, roomId) => { decidedAsks.push(roomId); return options.accessDecided?.(roomId) ?? false; },
+    undecidedRetryMs: 20,
+    ...(options.desktopReleases ? { desktopReleases: options.desktopReleases } : {}),
     openRoomAuthorization: async (_req, roomId) => {
       const handlers = invalidationHandlers.get(roomId) ?? new Set<() => void>();
       invalidationHandlers.set(roomId, handlers);
@@ -80,6 +84,7 @@ async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boole
     getAccountRoomsForAccount: (async (accountId: string) => {
       listedFor.push(accountId);
       if (options.roomsFail) throw new Error('database unavailable');
+      if (options.undecided) return [...options.undecided.map(room_id => ({ room_id, focus_rooms: [], access_unconfirmed: true, ...(options.needsCredential?.includes(room_id) ? { access_needs_credential: true } : {}) })), { room_id: 'invite-room', focus_rooms: [] }];
       return [
         { room_id: 'github.com/org/repo', focus_rooms: [{ room_id: 'focus_1' }] },
         { room_id: 'invite-room', focus_rooms: [] },
@@ -90,7 +95,7 @@ async function server(options: { auth?: Auth; roomsFail?: boolean; admin?: boole
   await new Promise(resolve => http.once('listening', resolve));
   const base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
   return {
-    base, hub, presence, working, listedFor, joinRequestEvents, mentionEvents, adminChecks, readable, checks,
+    base, hub, presence, working, listedFor, joinRequestEvents, mentionEvents, adminChecks, readable, checks, decidedAsks,
     invalidate(roomId: string) {
       stale.add(roomId);
       for (const handler of invalidationHandlers.get(roomId) ?? []) handler();
@@ -147,6 +152,54 @@ test('the stream opens with every room the account is in, focus rooms included',
   } finally { await s.close(); }
 });
 
+test('a room whose access is undecided is left out of the snapshot, and the stream closes once there is an answer', async () => {
+  let answered = false;
+  const s = await server({ undecided: ['github.com/org/a', 'github.com/org/b'], accessDecided: roomId => answered && roomId === 'github.com/org/b' });
+  s.working.set('github.com/org/a', ['MapleRidge']);
+  s.readable.set('github.com/org/a', 'error');
+  try {
+    const response = await fetch(`${s.base}/account/activity/stream`);
+    let ended = false;
+    const reading = readEvents(response, 3).then(events => { ended = true; return events; });
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(ended, false, 'the stream stays open while there is no answer');
+    assert.ok(s.decidedAsks.length >= 2 && s.decidedAsks.length <= 8, `one room is asked about per period, not all (${s.decidedAsks.length})`);
+    assert.deepEqual(new Set(s.decidedAsks), new Set(['github.com/org/a', 'github.com/org/b']), 'each room gets its turn');
+    // A change in the undecided room is still held back by the live check.
+    s.presence.emit(PRESENCE_CHANGED, 'github.com/org/a');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    answered = true;
+    const events = await reading;
+    assert.deepEqual(events.map(event => event.event), ['snapshot'], 'nothing else was written before the close');
+    assert.deepEqual(events[0]!.data.rooms.map((room: any) => [room.room_id, room.latest_message_id]), [['invite-room', 'msg_7']]);
+    const asks = s.decidedAsks.length;
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(s.decidedAsks.length, asks, 'a closed stream asks nothing more');
+  } finally { await s.close(); }
+});
+
+test('the stream asks less and less often, and never about a room that only needs a credential', async () => {
+  const s = await server({ undecided: ['github.com/org/a', 'github.com/org/b'], needsCredential: ['github.com/org/b'] });
+  try {
+    const response = await fetch(`${s.base}/account/activity/stream`);
+    await new Promise(resolve => setTimeout(resolve, 600));
+    const [snapshot] = await readEvents(response, 1);
+    assert.ok(s.decidedAsks.length >= 2 && s.decidedAsks.length <= 6, `growing waits (${s.decidedAsks.length})`);
+    assert.deepEqual(new Set(s.decidedAsks), new Set(['github.com/org/a']));
+    assert.deepEqual(snapshot!.data.rooms.map((room: any) => room.room_id), ['invite-room'], 'both rooms are left out');
+  } finally { await s.close(); }
+});
+
+test('a stream with no undecided room never asks', async () => {
+  const s = await server();
+  try {
+    const response = await fetch(`${s.base}/account/activity/stream`);
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.deepEqual(s.decidedAsks, []);
+    await readEvents(response, 1);
+  } finally { await s.close(); }
+});
+
 test('an agent starting work in one of the rooms is pushed to the open stream', async () => {
   const s = await server();
   try {
@@ -159,6 +212,52 @@ test('an agent starting work in one of the rooms is pushed to the open stream', 
     assert.equal(update.event, 'room');
     assert.equal(update.data.room_id, 'invite-room');
     assert.deepEqual(update.data.working.map((agent: any) => agent.display_name), ['CedarRidge']);
+  } finally { await s.close(); }
+});
+
+test('the stream names the current desktop release after the snapshot, then each newer one', async () => {
+  const { createDesktopReleaseWatch } = await import('../releases/desktop-release-watch.js');
+  let version = '0.1.150';
+  const watch = createDesktopReleaseWatch({ loadVersion: async () => version });
+  await watch.pollOnce();
+  const s = await server({ desktopReleases: watch.announcer });
+  try {
+    const response = await fetch(`${s.base}/account/activity/stream`);
+    const reading = readEvents(response, 3);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    version = '0.1.151';
+    await watch.pollOnce();
+    const events = await reading;
+    assert.deepEqual(events.map(event => event.event), ['snapshot', 'desktop_release', 'desktop_release']);
+    assert.deepEqual(events.slice(1).map(event => event.data), [{ version: '0.1.150' }, { version: '0.1.151' }]);
+  } finally { await s.close(); }
+});
+
+test('a server that knows no desktop release sends none, and a closed stream stops listening', async () => {
+  const { createDesktopReleaseWatch } = await import('../releases/desktop-release-watch.js');
+  let listeners = 0;
+  const watch = createDesktopReleaseWatch({ loadVersion: async () => { throw new Error('offline'); }, warn() {} });
+  const announcer = {
+    latest: watch.announcer.latest,
+    subscribe(listener: (version: string) => void) {
+      listeners += 1;
+      const stop = watch.announcer.subscribe(listener);
+      return () => { listeners -= 1; stop(); };
+    },
+  };
+  const s = await server({ desktopReleases: announcer });
+  try {
+    const response = await fetch(`${s.base}/account/activity/stream`);
+    const reading = readEvents(response, 2);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await watch.pollOnce();
+    s.working.set('invite-room', ['CedarRidge']);
+    s.presence.emit(PRESENCE_CHANGED, 'invite-room');
+    const events = await reading;
+    assert.deepEqual(events.map(event => event.event), ['snapshot', 'room'], 'no desktop_release frame');
+    assert.equal(listeners, 1);
+    for (let i = 0; i < 50 && listeners > 0; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(listeners, 0);
   } finally { await s.close(); }
 });
 

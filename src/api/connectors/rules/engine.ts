@@ -48,7 +48,8 @@ export interface TrackerRuleEngineDeps {
    * Whether the connection's owner is still an admin of the room (a filter
    * outlives a role). With `outage: "throw"` (a person is waiting) it throws
    * GitHubAccessUnavailableError when GitHub gives no answer; otherwise the
-   * stored admin row decides then.
+   * stored admin row decides then, and it throws only when GitHub cannot be
+   * reached at all.
    */
   ownerIsRoomAdmin(roomId: string, accountId: string, options?: { outage?: "stored_row" | "throw" }): Promise<boolean>;
   /** Reviewers from the repository whose latest review of the pull request approves it. */
@@ -624,7 +625,8 @@ export async function findRoomRuleConnection(roomId: string, provider: TrackerPr
  * An admin of the room, or of the repository room it belongs to, as the room
  * routes decide it. `outage` says what a repo room's check does when GitHub
  * gives no answer: a background job ("stored_row", the default) falls back to
- * the stored admin row and logs one line; a route a person is waiting on
+ * the stored admin row and logs one line, or throws when GitHub cannot be
+ * reached at all, so no rule runs; a route a person is waiting on
  * ("throw") gets GitHubAccessUnavailableError and answers 503.
  */
 export async function isRoomAdminAccount(

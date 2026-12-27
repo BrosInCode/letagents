@@ -74,7 +74,8 @@ export const WAKE_DELIVERY_IN_FLIGHT_PER_ACCOUNT = 3;
 const CLEANUP_INTERVAL_MS = 60 * 60_000;
 const CLEANUP_BATCH = 5000;
 
-export type WakeDeliveryKind = WakeRuleDeliveryKind;
+/** The kinds this worker sends. `local` deliveries are claimed by the agent's own MCP server, never sent. */
+export type WakeDeliveryKind = Exclude<WakeRuleDeliveryKind, "local">;
 
 /** How many deliveries of each kind one process sends at once. */
 export const WAKE_DELIVERY_LANES: Readonly<Record<WakeDeliveryKind, number>> = { webhook: 16, email: 4, mcp_event: 8 };
@@ -169,6 +170,7 @@ export async function claimWakeWebhookDeliveries(
           FROM wake_webhook_deliveries AS delivery
           LEFT JOIN in_flight ON in_flight.owner_account_id IS NOT DISTINCT FROM delivery.owner_account_id
          WHERE delivery.state IN ('queued', 'retry') AND delivery.next_attempt_at <= NOW()
+           AND delivery.kind <> 'local'
            AND ($3::text IS NULL OR delivery.kind = $3)
       ), ready AS (
         SELECT delivery.id FROM wake_webhook_deliveries AS delivery
@@ -586,6 +588,15 @@ export async function cleanupWakeWebhookDeliveries(maxBatches = 20): Promise<num
     removed += result.rowCount ?? 0;
     if ((result.rowCount ?? 0) < CLEANUP_BATCH) break;
   }
+  // A local rule that ended (cancelled, expired, retired) past the undo window
+  // leaves its unclaimed queued row behind: nobody claims it any more.
+  const orphaned = await pool.query(`
+    DELETE FROM wake_webhook_deliveries AS delivery
+     USING agent_wake_rules AS rule
+     WHERE delivery.rule_id = rule.id AND delivery.kind = 'local' AND delivery.state = 'queued'
+       AND rule.status NOT IN ('active', 'paused', 'pending_confirmation') AND rule.updated_at < NOW() - INTERVAL '1 hour'
+  `);
+  removed += orphaned.rowCount ?? 0;
   await pool.query("DELETE FROM wake_email_confirmations WHERE created_at < NOW() - INTERVAL '2 days'");
   return removed;
 }

@@ -14,6 +14,7 @@ import { defaultMcpTargetSelection, fallbackMcpInstallState } from "../domain/mc
 import type { RecentRootRoomKind } from "../domain/sidebar-rooms";
 import { desktopIpc } from "../ipc/index.js";
 import { isMembershipRefusal } from "../components/desktop/content/auth-onboarding";
+import { safeUserVisibleErrorDetail } from "../domain/user-visible-error";
 
 const defaultMcpInstallRevealDelayMs = 160;
 
@@ -202,7 +203,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
       firstRunRoomSelected.value = true;
       return snapshot;
     } catch (error) {
-      options.authFeedback.value = error instanceof Error ? error.message : "LetAgents could not join that room.";
+      options.authFeedback.value = safeUserVisibleErrorDetail(error, "LetAgents could not join that room.");
     } finally {
       options.loading.value = false;
     }
@@ -267,9 +268,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
           } catch (error) {
             failedAttempts.set(
               targetId,
-              error instanceof Error
-                ? error.message
-                : "The app's MCP settings could not be updated.",
+              safeUserVisibleErrorDetail(error, "The app's MCP settings could not be updated."),
             );
           }
 
@@ -326,9 +325,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
       }
       options.mcpWizardStep.value = "done";
     } catch (error) {
-      options.mcpInstallFeedback.value = error instanceof Error
-        ? error.message
-        : "LetAgents could not update these apps' MCP settings.";
+      options.mcpInstallFeedback.value = safeUserVisibleErrorDetail(error, "LetAgents could not update these apps' MCP settings.");
       // IPC/runtime failures should not leave the UI showing stale pre-install
       // state when one or more config writes may already have succeeded.
       try {
@@ -410,7 +407,7 @@ export function useDesktopSetupOnboarding(options: DesktopSetupOnboardingOptions
         }
       }
     } catch (error) {
-      options.authFeedback.value = error instanceof Error ? error.message : "Could not close setup.";
+      options.authFeedback.value = safeUserVisibleErrorDetail(error, "Could not close setup.");
     } finally {
       options.mcpInstallBusy.value = false;
     }

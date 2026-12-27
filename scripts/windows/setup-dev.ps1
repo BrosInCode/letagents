@@ -66,9 +66,10 @@ $GhSha256 = @{
   arm64 = '197211c98687d7770ac331fe8a3b6c198c389108c1536cdbedf659fe4703e484'
 }
 $CodexVersion = '0.166.0'
-# What shared/letagents-*.seal.json name (one build for each MSVC while a
-# runner image rolls out); the native builds use the default toolset.
-$SealedVcTools = @('14.51.36231', '14.52.37025')
+# What shared/letagents-*.seal.json name (one build for each toolset and
+# compiler); the native builds use the default toolset. A Visual Studio update
+# can replace the compiler and keep the toolset's version, so both are named.
+$SealedVcTools = @('14.51.36231 19.51.36260', '14.52.37025 19.52.37029', '14.52.37025 19.52.37032')
 $SealedWindowsSdk = '10.0.26100.0'
 $VsBootstrapper = 'https://aka.ms/vs/18/stable/vs_BuildTools.exe'
 $VsComponents = @(
@@ -258,15 +259,16 @@ function Install-BuildTools {
   # MSVC or SDK still builds, but not the sealed bytes, which the app needs.
   $latest = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
   $vcvarsall = Join-Path @($latest)[0] 'VC\Auxiliary\Build\vcvarsall.bat'
-  $selected = & $env:ComSpec /d /c "`"$vcvarsall`" x64 >nul && set VCToolsVersion && set WindowsSDKVersion"
+  $selected = & $env:ComSpec /d /c "`"$vcvarsall`" x64 >nul && set VCToolsVersion && set WindowsSDKVersion && cl.exe 2>&1"
   $vcTools = ($selected | Where-Object { $_ -like 'VCToolsVersion=*' } | Select-Object -First 1) -replace '^VCToolsVersion=', ''
   $windowsSdk = ($selected | Where-Object { $_ -like 'WindowsSDKVersion=*' } | Select-Object -First 1) -replace '^WindowsSDKVersion=', '' -replace '\\$', ''
-  if ($SealedVcTools -notcontains $vcTools -or $windowsSdk -ne $SealedWindowsSdk) {
-    Write-Warning ("Visual Studio's x64 build gets MSVC '$vcTools' and SDK '$windowsSdk'; the native seals name MSVC $($SealedVcTools -join ' or ')" +
+  $compiler = [regex]::Match(($selected -join "`n"), '(?<![\d.])19\.\d+\.\d+(\.\d+)?(?![\d.])').Value -replace '^(\d+\.\d+\.\d+)\.0$', '$1'
+  if ($SealedVcTools -notcontains "$vcTools $compiler" -or $windowsSdk -ne $SealedWindowsSdk) {
+    Write-Warning ("Visual Studio's x64 build gets MSVC '$vcTools' with compiler '$compiler' and SDK '$windowsSdk'; the native seals name MSVC and compiler $($SealedVcTools -join ' or ')" +
       " with SDK $SealedWindowsSdk. Local builds of the process-tree helper and the daemon pipe addon will not match their" +
       ' seals: use the CI-built pieces, or reseal in a pull request.')
   } else {
-    "MSVC $vcTools and SDK $windowsSdk match the native seals."
+    "MSVC $vcTools, compiler $compiler and SDK $windowsSdk match the native seals."
   }
 }
 

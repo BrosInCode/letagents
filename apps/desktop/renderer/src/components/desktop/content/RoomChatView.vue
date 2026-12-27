@@ -286,6 +286,7 @@ import { desktopMessageOutbox, reconcileDesktopMessageOutbox } from "../../../do
 import type { DesktopOutgoingMessageAttachment } from "../../../../../electron/ipc-types";
 
 import { deleteRoomContentKey } from "./room-chat/content-deletion";
+import { safeUserVisibleErrorDetail, errorTextForMatching } from "../../../domain/user-visible-error";
 
 const props = defineProps<{
   active: boolean;
@@ -456,7 +457,7 @@ provide(deleteRoomContentKey, async (input) => {
     emit("content-deleted", props.roomIdentifier);
     if (activeThreadParentId.value) await loadThread(activeThreadParentId.value);
   } catch (error) {
-    window.alert(error instanceof Error ? error.message : "Content could not be deleted.");
+    window.alert(safeUserVisibleErrorDetail(error, "Content could not be deleted."));
   } finally { deletingContent.value = false; }
 });
 
@@ -685,7 +686,7 @@ async function loadThread(threadRootId: string): Promise<void> {
     fetchedThreadHasOlder.value = page.hasOlder;
 
   } catch (error) {
-    if (/Thread not found/.test(String(error)) && isCurrent()) {
+    if (/Thread not found/.test(errorTextForMatching(error)) && isCurrent()) {
       fetchedThreadRoot.value = null;
       fetchedThreadReplies.value = [];
       closeThread();

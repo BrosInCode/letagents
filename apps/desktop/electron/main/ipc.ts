@@ -13,6 +13,7 @@ import { registerDesktopRepoIpcHandlers } from "./ipc-handlers/repos.js";
 import { registerDesktopRoomIpcHandlers } from "./ipc-handlers/rooms.js";
 import { registerDesktopSupervisorIpcHandlers } from "./ipc-handlers/supervisor.js";
 import { registerDesktopWorkerIpcHandlers } from "./ipc-handlers/workers.js";
+import { reportDesktopIpcFailures } from "./ipc-errors.js";
 import { refuseWebviewSenders } from "./ipc-sender-guard.js";
 
 const { ipcMain } = electron as typeof import("electron");
@@ -30,6 +31,9 @@ export function registerDesktopIpcHandlers(
   // Room pages and demos are webviews in the app window: none of them reaches
   // an app channel, whatever a registrar forgets to check.
   targetIpcMain = refuseWebviewSenders(targetIpcMain);
+  // Every failure reaches the window as one error shape: a clean message, a
+  // kind and the HTTP status, not Electron's "Error invoking remote method".
+  targetIpcMain = reportDesktopIpcFailures(targetIpcMain);
   registerDesktopAuthAndSetupIpcHandlers(targetIpcMain);
   registerConversationIpcHandlers(targetIpcMain);
   registerDesktopAppIpcHandlers(targetIpcMain);

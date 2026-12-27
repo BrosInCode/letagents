@@ -68,6 +68,43 @@ test('a delayed thread send stays routed to its original room and does not inser
   } finally { globalThis.fetch = originalFetch; state.room.value = null }
 })
 
+test('chat and thread order follow time across the ISO and Postgres text the server sends', async () => {
+  const { createRoomMessageActions } = await vite.ssrLoadModule('/src/composables/room/messageActions.ts')
+  const { mergeMessages } = await vite.ssrLoadModule('/src/composables/room/data.ts')
+  const state = await vite.ssrLoadModule('/src/composables/room/state.ts')
+  const MessageList = (await vite.ssrLoadModule('/src/components/room/MessageList.vue')).default
+  const InlineThread = (await vite.ssrLoadModule('/src/components/room/InlineThread.vue')).default
+  const at = (id: string, timestamp: string, root = id) => ({ ...message(id, `Body ${id}`, root), timestamp })
+  const order = (html: string) => [...new Set([...html.matchAll(/Body (msg_\d+)/g)].map(match => match[1]))]
+  const originalFetch = globalThis.fetch
+  try {
+    for (const root of [undefined, 'msg_1']) {
+      state.room.value = { identifier: 'room-a' }
+      // A fetched page: stored rows carry Postgres time text.
+      state.replaceRoomMessages(mergeMessages([], [at('msg_2', '2026-12-26 07:00:00.25+00', root)]))
+      // This page's own send has no client_message_id, so its answer carries ISO time text.
+      globalThis.fetch = (async (_url: string, options: RequestInit) => {
+        assert.equal('client_message_id' in JSON.parse(options.body as string), false)
+        return new Response(JSON.stringify(at('msg_3', '2026-12-26T08:00:00.000Z', root)), { status: 200 })
+      }) as typeof fetch
+      assert.equal(await createRoomMessageActions().sendMessage('Body msg_3', 'Ada'), true)
+      // Live events. A send with a client_message_id carries Postgres time text. The last two share one instant.
+      state.appendRoomMessage(at('msg_4', '2026-12-26 09:00:00+00', root))
+      state.appendRoomMessage(at('msg_6', '2026-12-26 09:00:01+00', root))
+      state.appendRoomMessage(at('msg_5', '2026-12-26T09:00:01.000Z', root))
+      const messages = [...state.messages.value]
+      const html = await renderToString(createSSRApp({ render: () => root
+        ? h(InlineThread, { parent: message(root, 'Root message'), roomIdentifier: 'room-a', active: true, messages })
+        : h(MessageList, { messages, roomIdentifier: 'room-a', hasOlderMessages: false, isLoadingOlderMessages: false, searchQuery: '' }) }))
+      assert.deepEqual(order(html), ['msg_2', 'msg_3', 'msg_4', 'msg_5', 'msg_6'], root ? 'thread' : 'chat')
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    state.room.value = null
+    state.replaceRoomMessages([])
+  }
+})
+
 const renderer = createRenderer<any, any>({ patchProp() {}, insert() {}, remove() {}, createElement: () => ({}), createText: () => ({}), createComment: () => ({}), setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null })
 function mountSetup(Component: any, props: any) {
   let vm: any

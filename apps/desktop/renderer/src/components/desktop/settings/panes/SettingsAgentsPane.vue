@@ -133,6 +133,7 @@ import { agentCommitIdentityDescription } from "../presentation";
 import SettingsRow from "../SettingsRow.vue";
 import SupervisedAgentsUnavailableNotice from "../../content/SupervisedAgentsUnavailableNotice.vue";
 import { supervisedAgentsSupported } from "../../../../domain/supervised-agents-support";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 const props = defineProps<{
   rooms?: DesktopAccountRoomEntry[];
@@ -210,7 +211,7 @@ async function loadCommitIdentity(): Promise<void> {
     commitIdentity.value = await bridge.getSettings();
     commitIdentityError.value = null;
   } catch (cause) {
-    commitIdentityError.value = cause instanceof Error ? cause.message : "Could not load how agents commit.";
+    commitIdentityError.value = safeUserVisibleErrorDetail(cause, "Could not load how agents commit.");
   }
 }
 
@@ -223,7 +224,7 @@ async function toggleCommitIdentity(): Promise<void> {
   try {
     commitIdentity.value = await bridge.setUseHostGitIdentity(!current.useHostGitIdentity);
   } catch (cause) {
-    commitIdentityError.value = cause instanceof Error ? cause.message : "Could not save how agents commit.";
+    commitIdentityError.value = safeUserVisibleErrorDetail(cause, "Could not save how agents commit.");
   } finally {
     commitIdentityBusy.value = false;
   }

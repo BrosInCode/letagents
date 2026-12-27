@@ -14,7 +14,7 @@
           <p>{{ activePaneDescription }}</p>
         </div>
         <button
-          v-if="activePane !== 'system:styling' && activePane !== 'system:demos'"
+          v-if="activePane !== 'system:styling' && activePane !== 'system:demos' && activePane !== 'system:updates'"
           class="ghost-button settings-header-button"
           type="button"
           :disabled="busy || diagnosticsPane?.busy || agentsPane?.busy"
@@ -63,6 +63,7 @@
       </section>
 
       <template v-else-if="activePane === 'system:styling'">
+        <SettingsAppearanceSection />
         <RoomThemeSettings :save-company-theme="saveCompanyTheme" />
         <ChatStylingSettings />
       </template>
@@ -173,8 +174,12 @@
         v-else-if="activePane === 'system:updates'"
         :app-info="appInfo"
         :update-status="updateStatus"
+        :upcoming-release="upcomingRelease"
+        :releases="releases"
         @check="$emit('check-update')"
         @install="$emit('install-update')"
+        @cancel-install="$emit('cancel-install-update')"
+        @action="(target) => $emit('whats-new-action', target)"
       />
 
       <SettingsAgentsPane
@@ -196,6 +201,7 @@
 </template>
 
 <script setup lang="ts">
+import SettingsAppearanceSection from "../settings/SettingsAppearanceSection.vue";
 import { RefreshCw } from "@lucide/vue";
 import { computed, ref, watch } from "vue";
 import type {
@@ -226,6 +232,7 @@ import SettingsStoragePane from "../settings/panes/SettingsStoragePane.vue";
 import SettingsSupervisorGrantPane from "../settings/panes/SettingsSupervisorGrantPane.vue";
 import SupervisedAgentsUnavailableNotice from "./SupervisedAgentsUnavailableNotice.vue";
 import { supervisedAgentsSupported } from "../../../domain/supervised-agents-support";
+import type { WhatsNewRelease, WhatsNewTarget } from "../../../domain/whats-new";
 import SettingsSidebar from "../settings/SettingsSidebar.vue";
 import RoomThemeSettings from "../../../../../../../shared/ui/RoomThemeSettings.vue";
 import type { RoomThemeId } from "../../../../../../../shared/room-themes.mjs";
@@ -248,6 +255,7 @@ import {
 } from "../settings/navigation";
 import type { DesktopMcpWizardStep } from "../setup/types";
 import type { AttentionNavigationIntent } from "./room-shell/types";
+import { desktopIpc } from "../../../ipc/index.js";
 
 const props = defineProps<{
   saveCompanyTheme?: (id: string, theme: RoomThemeId | null) => Promise<void>;
@@ -278,6 +286,10 @@ const props = defineProps<{
   setupApiAvailable: boolean;
   workers: WorkerSnapshot[];
   updateStatus: DesktopUpdateStatus | null;
+  /** The notes of the update that downloads or waits for a restart, from its feed. */
+  upcomingRelease?: WhatsNewRelease | null;
+  /** Every release this build ships notes for. */
+  releases?: WhatsNewRelease[];
 }>();
 
 const emit = defineEmits<{
@@ -291,6 +303,8 @@ const emit = defineEmits<{
   "install-mcp-targets": [];
   "check-update": [];
   "install-update": [];
+  "cancel-install-update": [];
+  "whats-new-action": [target: WhatsNewTarget];
   "leave-room": [room: DesktopAccountRoomEntry];
   "open-room": [room: DesktopAccountRoomEntry];
   "open-agent": [intent: AttentionNavigationIntent];
@@ -374,8 +388,8 @@ watch(activePane, (pane) => { lastSettingsPane.value = pane; }, { immediate: tru
 
 const connectorsPage = ref<InstanceType<typeof ConnectorsPage>>();
 const connectorsApi = {
-  trackers: window.letagentsDesktop.connectors,
-  remote: window.letagentsDesktop.mcpConnections,
+  trackers: desktopIpc.connectors,
+  remote: desktopIpc.mcpConnections,
 };
 function openAgentSetup(id: DesktopMcpInstallTargetId) {
   emit("back-mcp");

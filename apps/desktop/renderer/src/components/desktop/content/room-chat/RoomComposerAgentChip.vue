@@ -82,7 +82,7 @@
       ref="menu"
       class="desktop-composer-agent-menu"
       role="dialog"
-      :aria-label="view === 'where' ? 'Works in' : `New ${providerName} agent settings`"
+      :aria-label="view === 'where' ? 'Works in' : view === 'models' ? modelHeading : `New ${providerName} agent settings`"
       :data-animate="animate || undefined"
       data-testid="desktop-composer-agent-menu"
       @keydown="handleMenuKey"
@@ -111,7 +111,13 @@
         </div>
       </template>
       <template v-else>
-        <div class="desktop-composer-agent-menu-head" aria-hidden="true">{{ modelHeading }}</div>
+        <template v-if="view === 'models'">
+          <button type="button" tabindex="-1" class="desktop-composer-agent-menu-item" data-item="back" @click="showMain('models')">
+            <ChevronLeft :size="14" aria-hidden="true" /><span class="desktop-composer-agent-menu-label">{{ modelHeading }}</span>
+          </button>
+          <div class="desktop-composer-add-menu-separator" role="separator"></div>
+        </template>
+        <div v-else class="desktop-composer-agent-menu-head" aria-hidden="true">{{ modelHeading }}</div>
         <template v-if="readiness?.state === 'not_set_up'">
           <p class="desktop-composer-agent-menu-note">No endpoint or model yet.</p>
           <button type="button" tabindex="-1" class="desktop-composer-agent-menu-item" data-item="configure-open-model"
@@ -138,6 +144,14 @@
           <span v-if="index < 9" class="desktop-composer-agent-menu-end">{{ index + 1 }}</span>
         </button>
         </div>
+        <template v-if="view === 'main'">
+        <!-- Stands in for the list in a window too short for both the list and the settings (fitMenu). -->
+        <button v-if="readiness?.state !== 'not_set_up'" type="button" tabindex="-1" class="desktop-composer-agent-menu-item"
+          aria-haspopup="true" data-item="models" @click="showModels()">
+          <span class="desktop-composer-agent-menu-label">Model</span>
+          <span class="desktop-composer-agent-menu-value">{{ modelLabel }}</span>
+          <ChevronRight :size="14" class="desktop-composer-agent-menu-end" aria-hidden="true" />
+        </button>
         <div class="desktop-composer-add-menu-separator" role="separator"></div>
         <ComposerStepSlider
           v-if="efforts.length"
@@ -179,6 +193,7 @@
             <span v-if="openModelHost" class="desktop-composer-agent-menu-value">{{ openModelHost }}</span>
             <ChevronRight :size="14" class="desktop-composer-agent-menu-end" aria-hidden="true" />
           </button>
+        </template>
         </template>
       </template>
     </div>
@@ -254,12 +269,13 @@ const identityAvatarAnchor = ref<HTMLElement | null>(null);
 const identityPanel = ref<HTMLElement | null>(null);
 const identityPosition = ref<Record<string, string>>({ visibility: "hidden" });
 const animate = ref(false);
-const view = ref<"main" | "where">("main");
+const view = ref<"main" | "models" | "where">("main");
 const coachOff = ref(false);
 
 const identityAvatar = computed<AgentAvatarDescriptor>(() => props.chip.avatar || { kind: "character", character: "orbit", color: "sage" });
 const chipIcon = computed(() => providerIconSrc(props.chip.providerId));
 
+const modelLabel = computed(() => props.models.find((model) => model.id === props.chip.model)?.label ?? props.chip.model ?? "Default");
 const spec = computed(() => {
   const bits: string[] = [];
   if (props.readiness?.state === "not_set_up") bits.push("Not set up");
@@ -370,34 +386,62 @@ function dismissCoach(): void {
 }
 
 function showWhere(): void {
-  view.value = "where";
-  void nextTick(() => {
-    fitMenu();
-    focusItem(checkedOrFirst());
-  });
+  showView("where", checkedOrFirst);
+}
+
+function showModels(): void {
+  showView("models", checkedOrFirst);
 }
 
 function showMain(from: string): void {
-  view.value = "main";
+  showView("main", () => items().find((item) => item.dataset.item === from) ?? checkedOrFirst());
+}
+
+function showView(next: "main" | "models" | "where", target: () => HTMLElement | null): void {
+  view.value = next;
   void nextTick(() => {
+    if (menu.value) menu.value.scrollTop = 0;
     fitMenu();
-    focusItem(items().find((item) => item.dataset.item === from) ?? null);
+    focusItem(target());
   });
 }
 
 /**
  * The menu opens upward from the chip. When it is taller than the space above
- * (a short window, a long model list), the list scrolls instead of being cut off.
+ * (a short window, a long model list), one part of it scrolls instead of being
+ * cut off: the list, while about three of its rows fit; otherwise the menu. The
+ * main view then shows one Model row in place of the list, so a long list does
+ * not push the settings away. The layout depends only on the content and the
+ * space, and is settled before the browser paints. With `keepRow`, a Model row
+ * already on screen stays, so a note that comes and goes does not flip the layout.
  */
-function fitMenu(): void {
+function fitMenu(keepRow = false): void {
   const element = menu.value;
   if (typeof element?.querySelector !== "function" || !root.value) return;
   const list = element.querySelector<HTMLElement>("[data-fit]");
-  if (!list) return;
-  list.style.maxHeight = "";
+  const active = typeof document !== "undefined" && element.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+  const scrolled = { menu: element.scrollTop, list: list?.scrollTop ?? 0 };
+  const stay = keepRow && element.hasAttribute("data-compact");
+  element.removeAttribute("data-compact");
+  element.style.maxHeight = "";
+  if (list) list.style.maxHeight = "";
   const room = root.value.getBoundingClientRect().top - 6 - clipTop(root.value) - 12;
   const over = element.offsetHeight - room;
-  if (over > 0) list.style.maxHeight = `${Math.max(96, list.offsetHeight - over)}px`;
+  if (over > 0 || stay) {
+    const listRoom = list ? list.offsetHeight - over : 0;
+    if (list && listRoom >= 96 && !stay) list.style.maxHeight = `${listRoom}px`;
+    else {
+      if (list && view.value === "main") element.setAttribute("data-compact", "");
+      element.style.maxHeight = `${Math.max(0, room)}px`;
+    }
+  }
+  // Measuring moved the scroll to the top.
+  element.scrollTop = scrolled.menu;
+  if (list) list.scrollTop = scrolled.list;
+  if (!active) return;
+  // The focused row may have given way to the Model row, or the other way round.
+  if (isShown(active)) revealItem(active);
+  else focusItem(checkedOrFirst());
 }
 
 /** The lowest top edge of the window or of an ancestor that clips its overflow. */
@@ -412,7 +456,11 @@ function clipTop(from: HTMLElement): number {
 
 /** Rows and sliders, in order; one of them holds the highlight. */
 function items(): HTMLElement[] {
-  return Array.from(menu.value?.querySelectorAll<HTMLElement>('[data-item]:not([aria-disabled="true"]), [role="slider"]') ?? []);
+  return Array.from(menu.value?.querySelectorAll<HTMLElement>('[data-item]:not([aria-disabled="true"]), [role="slider"]') ?? []).filter(isShown);
+}
+
+function isShown(item: HTMLElement): boolean {
+  return item.getClientRects?.().length !== 0;
 }
 
 function checkedOrFirst(): HTMLElement | null {
@@ -423,8 +471,12 @@ function checkedOrFirst(): HTMLElement | null {
 function focusItem(item: HTMLElement | null): void {
   if (!item || typeof document === "undefined" || document.activeElement === item) return;
   item.focus({ preventScroll: true });
-  // Only the fitted list scrolls; bring a row in it into view.
-  if (item.closest?.("[data-fit]")) item.scrollIntoView?.({ block: "nearest" });
+  revealItem(item);
+}
+
+/** Either the fitted list or the menu scrolls; bring the item into view in both cases. */
+function revealItem(item: Element | null): void {
+  item?.scrollIntoView?.({ block: "nearest" });
 }
 
 // The pointer moves the one highlight; it never opens or closes anything.
@@ -444,10 +496,10 @@ function handleMenuKey(event: KeyboardEvent): void {
   } else if (event.key === "Home" || event.key === "End") {
     event.preventDefault();
     focusItem((event.key === "Home" ? list[0] : list.at(-1)) ?? null);
-  } else if (event.key === "Escape" || (event.key === "ArrowLeft" && view.value === "where")) {
+  } else if (event.key === "Escape" || (event.key === "ArrowLeft" && view.value !== "main")) {
     event.preventDefault();
     event.stopPropagation();
-    if (view.value === "where") showMain("where");
+    if (view.value !== "main") showMain(view.value);
     else {
       closeMenu();
       emit("dismiss");
@@ -455,7 +507,10 @@ function handleMenuKey(event: KeyboardEvent): void {
   } else if (event.key === "ArrowRight" && (event.target as HTMLElement).dataset?.item === "where" && props.worktrees.length) {
     event.preventDefault();
     showWhere();
-  } else if (view.value === "main" && /^[1-9]$/.test(event.key) && props.readiness?.state !== "not_set_up") {
+  } else if (event.key === "ArrowRight" && (event.target as HTMLElement).dataset?.item === "models") {
+    event.preventDefault();
+    showModels();
+  } else if (view.value !== "where" && /^[1-9]$/.test(event.key) && props.readiness?.state !== "not_set_up") {
     const model = props.models[Number(event.key) - 1];
     if (!model) return;
     event.preventDefault();
@@ -487,8 +542,10 @@ function setDocumentListeners(listening: boolean): void {
 }
 watch(() => open.value || identityOpen.value, setDocumentListeners);
 watch(() => props.launching, (launching) => { if (launching) closeMenu(); });
-// Models arrive late (a CLI cache read); refit when the list changes under an open menu.
-watch(() => props.models, () => { if (open.value) void nextTick(fitMenu); });
+// Models arrive late (a CLI cache read), and a choice can add a slider or a note;
+// refit in the same frame when the content of an open menu changes.
+watch([() => props.models, () => props.worktrees.length, () => props.efforts.length, () => props.accessStops.length, () => props.readiness?.state, accessNote],
+  () => { if (open.value) fitMenu(true); }, { flush: "post" });
 onBeforeUnmount(() => setDocumentListeners(false));
 
 // The chosen row travels into the tray and becomes the chip.

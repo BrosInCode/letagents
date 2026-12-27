@@ -3,6 +3,7 @@ import type { DesktopHostApproval, HostApprovalSelection, HostApprovalStatus } f
 import { desktopIpc } from "../../../../ipc";
 import { supervisedAgentsSupported } from "../../../../domain/supervised-agents-support";
 import { reuseUnchanged } from "../../../../domain/reuse-unchanged";
+import { errorTextForMatching } from "../../../../domain/user-visible-error";
 
 export interface HostApprovalRoomState {
   approvals: DesktopHostApproval[];
@@ -226,7 +227,7 @@ export async function decideHostApproval(roomIdentifier: string, id: string, dec
     }
     return status;
   } catch (error) {
-    const changed = CHANGED_REQUEST.test(error instanceof Error ? error.message : String(error));
+    const changed = CHANGED_REQUEST.test(errorTextForMatching(error));
     if (epoch === generation) {
       state.error = changed
         ? "This request changed. Refresh approvals to see its current state."

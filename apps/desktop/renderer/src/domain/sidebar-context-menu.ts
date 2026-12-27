@@ -1,10 +1,11 @@
 import type { DesktopGitRoomInfo } from "../../../electron/ipc-types";
 import type { RoomEntry } from "../components/desktop/types";
-import { buildRoomPinMutation } from "./sidebar-rooms";
+import { buildRoomPinMutation, sidebarRoomIsLocalOnly } from "./sidebar-rooms";
 import type { RoomNotificationMenuItem } from "./room-notification-menu";
 
 export type SidebarRoomMenuActionId =
   | "open-room"
+  | "new-focus-room"
   | "select-room"
   | "mark-room-read"
   | "mark-room-unread"
@@ -52,6 +53,10 @@ export function buildSidebarRoomContextMenuItems(input: {
   const navigation: SidebarRoomMenuItem[] = [];
   if (selectable) {
     navigation.push({ id: "open-room", label: "Open room" });
+  }
+  // A focus room hangs from a main room on the server; a device-only room has no server side.
+  if (canManageRooms && entry.kind === "parent" && selectable && !sidebarRoomIsLocalOnly(entry)) {
+    navigation.push({ id: "new-focus-room", label: "New focus room..." });
   }
   if (selectable || buildRoomPinMutation(entry)) {
     navigation.push({ id: "select-room", label: "Select room" });

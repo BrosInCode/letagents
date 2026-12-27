@@ -13,6 +13,7 @@ import {
 } from "../../domain/agent-inspector-settings";
 import { desktopIpc } from "../../ipc/index.js";
 import type { RoomShellContextOf } from "./context";
+import { safeUserVisibleErrorDetail } from "../../domain/user-visible-error";
 
 /** The agent inspector's settings and room move: load, save, recovery, retirement, and purge. */
 export function useRoomShellInspectorSettings(context: unknown) {
@@ -119,7 +120,7 @@ export function useRoomShellInspectorSettings(context: unknown) {
       agentInspectorConfigurationResource.value = {
         ...previous,
         status: "error",
-        error: error instanceof Error ? error.message : "Could not load saved configuration.",
+        error: safeUserVisibleErrorDetail(error, "Could not load saved configuration."),
       };
     }
   }
@@ -200,7 +201,7 @@ export function useRoomShellInspectorSettings(context: unknown) {
       agentInspectorRoomMoveResource.value = {
         ...agentInspectorRoomMoveResource.value,
         status: "error",
-        error: error instanceof Error ? error.message : "Could not discover the current room move.",
+        error: safeUserVisibleErrorDetail(error, "Could not discover the current room move."),
       };
     }
   }
@@ -286,7 +287,7 @@ export function useRoomShellInspectorSettings(context: unknown) {
         ...agentInspectorConfigurationResource.value,
         status: "error",
         draft: preservedDraft,
-        error: error instanceof Error ? error.message : "Could not refresh configuration after the supervisor restarted.",
+        error: safeUserVisibleErrorDetail(error, "Could not refresh configuration after the supervisor restarted."),
       };
     }
   }
@@ -356,7 +357,7 @@ export function useRoomShellInspectorSettings(context: unknown) {
         await recoverAgentInspectorSettingsGeneration(operation, snapshot.draft);
         return;
       }
-      agentInspectorActionState.value = { operationId: operation.operationId, entryId: operation.entryId, kind: "save_settings", status: "error", message: error instanceof Error ? error.message : "Configuration could not be saved." };
+      agentInspectorActionState.value = { operationId: operation.operationId, entryId: operation.entryId, kind: "save_settings", status: "error", message: safeUserVisibleErrorDetail(error, "Configuration could not be saved.") };
     }
   }
 
@@ -396,7 +397,7 @@ export function useRoomShellInspectorSettings(context: unknown) {
         entryId: operation.entryId,
         kind: "move_room",
         status: "error",
-        message: stale ? supervisorGenerationChangedMessage : error instanceof Error ? error.message : "Room move could not be prepared.",
+        message: stale ? supervisorGenerationChangedMessage : safeUserVisibleErrorDetail(error, "Room move could not be prepared."),
       };
       if (stale) await loadAgentInspectorRoomMove();
       else agentInspectorRoomMoveResource.value = { status: "error", move: null, error: agentInspectorActionState.value.message };
@@ -443,7 +444,7 @@ export function useRoomShellInspectorSettings(context: unknown) {
         entryId: operation.entryId,
         kind: "move_room",
         status: "error",
-        message: stale ? supervisorGenerationChangedMessage : error instanceof Error ? error.message : "Room move could not continue.",
+        message: stale ? supervisorGenerationChangedMessage : safeUserVisibleErrorDetail(error, "Room move could not continue."),
       };
       if (stale) await loadAgentInspectorRoomMove();
       else agentInspectorRoomMoveResource.value = { status: "error", move: currentMove, error: agentInspectorActionState.value.message };
@@ -489,7 +490,7 @@ export function useRoomShellInspectorSettings(context: unknown) {
         status: "error",
         message: isStaleDaemonGenerationError(error) || refreshed?.generation !== operation.daemonGeneration
           ? supervisorGenerationChangedMessage
-          : error instanceof Error ? error.message : "Purge could not be completed.",
+          : safeUserVisibleErrorDetail(error, "Purge could not be completed."),
       };
     }
   }

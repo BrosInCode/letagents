@@ -28,6 +28,7 @@ import { registerWorkspaceTools } from "./tools/workspace.js";
 import { isGivenAgent, registerAskWorkspaceTools } from "./tools/ask-workspace.js";
 import { remoteToolServer } from "./remote-tool-surface.js";
 import { roomAccessAwareToolServer } from "./room-access-tool-facade.js";
+import { localWakeCallMetaToolServer } from "./local-wake-tool-facade.js";
 
 export function registerTools(
   server: McpServer,
@@ -35,6 +36,8 @@ export function registerTools(
   supervisedProvider = process.env.LETAGENTS_SUPERVISOR_PROVIDER?.trim() || null,
   options: { executionOwner?: "provider" | "daemon"; apiUrl?: string; remote?: boolean } = {},
 ): void {
+  // Local wake learns the calling chat app from each call (stdio only).
+  if (!options.remote) server = localWakeCallMetaToolServer(server);
   server = roomAccessAwareToolServer(server);
   // The remote HTTP endpoint shares this registry; it only drops local-machine tools.
   if (options.remote) server = remoteToolServer(server);

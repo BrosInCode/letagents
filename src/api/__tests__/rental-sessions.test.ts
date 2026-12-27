@@ -98,7 +98,6 @@ describe("rental_sessions table columns", () => {
   it("required columns are notNull", () => {
     const required = [
       "listing_id", "renter_account_id", "provider_account_id",
-      "repo_provider", "repo_owner", "repo_name", "base_branch",
       "task_title", "task_prompt", "mode", "continuity_mode", "status",
       "lrt_reserved", "lrt_used", "created_at", "updated_at",
     ];
@@ -117,6 +116,13 @@ describe("rental_sessions table columns", () => {
     for (const col of d3Fields) {
       const column = (rental_sessions as Record<string, { notNull: boolean }>)[col];
       assert.ok(!column.notNull, `D3 field ${col} should be nullable`);
+    }
+  });
+
+  it("repository columns are nullable, because a room-only rental has no repository", () => {
+    for (const col of ["repo_provider", "repo_owner", "repo_name", "base_branch"]) {
+      const column = (rental_sessions as Record<string, { notNull: boolean }>)[col];
+      assert.strictEqual(column.notNull, false, `${col} should be nullable`);
     }
   });
 

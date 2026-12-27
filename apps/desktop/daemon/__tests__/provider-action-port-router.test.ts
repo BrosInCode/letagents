@@ -41,7 +41,7 @@ import { ManifestStore } from "../manifest-store.js";
 import { SupervisedAgentInboxStore } from "../supervised-agent-inbox-store.js";
 import type { NativeExecutionObservation, NativeTurnBoundary } from "../../shared/execution-protocol.js";
 import type { ClaudeNativePermissionRequest, ProviderPermissionObservation, ProviderPermissionRequest } from "../../shared/provider-permissions.js";
-import { noWorkLeaseHttp, runtimeReadySubscription, testDaemonEndpoint, WAIT_SCALE } from "./helpers/daemon-fixture.js";
+import { eventually, noWorkLeaseHttp, runtimeReadySubscription, testDaemonEndpoint } from "./helpers/daemon-fixture.js";
 import { connectDaemon } from "../../../../shared/daemon-endpoint.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -86,15 +86,6 @@ async function installOwnedTestGrant(socketPath: string, entryId: string, roomId
     daemon_generation: generation,
   });
   assert.equal(bootstrapped.ok, true, bootstrapped.error);
-}
-
-async function eventually(predicate: () => Promise<boolean>, label: string, timeoutMs = 4_000 * WAIT_SCALE): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error(`timed out waiting for ${label}`);
 }
 
 async function daemonRequest(socketPath: string, method: string, params?: unknown): Promise<{ ok: boolean; result?: unknown; error?: string }> {
@@ -684,6 +675,106 @@ test("provider router routes Open Model exact stopRef past a retired cached hand
   } finally {
     await removeTestDirectory(root);
   }
+});
+
+test("provider router reports an Open Model exit that happened before the adapter returned its handle, once, and never attaches it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "letagents-router-open-model-early-exit-"));
+  try {
+    const pid = 9402;
+    let identity: string | null = `opencode-birth-${pid}`;
+    let resolveExit!: (exit: ProviderProcessExit) => void;
+    const exited = new Promise<ProviderProcessExit>((resolve) => { resolveExit = resolve; });
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    const adapter = new OpenModelProviderAdapter({
+      binary: "/opt/letagents/opencode",
+      runtimeRoot: join(root, "opencode-runtime"),
+      stopGraceMs: 25,
+      startTimeoutMs: 10_000,
+      dependencies: {
+        resolveMcpRuntime: () => ({ entryPath: join(root, "letagents-mcp-entry.js"), readRoots: [] }),
+        launch: () => {
+          const child = new EventEmitter() as ReturnType<OpenModelProviderAdapterDependencies["launch"]>["child"];
+          Object.assign(child, { pid, unref() {} });
+          return { child, exited };
+        },
+        getProcessIdentity: (candidatePid) => candidatePid === pid ? identity : null,
+        observeProcessExit: () => exited,
+        signalProcess: () => { throw new Error("an exited process is never signalled"); },
+        allocatePort: async () => 44882,
+        discoverRuntimeConnection: async () => null,
+        probeGit: async () => null,
+        fetch: async (input, init) => {
+          const url = new URL(input);
+          if (url.pathname.endsWith("/models")) return json({ data: [{ id: "qwen/qwen3-coder", context_length: 262144 }] });
+          if (url.pathname === "/global/health") return json({ healthy: true, version: "1.18.20" });
+          if (url.pathname === "/session" && init?.method === "POST") {
+            // The process ends right after it answered; the adapter still has its connection to save.
+            identity = null;
+            resolveExit({ type: "exit", code: 1, signal: null });
+            return json({ id: "ses-early-exit" });
+          }
+          return json({});
+        },
+      },
+    });
+    const router = new ProviderActionPortRouter({ "open-model": async () => adapter });
+    const cwd = join(root, "workspace");
+    await mkdir(cwd, { recursive: true });
+    const handle = await router.spawn({
+      provider: "open-model",
+      workAttemptId: "wa-early-exit",
+      roomId: "room-1",
+      cwd,
+      workspaceKind: "git_worktree",
+      deliveryMode: "daemon_inbox",
+      lifecycleAuthorityMode: "typed",
+      permissionProfileId: "full_access",
+      launchPolicy: { permission: { "*": "allow" } },
+      configurationRevision: 1,
+      supervisorEntryId: "entry-early-exit",
+      supervisorSocketPath: join(root, "daemon.sock"),
+      supervisorExecutionGenerationId: "gen-early-exit",
+      supervisorWorkerSession: { agentSessionId: "session-early-exit", roomCursor: null },
+      providerCredential: { apiKey: "test-key", baseUrl: "https://models.example.test/v1", model: "qwen/qwen3-coder" },
+    });
+
+    const attached = await router.attach({
+      provider: "open-model",
+      workAttemptId: handle.workAttemptId,
+      providerContinuationId: handle.providerContinuationId!,
+      providerConnection: structuredClone(handle.providerConnection),
+    });
+    assert.ok(attached && "state" in attached, "an exited runtime is answered with its end, not with a handle");
+    assert.equal(attached.state, "terminal");
+
+    // The lifecycle subscribes only now, as it does after it saved the birth.
+    const exits: ProviderActionTerminal[] = [];
+    await router.onExit(handle, (terminal) => exits.push(terminal));
+    const facts: NativeExecutionObservation[] = [];
+    await router.onExecution(handle, (event) => facts.push(event));
+    await router.onStream(handle, () => undefined);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(exits.map(({ exitCode, terminalCause, providerContinuationId }) => ({ exitCode, terminalCause, providerContinuationId })),
+      [{ exitCode: 1, terminalCause: "crashed", providerContinuationId: "ses-early-exit" }]);
+    assert.ok(facts.some(({ fact }) => fact.domain === "runtime" && fact.kind === "state_changed" && fact.state === "exited"));
+  } finally {
+    await removeTestDirectory(root);
+  }
+});
+
+test("provider router asks the adapter, not its memory, for a runtime whose exit it cannot watch", async () => {
+  const calls: string[] = [];
+  const terminal: ProviderActionTerminal = { endedAt: "2026-12-25T00:00:00.000Z", exitCode: 1, signal: null, terminalCause: "crashed", providerContinuationId: "unwatched-session" };
+  const adapter: NativeProviderAdapter = {
+    ...fakeAdapter("codex", calls),
+    spawn: async (input) => nativeHandle("codex", input.workAttemptId, "unwatched-session", 203),
+    onExit: () => { throw new Error("handle is stale"); },
+    attach: async () => ({ state: "terminal", terminal }),
+  };
+  const router = new ProviderActionPortRouter({ codex: async () => adapter });
+  const handle = await router.spawn({ provider: "codex", workAttemptId: "unwatched", roomId: "room", cwd: "/tmp/unwatched", launchPolicy: {} });
+  assert.deepEqual(await router.attach({ provider: "codex", workAttemptId: "unwatched", providerContinuationId: "unwatched-session", providerConnection: handle.providerConnection }),
+    { state: "terminal", terminal });
 });
 
 test("provider router carries native shadow facts and probes without invoking legacy actions", async () => {
@@ -2005,6 +2096,34 @@ test("usage reads use the acquired native connection and discard replacement res
   await router.spawn(request);
   resolve(usage);
   assert.equal(await reading, null);
+});
+
+test("the inspector detail request passes the Overview's refresh flag, and only a true one", async () => {
+  const { createDaemonControlRequestHandler } = await import("../control-request-router.js");
+  const { DAEMON_PROTOCOL_VERSION } = await import("#daemon-contract/index.js");
+  const calls: unknown[][] = [];
+  const operations = new Proxy({}, { get: (_target, name) => name === "getAgentInspectorDetail"
+    ? (...args: unknown[]) => { calls.push(args); return { ok: true }; } : undefined }) as any;
+  const handle = createDaemonControlRequestHandler({ assertCurrent: async () => {}, currentGeneration: () => 1, isHandoffScheduled: () => false }, operations);
+  const request = (params: Record<string, unknown>) => handle({ version: DAEMON_PROTOCOL_VERSION, id: "1", method: "supervisor.get_agent_inspector_detail", params } as any);
+  await request({ entry_id: "agent", room_id: "room", source_message_id: null });
+  await request({ entry_id: "agent", room_id: "room", source_message_id: "msg", refresh_account_usage: true });
+  await request({ entry_id: "agent", room_id: "room", source_message_id: null, refresh_account_usage: false });
+  assert.deepEqual(calls, [["agent", "room", null, false], ["agent", "room", "msg", true], ["agent", "room", null, false]]);
+  await assert.rejects(request({ entry_id: "agent", room_id: "room", source_message_id: null, refresh_account_usage: "yes" }));
+});
+
+test("a usage read may refresh the account's limits only when its caller asks", async () => {
+  const adapter = fakeAdapter("codex", []);
+  const router = new ProviderActionPortRouter({ codex: async () => adapter });
+  const handle = await router.spawn({ provider: "codex", workAttemptId: "usage-refresh", roomId: "room", cwd: "/repo", launchPolicy: {} });
+  const usage = { providerContinuationId: handle.providerContinuationId!, account: { state: "available" as const, windows: [] }, context: null, compaction: null };
+  const seen: unknown[] = [];
+  adapter.readUsage = async (_handle: unknown, options?: unknown) => { seen.push(options); return usage; };
+  await router.readUsage(handle);
+  await router.readUsage(handle, { refreshAccount: true });
+  await router.readUsage(handle, { refreshAccount: false });
+  assert.deepEqual(seen, [{ refreshAccount: false }, { refreshAccount: true }, { refreshAccount: false }]);
 });
 
 for (const race of ["turn_started", "turn_finished", "continuation", "owned_handle", "exit"] as const) {

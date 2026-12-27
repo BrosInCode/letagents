@@ -48,12 +48,12 @@
     >
       <template #planning><slot name="planning" /></template>
     </RoomBoardTaskInspector>
-    <button v-if="task && canEdit" type="button" class="desktop-board-delete-task" :disabled="busyAction !== null" @click="emit('delete-task')">{{ busyAction === 'delete' ? 'Deleting…' : 'Delete task…' }}</button>
+    <button v-if="task && canEdit" type="button" class="desktop-board-delete-task" :disabled="busyAction !== null" @click="emit('delete-task')">{{ busyAction === 'delete' ? 'Deleting…' : deleteLabel }}</button>
   </DesktopDialogShell>
 </template>
 
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { ticketRefParts, type TaskEditPatch } from './ticket-ref';
 import { shortTaskId } from './formatters';
 import { X } from '@lucide/vue';
@@ -65,6 +65,7 @@ import DesktopDialogShell from "../DesktopDialogShell.vue";
 import RoomBoardTaskInspector from "./RoomBoardTaskInspector.vue";
 import RoomBoardTaskEditor from "./RoomBoardTaskEditor.vue";
 import type { TaskAction } from "./types";
+import { taskDeletionLabel, taskDeletionPlan } from "./task-deletion";
 
 const props = defineProps<{
   task: DesktopTaskSummary | null;
@@ -78,6 +79,7 @@ const props = defineProps<{
   ticketKeys?: boolean;
 }>();
 const editing = ref(false);
+const deleteLabel = computed(() => props.task ? taskDeletionLabel(taskDeletionPlan(props.task)) : "Delete task…");
 const dirty = ref(false);
 const confirmDiscard = ref(false);
 const inspector = ref<InstanceType<typeof RoomBoardTaskInspector> | null>(null);

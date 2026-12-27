@@ -43,4 +43,17 @@ export interface DesktopUpdateStatus {
   agentsSurviveInstall: boolean;
   canCheck: boolean;
   canInstall: boolean;
+  /**
+   * Where the last failed restart stopped. "before-handoff": the background
+   * service kept its agents and the app never quit (a busy agent, maintenance,
+   * a service that did not answer). "after-handoff": the system installer
+   * refused the update and the app took its agents back.
+   */
+  installFailure?: "before-handoff" | "after-handoff" | null;
+  /** The restart has run far longer than usual; it can be cancelled. */
+  installStalled?: boolean;
+  /** The last restart was meant to install this version, but the app came back on an older one. */
+  failedInstallVersion?: string | null;
+  /** This launch is the first after an update from this version. */
+  updatedFrom?: string | null;
 }

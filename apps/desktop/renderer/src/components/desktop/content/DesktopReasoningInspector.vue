@@ -107,6 +107,7 @@ import {
 } from "../../../../../../../shared/ui/reasoning/reasoning-trace";
 import { formatShortDateTime, timestampValue } from "../../../domain/time";
 import { desktopIpc } from "../../../ipc/index.js";
+import { safeUserVisibleErrorDetail } from "../../../domain/user-visible-error";
 
 interface ReasoningField {
   label: string;
@@ -297,7 +298,7 @@ watch(
     } catch (error) {
       if (serial !== fetchSerial) return;
       detailSession.value = props.session;
-      detailError.value = error instanceof Error ? error.message : "Could not load reasoning details.";
+      detailError.value = safeUserVisibleErrorDetail(error, "Could not load reasoning details.");
     } finally {
       if (serial === fetchSerial) isLoadingDetail.value = false;
     }

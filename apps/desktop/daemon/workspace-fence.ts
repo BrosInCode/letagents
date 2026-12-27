@@ -1,4 +1,5 @@
-import { mkdir, open, readdir, readFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { link, mkdir, open, readdir, readFile, rm, type FileHandle } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 
@@ -23,6 +24,23 @@ export type WorkspaceFenceHandle = {
 type FenceRecord = { owner: string; generation: number; pid: number; workspace_path: string; mode: WorkspaceFenceMode; scope: WorkspaceFenceScope; created_at: string };
 const MUTATION_LOCK_WAIT_MS = 5_000;
 const MUTATION_LOCK_RETRY_MS = 5;
+// An older daemon that died before it wrote its pid leaves an empty lock. The same
+// file must be watched this long, and one gap between two looks counts for at most
+// UNWRITTEN_LOCK_STEP_MS: a process that was stalled has not watched the lock.
+const UNWRITTEN_LOCK_MS = 3_000;
+const UNWRITTEN_LOCK_STEP_MS = 500;
+// Windows refuses to create, read or delete a name with EPERM while another
+// process is deleting it, and with EBUSY or EACCES while a scanner has it open.
+// On POSIX these codes mean a lasting permission problem and are thrown at once.
+const WINDOWS_BUSY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+// The same kernel locks as DaemonSingleton (singleton.ts): Darwin's flock at open,
+// and a Windows handle that shares nothing. Both end with the process. Other hosts
+// only run tests: they model the lock in this process.
+const KERNEL_LOCK = process.platform === "darwin" ? constants.O_NONBLOCK | 0x20 /* O_EXLOCK */
+  : process.platform === "win32" ? 0x10000000 /* UV_FS_O_EXLOCK */ : null;
+const GUARD_HELD_CODES = new Set(["EAGAIN", "EWOULDBLOCK", "EBUSY"]);
+const simulatedGuards = new Set<string>();
 
 // A repository worktree root is the smallest namespace in which a worktree
 // can be substituted for another valid managed worktree.  Scoping here keeps
@@ -48,31 +66,126 @@ async function readRecord(path: string): Promise<FenceRecord | null> {
   } catch { return null; }
 }
 
-async function withMutationLock<T>(directory: string, operation: () => Promise<T>): Promise<T> {
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const lock = join(directory, ".mutation.lock");
-  const deadline = Date.now() + MUTATION_LOCK_WAIT_MS;
-  while (Date.now() < deadline) {
-    try {
-      const handle = await open(lock, "wx", 0o600);
-      try { await handle.writeFile(JSON.stringify({ pid: process.pid })); await handle.sync(); return await operation(); }
-      finally { await handle.close(); await rm(lock, { force: true }); }
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+/** What the lock uses from its host; tests replace a part of it. */
+type MutationLockHost = { platform?: NodeJS.Platform; waitMs?: number; open?: typeof open; link?: typeof link; rm?: typeof rm };
+
+const codeOf = (error: unknown): string => (error as NodeJS.ErrnoException | null)?.code ?? "";
+const pause = () => new Promise<void>((resolve) => setTimeout(resolve, MUTATION_LOCK_RETRY_MS));
+
+/** Takes the kernel lock on a file that is never deleted: a deleted one could have two owners. */
+async function holdGuard(path: string, deadline: number, openFile: typeof open): Promise<() => Promise<void>> {
+  do {
+    if (!simulatedGuards.has(path)) {
+      if (KERNEL_LOCK === null) simulatedGuards.add(path);
       try {
-        const value: unknown = JSON.parse(await readFile(lock, "utf8"));
-        const pid = value && typeof value === "object" ? (value as { pid?: unknown }).pid : undefined;
-        if (typeof pid === "number") { try { process.kill(pid, 0); } catch (inner: unknown) { if ((inner as NodeJS.ErrnoException).code === "ESRCH") { await rm(lock, { force: true }); continue; } } }
-      } catch { await rm(lock, { force: true }); continue; }
-      // Fence transitions fsync their authority record while holding this lock.
-      // A loaded filesystem can legitimately take longer than the predecessor's
-      // fixed 64 ms retry window, especially when sibling workspaces start at
-      // once. Keep the wait bounded, but size it for storage contention rather
-      // than scheduler tick count.
-      await new Promise((resolve) => setTimeout(resolve, MUTATION_LOCK_RETRY_MS));
+        const handle = await openFile(path, constants.O_CREAT | constants.O_RDWR | (KERNEL_LOCK ?? 0), 0o600);
+        return async () => { simulatedGuards.delete(path); await handle.close(); };
+      } catch (error: unknown) {
+        simulatedGuards.delete(path);
+        if (!GUARD_HELD_CODES.has(codeOf(error))) throw error;
+      }
     }
-  }
+    // Fence transitions fsync their authority record while holding this lock, so
+    // the wait is bounded for storage contention, not for scheduler ticks.
+    await pause();
+  } while (Date.now() < deadline);
   throw new WorkspaceFenceError("Could not acquire workspace-fence mutation lock.");
+}
+
+function parseLock(raw: string): { pid?: unknown; guarded?: unknown } | null {
+  try { return JSON.parse(raw) as { pid?: unknown; guarded?: unknown } | null; }
+  catch { return null; /* not written yet */ }
+}
+
+/** Tells whether the lock file in the way, seen by the holder of the guard, has no owner. */
+function leftoverLockWatch(lock: string, openFile: typeof open): () => Promise<boolean> {
+  let unwritten: { file: string; watchedMs: number; at: number } | null = null;
+  return async () => {
+    let handle: FileHandle;
+    try { handle = await openFile(lock, "r"); }
+    catch (error: unknown) { if (codeOf(error) === "ENOENT") return false; throw error; }
+    let raw: string;
+    let file: string;
+    try {
+      const info = await handle.stat({ bigint: true });
+      file = `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+      raw = await handle.readFile("utf8");
+    } finally { await handle.close(); }
+    const value = parseLock(raw);
+    if (typeof value?.pid === "number") {
+      unwritten = null;
+      // Its owner had the guard, and this task has it now: a failed delete or a crash left it.
+      if (value.guarded === true && (KERNEL_LOCK !== null || value.pid === process.pid)) return true;
+      try { process.kill(value.pid, 0); return false; }
+      catch (error: unknown) { return codeOf(error) === "ESRCH"; }
+    }
+    const at = performance.now();
+    unwritten = unwritten?.file === file
+      ? { file, at, watchedMs: unwritten.watchedMs + Math.min(at - unwritten.at, UNWRITTEN_LOCK_STEP_MS) }
+      : { file, at, watchedMs: 0 };
+    return unwritten.watchedMs >= UNWRITTEN_LOCK_MS;
+  };
+}
+
+/**
+ * Runs `operation` as the only holder of the directory's lock. Exported for its tests.
+ *
+ * The guard decides between daemons of this version. Older daemons know only
+ * `.mutation.lock`, and one can still finish a transition during a handoff, so the
+ * holder of the guard takes that file as well. It is linked into place complete,
+ * because an older daemon deletes a lock that names no process. The guard and the
+ * staged file are beside the directory: older daemons delete unknown files in it.
+ */
+export async function withMutationLock<T>(directory: string, operation: () => Promise<T>, host: MutationLockHost = {}): Promise<T> {
+  const windows = (host.platform ?? process.platform) === "win32";
+  const openFile = host.open ?? open;
+  const linkFile = host.link ?? link;
+  const remove = host.rm ?? rm;
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + (host.waitMs ?? MUTATION_LOCK_WAIT_MS);
+  const releaseGuard = await holdGuard(`${directory}.guard`, deadline, openFile);
+  try {
+    const lock = join(directory, ".mutation.lock");
+    const staged = `${directory}.staged`;
+    const content = JSON.stringify({ pid: process.pid, guarded: true, token: randomUUID() });
+    const leftover = leftoverLockWatch(lock, openFile);
+    let ready = false;
+    const publish = async (): Promise<boolean> => {
+      if (!ready) {
+        await remove(staged, { force: true });
+        const handle = await openFile(staged, "wx", 0o600);
+        try { await handle.writeFile(content); await handle.sync(); } finally { await handle.close(); }
+        ready = true;
+      }
+      try { await linkFile(staged, lock); return true; }
+      catch (error: unknown) { if (codeOf(error) !== "EEXIST") throw error; }
+      if (await leftover()) await remove(lock, { force: true });
+      return false;
+    };
+    for (;;) {
+      let refused: unknown = null;
+      try { if (await publish()) break; }
+      catch (error: unknown) {
+        if (!windows || !WINDOWS_BUSY_CODES.has(codeOf(error))) throw error;
+        refused = error;
+      }
+      // Still refused at the deadline: a lasting permission problem, reported as such.
+      if (Date.now() >= deadline) throw refused ?? new WorkspaceFenceError("Could not acquire workspace-fence mutation lock.");
+      await pause();
+    }
+    try { return await operation(); }
+    finally {
+      // A lock that cannot be deleted here is a leftover for the next holder of the
+      // guard, so it must not turn a finished operation into a failed one.
+      try {
+        const handle = await openFile(lock, "r");
+        let current: string;
+        try { current = await handle.readFile("utf8"); } finally { await handle.close(); }
+        if (current === content) await remove(lock, { force: true });
+      } catch { /* left for the next holder */ }
+      await remove(staged, { force: true }).catch(() => undefined);
+    }
+  } finally { await releaseGuard(); }
 }
 
 async function removeStale(directory: string): Promise<void> {

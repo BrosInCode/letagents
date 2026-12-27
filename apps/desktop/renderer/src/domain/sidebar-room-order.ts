@@ -124,6 +124,30 @@ export function replaceSidebarProjectId(
   return { pinnedParentIds: replace(order.pinnedParentIds), roomParentIds: replace(order.roomParentIds), childIdsByProject };
 }
 
+/**
+ * A focus room made from the sidebar goes first under its main room, where it
+ * was typed. The room may not be listed yet: an absent ID waits in the order
+ * until the room list brings it.
+ */
+export function promoteSidebarChildRoom(
+  projects: readonly ProjectGroup[],
+  order: SidebarRoomOrder,
+  projectId: string,
+  entryIds: readonly string[],
+): SidebarRoomOrder | null {
+  const project = projects.find((candidate) => candidate.id === projectId);
+  const promoted = [...new Set(entryIds.filter(Boolean))];
+  if (!project || !promoted.length) return null;
+  const childIds = applySidebarRoomOrder([project], order)[0]?.childRoomOrder || [];
+  return {
+    ...order,
+    childIdsByProject: {
+      ...order.childIdsByProject,
+      [projectId]: [...promoted, ...childIds.filter((id) => !promoted.includes(id))],
+    },
+  };
+}
+
 export function isSidebarRoomReorderEnabled(
   selectionActive: boolean,
   batchActionBusy: boolean,

@@ -11,6 +11,7 @@ function source(relativePath: string): string {
 
 const appSource = readAppSource();
 const sidebarSource = source("../src/components/desktop/sidebar/DesktopSidebar.vue");
+const contextMenusSource = source("../src/composables/useSidebarContextMenus.ts");
 const dialogSource = source("../src/components/desktop/sidebar/SidebarFocusRoomConclusionDialog.vue");
 const quickCloseSource = source("../src/components/desktop/controls/FocusRoomQuickCloseOption.vue");
 const roomDetailsSource = source("../src/components/desktop/content/RoomDetailsView.vue");
@@ -21,7 +22,7 @@ const mainFocusRoomsSource = source("../../electron/main/rooms/focus-rooms.ts");
 describe("desktop sidebar focus room conclusion contract", () => {
   it("wires the context action through the sidebar and app-owned dialog", () => {
     assert.match(sidebarSource, /"conclude-focus-room": \[entry: RoomEntry\]/);
-    assert.match(sidebarSource, /emit\("conclude-focus-room", menu\.entry\)/);
+    assert.match(contextMenusSource, /emit\("conclude-focus-room", menu\.entry\)/);
     assert.match(appSource, /@conclude-focus-room="openSidebarFocusRoomConclusion"/);
     assert.match(appSource, /<SidebarFocusRoomConclusionDialog/);
     assert.match(appSource, /@submit="submitSidebarFocusRoomConclusion"/);

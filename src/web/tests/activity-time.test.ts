@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   formatLastSeen,
+  latestTaskTimestamp,
   latestTimestamp,
   previewMessage,
   reasoningTimestamp,
@@ -35,6 +36,31 @@ test('sortTasksByUpdated keeps newest tasks first', () => {
     ]).map((task) => task.id),
     ['new', 'old'],
   )
+})
+
+test('task order compares instants across ISO and Postgres time text', () => {
+  const tasks = [
+    { id: 'created-08', updated_at: '2026-12-26T08:00:00.000Z' },
+    { id: 'stored-09', updated_at: '2026-12-26 09:00:00+00' },
+    { id: 'stored-07', updated_at: '2026-12-26 07:00:00.25+00' },
+  ]
+  assert.deepEqual(
+    sortTasksByUpdated(tasks).map((task) => task.id),
+    ['stored-09', 'created-08', 'stored-07'],
+  )
+  assert.equal(latestTaskTimestamp(tasks), '2026-12-26 09:00:00+00')
+})
+
+test('sortTasksByUpdated puts missing and invalid times last', () => {
+  assert.deepEqual(
+    sortTasksByUpdated([
+      { id: 'missing', updated_at: undefined as unknown as string },
+      { id: 'invalid', updated_at: 'not a date' },
+      { id: 'valid', updated_at: '2026-12-26 09:00:00+00' },
+    ]).map((task) => task.id),
+    ['valid', 'missing', 'invalid'],
+  )
+  assert.equal(latestTaskTimestamp([]), null)
 })
 
 test('reasoningTimestamp falls back through session timestamp fields', () => {

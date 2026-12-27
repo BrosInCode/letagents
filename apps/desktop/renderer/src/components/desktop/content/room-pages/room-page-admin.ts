@@ -3,6 +3,7 @@ import { CAPABILITIES } from "../../../../../../../../shared/api/capabilities.mj
 import type { DesktopRoomPageDetail } from "../../../../../../electron/ipc-types";
 import { desktopIpc } from "../../../../ipc";
 import { requestRoomPagesRefresh } from "./useRoomPages";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 /** One line of the grant sheet: what the page asks for, in the registry's plain words. */
 export interface PageGrantRow {
@@ -108,8 +109,7 @@ export function useRoomPagePinFlow(input: {
   const error = ref("");
 
   function failure(cause: unknown): string {
-    const message = cause instanceof Error ? cause.message : String(cause ?? "");
-    return message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "") || "The page could not be pinned.";
+    return safeUserVisibleErrorDetail(cause, "The page could not be pinned.");
   }
 
   async function pin(pageId: string, title: string): Promise<void> {

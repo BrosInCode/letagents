@@ -214,6 +214,22 @@ test("a cloud outage retains unpublished local rooms without treating cloud mirr
     const rooms = await listDesktopAccountRooms({ includeArchived: false });
     assert.ok(rooms.some(room => room.roomIdentifier === local.roomIdentifier));
     assert.ok(!rooms.some(room => [mirrored.roomIdentifier, "room_offline_mirror"].includes(room.roomIdentifier)));
+    assert.ok(rooms.every(room => room.serverListFailed === true), "the answer says that the server's rooms are missing");
+    // The server answered, or refused the account: this device's rooms are the whole list, not a part of it.
+    for (const answer of [
+      () => new Response(JSON.stringify({ rooms: [cloudRoomPayload("room_back")] })),
+      () => new Response("{}", { status: 401 }),
+      () => new Response("{}", { status: 403 }),
+    ]) {
+      globalThis.fetch = async () => answer();
+      const complete = await listDesktopAccountRooms({ includeArchived: false });
+      assert.ok(complete.some(room => room.roomIdentifier === local.roomIdentifier));
+      assert.ok(complete.every(room => room.serverListFailed === undefined));
+    }
+    for (const status of [429, 503]) {
+      globalThis.fetch = async () => new Response("{}", { status });
+      assert.ok((await listDesktopAccountRooms({ includeArchived: false })).every(room => room.serverListFailed === true));
+    }
   } finally { globalThis.fetch = previous; }
 });
 
@@ -251,4 +267,17 @@ test("parent deletion checks local agents in archived focus rooms before deletin
   await assert.rejects(deleteDesktopAccountRoom("parent-with-archived-focus", "parent-with-archived-focus"), /Retire.*local agents/);
   assert.deepEqual(checked, [child.roomIdentifier]);
   assert.deepEqual(calls, ["GET"], "cloud DELETE must not run while a descendant has local agents");
+});
+
+test("a room whose access the server could not confirm says so", async () => {
+  const recorder = installFetchRecorder({ rooms: [
+    cloudRoomPayload("room_undecided", { access_unconfirmed: true, latest_message_id: null, latest_message_at: null, focus_rooms: [] }),
+    cloudRoomPayload("room_known"),
+  ] });
+  try {
+    const rooms = await listDesktopAccountRooms({ includeArchived: false });
+    const marks = Object.fromEntries(rooms.map((room) => [room.roomIdentifier, room.accessUnconfirmed]));
+    assert.equal(marks.room_undecided, true);
+    assert.equal(marks.room_known, undefined);
+  } finally { recorder.restore(); }
 });

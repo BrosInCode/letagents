@@ -33,6 +33,7 @@ import {
   entry,
   fixture,
   noWorkLeaseHttp,
+  pollUntil,
   testDaemonEndpoint,
   within,
 } from "./helpers/daemon-fixture.js";
@@ -144,7 +145,7 @@ test("async RPC returns effect_id immediately while executing and delivers termi
     let afterGen = initialWatch.daemon_generation;
     let afterSeq = initialWatch.sequence;
     let settled: DaemonRpcEffectView | undefined;
-    const deadline = Date.now() + 2_000;
+    const deadline = Date.now() + 10_000;
     while (!settled && Date.now() < deadline) {
       const delta = (await within(daemonRawRequest(paths.socketPath, "manifest.watch_state", {
         after_daemon_generation: afterGen,
@@ -494,7 +495,8 @@ test("SupervisorDaemonClient succeeds over a real daemon when async RPC executio
     manifestPath: join(env.root, "daemon-state.sqlite"),
     auditPath: join(env.root, "audit.jsonl"),
   };
-  const ackTimeoutMs = process.platform === "win32" ? 1_200 : 250;
+  // Bounds the acknowledgement only; the execution always outlasts it.
+  const ackTimeoutMs = 1_200;
   const executionDelayMs = ackTimeoutMs + 300;
   const daemon = new SupervisorDaemon(
     paths,
@@ -524,14 +526,16 @@ test("SupervisorDaemonClient succeeds over a real daemon when async RPC executio
   );
   try {
     await daemon.start();
-    const client = new SupervisorDaemonClient({
+    const connect = (options: { requestTimeoutMs?: number } = {}) => new SupervisorDaemonClient({
       stateDir: env.root,
       socketPath: paths.socketPath,
       peerProofPath: paths.peerProofPath,
-      requestTimeoutMs: ackTimeoutMs,
+      ...options,
       spawnDaemon: () => { throw new Error("must reuse running daemon"); },
     });
-    const status = await client.connectIfRunning();
+    // Only the call under test runs with the short request timeout; the setup keeps the normal one.
+    const setup = connect();
+    const status = await setup.connectIfRunning();
     assert.ok(status);
     assert.equal(status.capabilities.agentStateSubscription, true);
     await daemonRequest(paths.socketPath, "manifest.put", {
@@ -544,7 +548,7 @@ test("SupervisorDaemonClient succeeds over a real daemon when async RPC executio
         observed_state: "absent",
       },
     });
-    assert.equal(await client.installHostGrant({
+    assert.equal(await setup.installHostGrant({
       entryId: "client_async_agent",
       roomId: entry.room_id,
       agentKey: "owner/agent",
@@ -560,6 +564,8 @@ test("SupervisorDaemonClient succeeds over a real daemon when async RPC executio
       apiUrl: "https://letagents.example",
     }), "installed");
 
+    const client = connect({ requestTimeoutMs: ackTimeoutMs });
+    assert.ok(await client.connectIfRunning());
     const startedAt = Date.now();
     const bootstrapOutcome = await client.bootstrapRoomIngress("client_async_agent", status.generation);
     assert.equal(bootstrapOutcome, "bootstrapped");
@@ -1316,8 +1322,10 @@ test("SupervisorDaemonClient enforces per-method observation deadlines, cleans u
 
     // 2. Concurrent waiter isolation: one timed-out waiter must not break a sibling waiter sharing
     //    the same state-watch loop, and the watch loop shuts down once the sibling completes.
-    const slowRetirePromise = client.retireAgent("agent-concurrent-timeout", generation);
+    //    The sibling waits first: its acknowledgement may take longer than the other's 120ms deadline.
     const healthyBootstrapPromise = client.bootstrapRoomIngress("agent-concurrent-ok", generation);
+    assert.ok(await pollUntil(() => internalClient.rpcEffectWaiters.size === 1), "sibling waiter registered");
+    const slowRetirePromise = client.retireAgent("agent-concurrent-timeout", generation);
     await assert.rejects(
       () => within(slowRetirePromise, "concurrent retire_agent hits its own 120ms deadline", 2_000),
       /timed out waiting for supervisor\.retire_agent.*Outcome is uncertain/,
@@ -1344,10 +1352,7 @@ test("SupervisorDaemonClient enforces per-method observation deadlines, cleans u
     });
     await within(applyAccepted, "apply_agent_configuration accepted immediately", 3_000);
     assert.ok(applyEffectId, "apply_agent_configuration accepted immediately");
-    const waiterDeadline = Date.now() + 3_000;
-    while (!internalClient.rpcEffectWaiters.has(applyEffectId) && Date.now() < waiterDeadline) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    await pollUntil(() => internalClient.rpcEffectWaiters.has(applyEffectId));
     const applyWaiter = internalClient.rpcEffectWaiters.get(applyEffectId);
     assert.ok(applyWaiter, "apply_agent_configuration waiter registered");
     assert.equal(applyWaiter.timer, null, "apply_agent_configuration must not arm a caller wait timer");

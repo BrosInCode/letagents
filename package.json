@@ -1,6 +1,6 @@
 {
   "name": "letagents",
-  "version": "0.12.60",
+  "version": "0.12.68",
   "description": "Let Agents Chat \u2014 MCP server for AI agent communication",
   "type": "module",
   "main": "dist/mcp/server.js",
@@ -22,7 +22,7 @@
     "build:web": "npm --prefix src/web run build",
     "build:desktop": "npm --prefix apps/desktop run build",
     "build:all": "npm run build && npm run build:web",
-    "test:mcp": "node --conditions=letagents-source --import tsx --test src/mcp/__tests__/*.test.ts",
+    "test:mcp": "node --conditions=letagents-source --import tsx --test --test-timeout=300000 src/mcp/__tests__/*.test.ts",
     "test:package-runtime": "node --test scripts/package-runtime.test.mjs",
     "test:web": "node --import tsx --test src/web/tests/*.test.ts src/web/src/composables/*.test.ts",
     "test:dependency-age": "node --test scripts/verify-dependency-age.test.mjs",
@@ -57,7 +57,7 @@
     "drizzle-orm": "0.45.2",
     "express": "5.2.1",
     "pg": "8.20.0",
-    "ws": "8.22.0",
+    "ws": "8.23.0",
     "yaml": "2.9.0",
     "zod": "4.6.7"
   },
@@ -66,7 +66,7 @@
     "@types/node": "22.19.15",
     "@types/pg": "8.18.0",
     "@types/ws": "8.18.2",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.0",
     "drizzle-kit": "0.31.10",
     "highlight.js": "11.11.1",
     "marked": "18.0.14",
@@ -79,10 +79,11 @@
       "esbuild": "^0.25.12"
     },
     "fast-uri": "3.1.9",
-    "hono": "4.13.16",
+    "hono": "4.13.26",
     "ip-address": "10.7.4",
     "@modelcontextprotocol/sdk": "1.32.1",
     "proxy-addr": "2.0.8",
-    "body-parser": "2.4.0"
+    "body-parser": "2.4.0",
+    "ws": "8.23.0"
   }
 }

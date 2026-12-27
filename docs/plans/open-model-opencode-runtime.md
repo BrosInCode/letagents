@@ -282,8 +282,8 @@ unverifiable PID, and users create a fresh OpenCode-backed Open Model agent.
 
 ## Regression anchors
 
-- `apps/desktop/electron/__tests__/open-model-provider-adapter.test.ts`
-  covers launch configuration, loopback authentication, credential isolation,
+- `apps/desktop/electron/__tests__/open-model-provider-adapter-*.test.ts`
+  cover launch configuration, loopback authentication, credential isolation,
   one-snapshot event-driven bounded turns, exact-coordinate rejection, native
   abort, timeout, TERM-to-KILL stop, attach, and continuation repair.
 - `apps/desktop/electron/scripts/opencode-runtime-contract-smoke.mjs` exercises

@@ -103,6 +103,10 @@ export function registerDesktopAppIpcHandlers(targetIpcMain: IpcMain): void {
     "desktop:updates:install",
     async (): Promise<DesktopUpdateStatus> => desktopUpdater.install(),
   );
+  targetIpcMain.handle(
+    "desktop:updates:cancel-install",
+    async (): Promise<DesktopUpdateStatus> => desktopUpdater.cancelInstall(),
+  );
   targetIpcMain.handle("desktop:notifications:set-badge-count", (event, count: unknown) => {
     assertHostApprovalSender(event);
     setDesktopNotificationBadgeCount(count);

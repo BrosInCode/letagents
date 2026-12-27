@@ -8,12 +8,14 @@ import {
   deriveSidebarLatestMessages,
   isRoomBeingRead,
   localAccountRoomKeys,
+  serverAccountRoomKeys,
   markRoomRead,
   readStoredRoomMessageIds,
   roomReadKey,
   roomReadMarkerKey,
   seedRoomReadMarker,
 } from "../../domain/desktop-room-read-state";
+import { isDeviceLocalRoomId } from "../../../../../../shared/local-room-identity.mjs";
 import { normalizeRoomIdentifier } from "../../domain/sidebar-rooms";
 import { orderedSidebarChildRooms } from "../../domain/sidebar-room-order";
 import { useAccountActivity } from "../useAccountActivity";
@@ -135,9 +137,14 @@ export function useAppSidebarMessages(context: unknown) {
 
   // One set per room-list change; each sidebar row then checks its room in constant time.
   const localRoomKeys = computed(() => localAccountRoomKeys(accountRooms.value));
+  const serverRoomKeys = computed(() => serverAccountRoomKeys(accountRooms.value));
+  /** A local-looking id is local unless it is a folder-derived id the server lists and this device has no record of. */
+  function roomIsLocalOnly(identifier: string): boolean {
+    return isDeviceLocalRoomId(identifier, serverRoomKeys.value.has(roomReadKey(identifier) ?? ""));
+  }
   function roomUsesLocalHistory(identifier: string): boolean {
     const override = chatStorageSettings.value?.roomOverrides[identifier];
-    return /^local[_-]|^git-room:local:/i.test(identifier)
+    return roomIsLocalOnly(identifier)
       || localRoomKeys.value.has(roomReadKey(identifier) ?? "")
       || (override && override !== "inherit" ? override : chatStorageSettings.value?.mode) === "local";
   }
@@ -163,10 +170,12 @@ export function useAppSidebarMessages(context: unknown) {
     const latestMessageId = latestMessageIdForEntry(entry);
     return {
       ...entry,
+      localOnly: roomIsLocalOnly(entry.roomIdentifier || ""),
       activity: sidebarActivityFor(app.accountActivity.index.value, entry.roomIdentifier),
       latestMessageId,
       latestMessageAt: latestMessageAtForEntry(entry),
       unreadCount: app.unreadRoomCounts.value[roomReadKey(entry.roomIdentifier) || ""] || 0,
+      mentionCount: app.unreadRoomMentionCounts.value[roomReadKey(entry.roomIdentifier) || ""] || 0,
       hasUnread: Boolean(roomUnread.get(entry.roomIdentifier)) || (app.unreadRoomCounts.value[roomReadKey(entry.roomIdentifier) || ""] || 0) > 0,
     };
   }
@@ -208,10 +217,13 @@ export function useAppSidebarMessages(context: unknown) {
   function seedReadMarkersForKnownRooms(): void {
     let nextMarkers = readRoomMessageIds.value;
     let changed = false;
+    // No latest message because the server had no access answer is not an empty room: its baseline waits.
+    const unknown = new Set(accountRooms.value.filter((room) => room.accessUnconfirmed && !room.latestMessageId).map((room) => roomReadKey(room.roomIdentifier)));
     for (const project of app.projectEntries.value) {
       for (const entry of [project.parent, ...projectChildRooms(project)]) {
         // Wait for the local lookup before baselining its independent msg_N namespace.
         if (roomHistoryMode(entry.roomIdentifier) === "local" && !latestKnownMessageForEntry(entry)) continue;
+        if (unknown.has(roomReadKey(entry.roomIdentifier)) && !latestMessageIdForEntry(entry)) continue;
         const result = seedRoomReadMarker(nextMarkers, roomReadMarkerKey(entry.roomIdentifier, roomHistoryMode(entry.roomIdentifier)), latestMessageIdForEntry(entry));
         nextMarkers = result.readMarkers;
         changed = changed || result.changed;

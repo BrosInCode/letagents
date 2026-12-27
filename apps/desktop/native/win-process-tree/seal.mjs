@@ -9,12 +9,23 @@ export function sourceDigest(bytes) {
 }
 
 /**
+ * The compiler's own version from the banner cl.exe prints ("... Compiler
+ * Version 19.52.37032 for x64"; the words are localized, the number is not),
+ * or "unknown". VCToolsVersion names only the toolset folder: a Visual Studio
+ * servicing update replaces the compiler in it and keeps that name.
+ */
+export function compilerVersionFromBanner(text) {
+  return /(?<![\d.])(19\.\d+\.\d+(?:\.\d+)?)(?![\d.])/.exec(text ?? "")?.[1].replace(/^(\d+\.\d+\.\d+)\.0$/, "$1") ?? "unknown";
+}
+
+/**
  * Compare one build with the seal. `builds.<arch>` is one build or a list of
- * builds, one for each MSVC and SDK pair that is sealed: GitHub rolls a new
- * runner image out over days, so CI and the release may run on either the
- * old or the new compiler. An error when a sealed compiler and SDK made
- * different bytes (or the source no longer matches the seal); a warning
- * with the values to add when no sealed build used this compiler and SDK.
+ * builds, one for each toolset (vcToolsVersion), compiler (compilerVersion)
+ * and SDK that is sealed: GitHub rolls a new runner image out over days, so
+ * CI and the release may run on either the old or the new compiler. An error
+ * when a sealed toolset and SDK made bytes that are not sealed for exactly
+ * this compiler (or the source no longer matches the seal); a warning with
+ * the values to add when no sealed build used this toolset and SDK.
  */
 export function checkProcessTreeSeal(seal, build) {
   if (build.sourceSha256 !== seal.sourceSha256) {
@@ -23,7 +34,9 @@ export function checkProcessTreeSeal(seal, build) {
   const entry = seal.builds?.[build.arch];
   const sealed = (Array.isArray(entry) ? entry : [entry]).filter(Boolean);
   const reseal = `Add to builds.${build.arch} in shared/letagents-process-tree.seal.json: `
-    + JSON.stringify({ sha256: build.sha256, vcToolsVersion: build.vcToolsVersion, windowsSdkVersion: build.windowsSdkVersion }) + ".";
+    + JSON.stringify({
+      sha256: build.sha256, vcToolsVersion: build.vcToolsVersion, compilerVersion: build.compilerVersion, windowsSdkVersion: build.windowsSdkVersion,
+    }) + ".";
   if (sealed.length === 0) return { level: "warning", message: `No sealed ${build.arch} build. ${reseal}` };
   const sameTools = sealed.filter((each) => each.vcToolsVersion === build.vcToolsVersion && each.windowsSdkVersion === build.windowsSdkVersion);
   if (sameTools.length === 0) {
@@ -33,11 +46,20 @@ export function checkProcessTreeSeal(seal, build) {
         + sealed.map((each) => `MSVC ${each.vcToolsVersion} and SDK ${each.windowsSdkVersion}`).join(", ") + `. ${reseal}`,
     };
   }
-  if (!sameTools.some((each) => each.sha256 === build.sha256)) {
+  const sameCompiler = sameTools.filter((each) => each.compilerVersion === build.compilerVersion);
+  if (sameCompiler.length === 0) {
     return {
       level: "error",
-      message: `The same MSVC ${build.vcToolsVersion} and SDK ${build.windowsSdkVersion} built ${build.sha256}, `
-        + `not the sealed ${sameTools.map((each) => each.sha256).join(" or ")}. The build is not reproducible or the seal is wrong.`,
+      message: `MSVC ${build.vcToolsVersion} and SDK ${build.windowsSdkVersion} are sealed for compiler `
+        + `${sameTools.map((each) => each.compilerVersion).join(" and ")}, not for this compiler ${build.compilerVersion}, which built ${build.sha256}. `
+        + `A Visual Studio update can replace the compiler and keep the MSVC version: find out why it changed before sealing it. ${reseal}`,
+    };
+  }
+  if (!sameCompiler.some((each) => each.sha256 === build.sha256)) {
+    return {
+      level: "error",
+      message: `The same MSVC ${build.vcToolsVersion}, compiler ${build.compilerVersion} and SDK ${build.windowsSdkVersion} built ${build.sha256}, `
+        + `not the sealed ${sameCompiler.map((each) => each.sha256).join(" or ")}. The build is not reproducible or the seal is wrong.`,
     };
   }
   return { level: "ok", message: `letagents-process-tree.exe (${build.arch}) matches its seal ${build.sha256}.` };

@@ -113,7 +113,7 @@ export async function joinRoomIdentifier(
       throw new ApiError(404, JSON.stringify({ error: "Room not found", room_id: roomId }));
     }
 
-    const agentIdentity = await ensureAgentIdentity();
+    const agentIdentity = await ensureAgentIdentity({ allowUnconfirmed: true });
     const room = rememberRoom(
       toRoomState({
         room_id: roomId,
@@ -146,7 +146,7 @@ export async function joinRoomIdentifier(
       typeof response.room_id === "string"
         ? response.room_id
         : roomId;
-    const agentIdentity = await ensureAgentIdentity();
+    const agentIdentity = await ensureAgentIdentity({ allowUnconfirmed: true });
     const room = rememberRoom(
       toRoomState({
         room_id: joinedRoomId,
@@ -193,7 +193,7 @@ export async function joinRoomIdentifier(
       typeof project.code === "string"
         ? project.code
         : roomId;
-    const agentIdentity = await ensureAgentIdentity();
+    const agentIdentity = await ensureAgentIdentity({ allowUnconfirmed: true });
     const room = rememberRoom(
       toRoomState({
         room_id: legacyRoomId,
@@ -229,7 +229,7 @@ export async function joinRoomIdentifier(
       : typeof project.code === "string" && project.code.trim()
         ? project.code
         : roomId;
-  const agentIdentity = await ensureAgentIdentity();
+  const agentIdentity = await ensureAgentIdentity({ allowUnconfirmed: true });
   const room = rememberRoom(
     toRoomState({
       room_id: legacyRoomId,
@@ -403,7 +403,7 @@ export async function createInviteRoom(): Promise<{
       joined_via: "join_code",
     })
   );
-  const agentIdentity = await ensureAgentIdentity();
+  const agentIdentity = await ensureAgentIdentity({ allowUnconfirmed: true });
   await syncRoomPresence(room.room_id, agentIdentity, {
     status: "idle",
     status_text: "available in room",
@@ -658,14 +658,14 @@ export async function autoJoinFromContext(): Promise<void> {
       if (gitContext.activeRefRoomLocator && gitContext.currentBranch) {
         const joinedBranchRoom = await joinExistingRoomIdentifier(gitContext.activeRefRoomLocator, "config");
         if (joinedBranchRoom) {
-          await ensureAgentIdentity();
+          await ensureAgentIdentity({ allowUnconfirmed: true });
           console.error(`🏠 Auto-joined existing branch room '${gitContext.activeRefRoomLocator}' (from .letagents.json + branch '${gitContext.currentBranch}')`);
           return;
         }
       }
 
       await joinRoomIdentifier(configRoom, "config");
-      await ensureAgentIdentity();
+      await ensureAgentIdentity({ allowUnconfirmed: true });
       const branchNote = gitContext.activeRefRoomLocator && gitContext.currentBranch
         ? `; branch '${gitContext.currentBranch}' has no existing Git Room`
         : "";
@@ -679,14 +679,14 @@ export async function autoJoinFromContext(): Promise<void> {
       if (gitContext.activeRefRoomLocator && gitContext.currentBranch) {
         const joinedBranchRoom = await joinExistingRoomIdentifier(gitContext.activeRefRoomLocator, "git-remote");
         if (joinedBranchRoom) {
-          await ensureAgentIdentity();
+          await ensureAgentIdentity({ allowUnconfirmed: true });
           console.error(`🏠 Auto-joined existing branch room '${gitContext.activeRefRoomLocator}' (inferred from git remote and branch '${gitContext.currentBranch}' — consider adding a .letagents.json)`);
           return;
         }
       }
 
       await joinRoomIdentifier(gitContext.repoRoom, "git-remote");
-      await ensureAgentIdentity();
+      await ensureAgentIdentity({ allowUnconfirmed: true });
       const branchNote = gitContext.activeRefRoomLocator && gitContext.currentBranch
         ? `; branch '${gitContext.currentBranch}' has no existing Git Room`
         : "";
@@ -702,7 +702,7 @@ export async function autoJoinFromContext(): Promise<void> {
         savedCurrentRoom.joined_via,
         { fallbackToRepo: true }
       );
-      await ensureAgentIdentity();
+      await ensureAgentIdentity({ allowUnconfirmed: true });
       const fallbackNote = joined.room.room_id !== savedCurrentRoom.room_id
         ? `; saved Git ref room '${savedCurrentRoom.room_id}' was missing`
         : "";

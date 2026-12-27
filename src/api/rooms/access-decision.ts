@@ -85,7 +85,10 @@ export type RoomAccessOutagePolicy = "indeterminate" | "throw" | "revalidation";
 
 /**
  * The admin check adds `stored_row`: the stored admin row decides while GitHub
- * gives no answer. Only the background tracker-rule owner check uses it.
+ * answers with an error (a 503, a rate limit). That row has no age limit, so
+ * when GitHub cannot be reached at all it does not decide: the check throws
+ * GitHubAccessUnavailableError. The background tracker-rule owner check and
+ * the v1 job cancel use it.
  */
 export type RoomAdminOutagePolicy = RoomAccessOutagePolicy | "stored_row";
 
@@ -106,6 +109,7 @@ export interface RoomAccessDecisionDeps {
     sessionAccount: RoomAccessAccount | null | undefined;
     freshCollaboratorCheck?: boolean;
     throwOnIndeterminate?: boolean;
+    throwOnUnreachable?: boolean;
   }): Promise<RepoRoomAccessDecision>;
   /** Stored admin rows; injectable for tests. */
   isProjectAdmin?(roomId: string, accountId: string): Promise<boolean>;
@@ -129,6 +133,7 @@ export async function resolveRepoRoomAccessDecision(input: {
   sessionAccount: RoomAccessAccount | null | undefined;
   freshCollaboratorCheck?: boolean;
   throwOnIndeterminate?: boolean;
+  throwOnUnreachable?: boolean;
 }): Promise<RepoRoomAccessDecision> {
   // A repository name (from a request or a binding), not a stored room.
   if (!isRepoRoomLocator(input.roomName)) {
@@ -241,7 +246,7 @@ interface InternalReadDecision {
 }
 
 async function decide(
-  input: RoomAccessInput & { outage?: RoomAccessOutagePolicy },
+  input: RoomAccessInput & { outage?: RoomAdminOutagePolicy },
   deps: RoomAccessDecisionDeps,
 ): Promise<InternalReadDecision> {
   const { project, principal } = input;
@@ -309,6 +314,7 @@ async function decide(
     sessionAccount: principal.account,
     freshCollaboratorCheck: input.freshness === "fresh",
     throwOnIndeterminate: input.outage === "revalidation",
+    ...(input.outage === "stored_row" ? { throwOnUnreachable: true } : {}),
   });
   switch (repo.kind) {
     case "allow":
@@ -343,10 +349,7 @@ export async function decideRoomAdmin(
 ): Promise<RoomAdminDecision> {
   const { project, principal } = input;
   const outage = input.outage ?? "indeterminate";
-  const { decision, memberRole } = await decide(
-    { ...input, outage: outage === "stored_row" ? "indeterminate" : outage },
-    deps,
-  );
+  const { decision, memberRole } = await decide({ ...input, outage }, deps);
   if (principal.kind === "worker" || principal.kind === "anonymous") {
     // A worker bearer never holds a room role of its own.
     return { ...decision, role: principal.kind === "worker" && decision.kind === "allow" ? "participant" : "anonymous" };
@@ -370,7 +373,7 @@ export async function decideRoomAdmin(
 
   if (decision.kind === "indeterminate") {
     if (outage === "stored_row") {
-      // GitHub gave no answer: the stored row decides, as before the repo check.
+      // GitHub answered with an error: the stored row decides, as before the repo check.
       return { ...decision, role: (await storedAdminRow()) ? "admin" : "participant" };
     }
     return { ...decision, role: "participant" };

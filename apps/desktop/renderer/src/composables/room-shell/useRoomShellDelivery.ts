@@ -5,6 +5,7 @@ import { desktopIpc } from "../../ipc/index.js";
 import { hostApprovalStopsTurn } from "../../components/desktop/content/room-chat/host-approval-presentation";
 import { hostApprovalIdentity, hostApprovalRoom, refreshHostApprovals } from "../../components/desktop/content/room-chat/host-approvals";
 import type { RoomShellContextOf } from "./context";
+import { safeUserVisibleErrorDetail } from "../../domain/user-visible-error";
 
 /** Room delivery controls: retry, conversation restore, skip, and approval answers. */
 export function useRoomShellDeliveryActions(context: unknown) {
@@ -43,7 +44,7 @@ export function useRoomShellDeliveryActions(context: unknown) {
     });
     if (!result.started) return;
     if (!result.ok) {
-      pushActionToast(result.error instanceof Error ? result.error.message : "Could not retry room delivery.", "error", 7_000);
+      pushActionToast(safeUserVisibleErrorDetail(result.error, "Could not retry room delivery."), "error", 7_000);
       return;
     }
     if (tryNow) {
@@ -92,7 +93,7 @@ export function useRoomShellDeliveryActions(context: unknown) {
     });
     if (!result.started) return;
     if (!result.ok) {
-      pushActionToast(result.error instanceof Error ? result.error.message : "Could not restore this agent’s conversation.", "error", 7_000);
+      pushActionToast(safeUserVisibleErrorDetail(result.error, "Could not restore this agent’s conversation."), "error", 7_000);
       return;
     }
     pushActionToast("Conversation restoration started. The provider will stay running.", "success", 5_000);
@@ -112,7 +113,7 @@ export function useRoomShellDeliveryActions(context: unknown) {
     });
     if (!result.started) return;
     if (!result.ok) {
-      pushActionToast(result.error instanceof Error ? result.error.message : "Could not safely skip this message.", "error", 7_000);
+      pushActionToast(safeUserVisibleErrorDetail(result.error, "Could not safely skip this message."), "error", 7_000);
       return;
     }
     pushActionToast(stopTrying

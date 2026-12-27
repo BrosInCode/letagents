@@ -32,8 +32,10 @@ export const WAKE_RULE_STATUSES = Object.freeze(["active", "fired", "expired", "
  * How a room.message rule reaches its agent outside the room. `mcp_event`: an
  * MCP Events subscription (ChatGPT) made over `/mcp`, delivered as a Standard
  * Webhooks POST; it is managed by `events/subscribe`, not by `add_wake_rule`.
+ * `local`: nothing leaves the server; the agent's own local MCP server claims
+ * each match and wakes the chat it runs in (docs/plans/local-mcp-wake.md).
  */
-export const WAKE_RULE_DELIVERY_KINDS = Object.freeze(["webhook", "email", "mcp_event"]);
+export const WAKE_RULE_DELIVERY_KINDS = Object.freeze(["webhook", "email", "mcp_event", "local"]);
 
 /** Source of the room message that wakes an agent. */
 export const WAKE_NOTICE_SOURCE = "wake_rule";
@@ -309,8 +311,13 @@ export function parseWakeRuleInput(value, now = new Date()) {
   if (!WAKE_RULE_EVENTS.includes(input.event)) throw new WakeRuleError(`event must be one of ${WAKE_RULE_EVENTS.join(", ")}.`);
   const args = parseArguments(input.event, input.arguments, nowMs);
   const webhookRule = input.event === "room.message";
+  if (input.local !== undefined && input.local !== true) throw new WakeRuleError("local must be true when given.");
+  const local = input.local === true;
   const targets = ["webhook", "email"].filter((key) => input[key] !== undefined);
-  if (webhookRule && targets.length === 0) {
+  if (local && !webhookRule) throw new WakeRuleError("Only room.message rules deliver to the agent's own chat.");
+  if (local && targets.length > 0) throw new WakeRuleError("Give room.message one of local, webhook or email.");
+  if (local && args.any) throw new WakeRuleError("A local room.message rule wakes on messages for the agent (mentions_me), not on every message.");
+  if (webhookRule && !local && targets.length === 0) {
     throw new WakeRuleError("room.message reaches a bot outside the room: add webhook { url, secret } or email { to }. An agent that polls is already woken by messages for it.");
   }
   if (webhookRule && targets.length > 1) throw new WakeRuleError("Give room.message either webhook or email, not both.");
@@ -320,7 +327,16 @@ export function parseWakeRuleInput(value, now = new Date()) {
   const repeat = input.event === "timer" ? false : webhookRule || Boolean(input.repeat);
   if (input.repeat === true && input.event === "timer") throw new WakeRuleError("A timer fires once; add another timer to wake again.");
   let expiresMs;
-  if (webhookRule) {
+  if (local) {
+    // A local rule needs the agent's MCP server running: 24 h unless it asks otherwise, at most 7 days.
+    if (input.expires_at == null) expiresMs = nowMs + WAKE_RULE_LIMITS.defaultTtlMs;
+    else {
+      expiresMs = Date.parse(String(input.expires_at));
+      if (!Number.isFinite(expiresMs)) throw new WakeRuleError("expires_at must be an ISO 8601 time.");
+      if (expiresMs < nowMs + WAKE_RULE_LIMITS.minLeadMs) throw new WakeRuleError("expires_at must be at least 30 seconds away.");
+      if (expiresMs > nowMs + WAKE_RULE_LIMITS.maxTtlMs) throw new WakeRuleError("expires_at can be at most 7 days away for a local room.message rule.");
+    }
+  } else if (webhookRule) {
     // A delivery rule lasts 30 days unless it asks for a sooner end; adding it again renews it.
     if (input.expires_at == null) expiresMs = nowMs + WAKE_RULE_LIMITS.webhookMaxTtlMs;
     else {

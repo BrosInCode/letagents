@@ -27,6 +27,8 @@
 import { onMounted, ref } from "vue";
 import type { DesktopSupervisorGrantMetadata } from "../../../../../../electron/ipc-types";
 import { credentialStoreLabel, thisComputerLabel } from "../../../../domain/supervised-agents-support";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
+import { desktopIpc } from "../../../../ipc/index.js";
 
 const thisComputer = thisComputerLabel();
 const credentialStore = credentialStoreLabel();
@@ -36,19 +38,19 @@ const metadata = ref<DesktopSupervisorGrantMetadata | null>(null);
 const hostId = ref(""); const installationId = ref(""); const rooms = ref(""); const agents = ref("");
 const busy = ref(false); const feedback = ref("");
 const split = (value: string) => [...new Set(value.split(",").map((item) => item.trim()).filter(Boolean))];
-onMounted(async () => { metadata.value = await window.letagentsDesktop.supervisorGrant.get(); });
+onMounted(async () => { metadata.value = await desktopIpc.supervisorGrant.get(); });
 async function provision() {
   busy.value = true; feedback.value = "";
   try {
-    metadata.value = await window.letagentsDesktop.supervisorGrant.provision({ hostId: hostId.value, installationId: installationId.value, allowedRoomIds: split(rooms.value), allowedAgentKeys: split(agents.value) });
+    metadata.value = await desktopIpc.supervisorGrant.provision({ hostId: hostId.value, installationId: installationId.value, allowedRoomIds: split(rooms.value), allowedAgentKeys: split(agents.value) });
     feedback.value = `${capitalized(thisComputer)} is connected. Access credentials are saved in ${credentialStore}.`;
-  } catch (error) { feedback.value = error instanceof Error ? error.message : `Could not connect ${thisComputer}. Check the setup details and try again.`; }
+  } catch (error) { feedback.value = safeUserVisibleErrorDetail(error, `Could not connect ${thisComputer}. Check the setup details and try again.`); }
   finally { busy.value = false; }
 }
 async function revoke() {
   busy.value = true; feedback.value = "";
-  try { await window.letagentsDesktop.supervisorGrant.revoke(); metadata.value = null; feedback.value = `Access removed from ${thisComputer} and ${credentialStore}.`; }
-  catch (error) { feedback.value = error instanceof Error ? error.message : "Could not remove access. Try again."; }
+  try { await desktopIpc.supervisorGrant.revoke(); metadata.value = null; feedback.value = `Access removed from ${thisComputer} and ${credentialStore}.`; }
+  catch (error) { feedback.value = safeUserVisibleErrorDetail(error, "Could not remove access. Try again."); }
   finally { busy.value = false; }
 }
 </script>

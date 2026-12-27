@@ -28,6 +28,7 @@ import {
 } from "../../../../domain/message-outbox";
 
 import { unreadRevealKey } from "../../../../composables/roomUnread";
+import { errorTextForMatching } from "../../../../domain/user-visible-error";
 
 const messageHistoryPageSize = 150;
 const maxAutoHistoryBackfillPages = 5;
@@ -201,7 +202,7 @@ export function useDesktopRoomMessages(options: {
     };
 
     const isScopeOrValidationFailure = (error: unknown): boolean => {
-      const message = error instanceof Error ? error.message : String(error ?? "");
+      const message = errorTextForMatching(error);
       return (
         message.includes("precommit_refusal:")
         || message.includes("Invalid outgoing message identity.")

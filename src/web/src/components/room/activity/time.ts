@@ -29,8 +29,9 @@ export function latestTimestamp(
 export function sortTasksByUpdated<T extends { updated_at: string }>(
   tasks: readonly T[],
 ): T[] {
+  // One page can hold both ISO and Postgres time text, so compare instants.
   return [...tasks].sort((left, right) =>
-    right.updated_at.localeCompare(left.updated_at),
+    timestampValue(right.updated_at) - timestampValue(left.updated_at),
   )
 }
 

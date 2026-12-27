@@ -45,9 +45,11 @@ export interface WakeRuleInput {
   repeat?: boolean;
   expires_at?: string | null;
   note?: string | null;
-  /** room.message needs exactly one of webhook or email; every other event refuses both. */
+  /** room.message needs exactly one of webhook, email or local; every other event refuses them. */
   webhook?: WakeRuleWebhookInput;
   email?: WakeRuleEmailInput;
+  /** room.message with mentions_me only: the agent's own local MCP server claims each match and wakes its chat. */
+  local?: true;
 }
 
 export interface ParsedWakeRuleInput {
@@ -60,7 +62,8 @@ export interface ParsedWakeRuleInput {
 }
 
 /** How a room.message rule reaches its agent. */
-export type WakeRuleDeliveryKind = "webhook" | "email" | "mcp_event";
+/** `local`: claimed by the agent's own local MCP server, which wakes its chat; nothing leaves the server. */
+export type WakeRuleDeliveryKind = "webhook" | "email" | "mcp_event" | "local";
 
 /**
  * How a room.message rule's deliveries go. Everyone in the room sees the kind

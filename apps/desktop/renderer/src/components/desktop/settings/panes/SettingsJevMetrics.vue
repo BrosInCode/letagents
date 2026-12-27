@@ -28,6 +28,7 @@
 <script setup lang="ts">
 import { computed, onMounted, shallowRef } from "vue";
 import type { JevQuestionKind, TrackerJevMetrics } from "../../../../../../../../shared/ticket-connectors.mjs";
+import { desktopIpc } from "../../../../ipc/index.js";
 
 const metrics = shallowRef<TrackerJevMetrics | null>(null);
 const total = computed(() => metrics.value?.kinds.reduce((sum, kind) => sum + kind.count, 0) ?? 0);
@@ -55,7 +56,7 @@ function outcomes(values: Record<string, number>): string {
 onMounted(async () => {
   // Read once when the pane opens. An older main process or a signed-out app shows nothing.
   try {
-    const read = window.letagentsDesktop?.connectors?.jevMetrics;
+    const read = desktopIpc.connectors?.jevMetrics;
     if (read) metrics.value = await read();
   } catch {
     metrics.value = null;

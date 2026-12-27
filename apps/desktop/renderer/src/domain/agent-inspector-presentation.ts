@@ -22,7 +22,7 @@ export function agentInspectorActionErrorMessage(
   kind: AgentInspectorActionIntent["kind"],
   error: unknown,
 ): string {
-  const detail = error instanceof Error ? error.message : "";
+  const detail = safeUserVisibleErrorDetail(error, "");
   if ((kind === "reconnect" || kind === "reconnect_runtime") && /previous provider runtime is unavailable|no longer has a live runtime/i.test(detail)) {
     return "This provider process has stopped. Open Diagnostics → Agent runtime for recovery options to continue with the same identity and workspace.";
   }

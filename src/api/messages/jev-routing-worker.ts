@@ -12,7 +12,8 @@ import {
 } from "../db/messages/jev-routing-hint.js";
 import { messageEvents } from "../server/events.js";
 import { queueMessageInfoInvalidation } from "../server/message-info-events.js";
-import { DUE_IN_MS_SQL, readDueInMs, startJobQueueLoop } from "../server/job-queue-wakes.js";
+import { DUE_IN_MS_SQL, readDueInMs, startJobQueueLoop, wakeJobQueue } from "../server/job-queue-wakes.js";
+import { enqueueWakeDeliveriesForDeferredReceiptsTx } from "../wake-rules/webhook-enqueue.js";
 
 const JEV_ROUTING_CLAIM_LIMIT = 8;
 
@@ -49,6 +50,7 @@ export async function completeJevRoutingJob(
 ): Promise<void> {
   const plan = job.plan;
   let didComplete = false;
+  let wakeRuleDeliveries = 0;
   const targets = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${job.room_id}, 9510))`);
     // Fence a stale worker and commit completion with receipt insertion. A
@@ -65,6 +67,14 @@ export async function completeJevRoutingJob(
     const decision = plan.mode !== "active" ? null
       : hint ? { reason: "jev_routed", agentKeys: hint.elected } : plan.heuristic;
     const applied = decision ? await applyDeferredJevReceipts(tx, plan, decision) : [];
+    // An agent routed now is woken by its wake rules too, as a send-time receipt would have.
+    if (applied.length > 0) {
+      wakeRuleDeliveries = await enqueueWakeDeliveriesForDeferredReceiptsTx(tx, {
+        roomId: plan.roomId,
+        messageNumber: plan.message.number,
+        agentKeys: applied.map((target) => target.agent_key),
+      });
+    }
     if (plan.mode === "active" && applied.length === 0) {
       // The message waited with no receipts and no reason. Record why it
       // woke nobody, unless a receipt exists after all.
@@ -86,6 +96,7 @@ export async function completeJevRoutingJob(
     return applied;
   });
   if (!didComplete) return;
+  if (wakeRuleDeliveries > 0) wakeJobQueue("wake_delivery");
   if (hint) logJevConversationRouting(hint, {
     roomId: plan.roomId, messageNumber: plan.message.number,
     heuristicReason: plan.heuristic?.reason ?? null,

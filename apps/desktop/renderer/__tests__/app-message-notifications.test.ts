@@ -1029,3 +1029,41 @@ test("Active-room watcher preserves established own-agent ordinary chime, dedupl
     microtaskScope.stop();
   }
 });
+
+test("a room first listed without an access answer raises no alert for its old messages once access is confirmed", async () => {
+  roomNotificationPreferences.setViewer({ id: "acct_emmy", login: "emmymay" });
+  const alertsFor = async (accessUnconfirmed: boolean) => {
+    createdNotifications.length = 0;
+    roomMessageAlertGate.reset();
+    const roomId = "github.com/org/late";
+    await roomNotificationPreferences.refresh(roomId);
+    getMessagesAfterHandler = async (_room, after) => ({ messages: after === "msg_40" ? [makeMessage("msg_41", "new")] : [makeMessage("msg_40", "old")] });
+    const activity = (latestMessageId?: string): DesktopAccountActivityState => ({
+      connected: true,
+      rooms: latestMessageId ? { [roomId]: { roomId, latestMessageId, latestMessageAt: null, working: [] } } : {},
+    });
+    const accountActivityState = ref(activity());
+    const scope = effectScope();
+    scope.run(() => useAppMessageNotifications({
+      accountActivity: { state: accountActivityState },
+      accountRooms: ref([{ roomIdentifier: roomId, latestMessageId: null, focusRooms: [], ...(accessUnconfirmed ? { accessUnconfirmed } : {}) } as unknown as DesktopAccountRoomEntry]),
+      activeEntry: ref({ type: "inbox" }),
+      authStatus: ref({ authenticated: true, account: { id: "acct_emmy", login: "emmymay" } }),
+      selectedRoomInfo: ref(null),
+      handleNotificationActivation: async () => undefined,
+      refreshSidebarRoomMetadata: async () => undefined,
+      roomHistoryMode: () => "cloud",
+    }));
+    try {
+      await flush();
+      accountActivityState.value = activity("msg_40");
+      await flush();
+      const first = createdNotifications.length;
+      accountActivityState.value = activity("msg_41");
+      await flush();
+      return [first, createdNotifications.length - first];
+    } finally { scope.stop(); }
+  };
+  assert.deepEqual(await alertsFor(true), [0, 1], "undecided: the first latest message is the baseline, the next one alerts");
+  assert.deepEqual(await alertsFor(false), [1, 1], "a really empty room still alerts for its first message");
+});

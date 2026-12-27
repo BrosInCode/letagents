@@ -319,7 +319,9 @@ export function useAppMessageNotifications(context: unknown) {
   function seedKnownAccountRooms(): void {
     for (const entry of accountRooms.value ?? []) {
       const key = roomReadKey(entry.roomIdentifier);
-      if (key && !observedLatestByRoom.has(key)) {
+      // No latest message because the server had no access answer: the first activity snapshot sets the baseline.
+      const unknown = entry.accessUnconfirmed && !entry.latestMessageId;
+      if (key && !unknown && !observedLatestByRoom.has(key)) {
         observedLatestByRoom.set(key, entry.latestMessageId ?? null);
       }
       for (const focus of entry.focusRooms ?? []) {

@@ -128,6 +128,7 @@ import {
 } from "./modal-focus";
 import { rentalContinuityLabel, rentalModeLabel } from "./rent-session-detail/presentation";
 import { desktopIpc } from "../../../ipc/index.js";
+import { safeUserVisibleErrorDetail } from "../../../domain/user-visible-error";
 
 const props = defineProps<{
   open: boolean;
@@ -221,7 +222,7 @@ async function submit(): Promise<void> {
     emit("created", result);
     emit("close");
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : "Could not start the session.";
+    errorMessage.value = safeUserVisibleErrorDetail(error, "Could not start the session.");
   } finally {
     submitting.value = false;
   }

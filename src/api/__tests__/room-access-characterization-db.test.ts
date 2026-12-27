@@ -59,6 +59,8 @@ const repos = new Map<string, { private: boolean; roles: Map<string, GitHubRole>
 let githubDown = false;
 /** Other ways GitHub gives no answer: a dead token (401) or an exhausted rate limit (403). */
 let githubFailure: null | "401" | "ratelimit" = null;
+/** GitHub cannot be reached: fetch rejects with this instead of answering. */
+let githubUnreachable: null | (() => Error) = null;
 const githubCalls: string[] = [];
 
 function json(status: number, body: unknown): Response {
@@ -80,6 +82,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input));
   const token = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer /, "");
   githubCalls.push(`${token || "anon"} ${url.pathname}`);
+  if (githubUnreachable) throw githubUnreachable();
   if (githubDown) return json(503, { message: "unavailable" });
   if (githubFailure === "401" && token) return json(401, { message: "Bad credentials" });
   if (githubFailure === "ratelimit") {
@@ -481,6 +484,12 @@ async function callSite(site: CallSite, world: World): Promise<string> {
         const entries = await roomList!.getAccountRoomsForAccount(accountId, { login: person.login, limit: 100 });
         const listed = entries.some((entry) => entry.room_id === project.id
           || entry.focus_rooms.some((focus) => focus.room_id === project.id));
+        // Undecided: the top-level entry alone, never a focus room or activity.
+        const bare = entries.find((entry) => entry.room_id === world.accessRoomId && entry.access_unconfirmed);
+        if (bare) {
+          assert.deepEqual([bare.focus_rooms, bare.latest_message_id, bare.latest_message_at], [[], null, null]);
+          return "entry_only";
+        }
         return listed ? "listed" : "hidden";
       });
   }
@@ -773,10 +782,61 @@ for (const mode of ORIGIN_MODES) test(`rows added after the first pin keep their
   pin(toLines(table), (key) => key.startsWith("x:"));
 });
 
+/**
+ * A network failure is no answer, like a 503: each call site must answer both
+ * the same way, so a failed connection never admits, delivers or lists more.
+ * `cold`: nothing is remembered. `known`: GitHub answered a moment ago. In the
+ * `known` state only the read sites are compared: the separate admin lookup
+ * reads a 503 as "not admin" but throws on a network failure.
+ */
+test("every room access call site answers a network failure as it answers a 503, but no stored admin row decides", { skip, concurrency: false }, async () => {
+  originMode = "stored";
+  const readSites: readonly CallSite[] = [
+    "participant", "participant_fresh", "participant_strict", "live_recheck", "live_demo",
+    "push_emit", "push_delivery", "attention", "supervisor_grant", "room_list",
+  ];
+  const failures = {
+    connection: () => new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" }) }),
+    timeout: () => new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+  };
+  const differences: string[] = [];
+  const storedRowAnswers: string[] = [];
+  for (const memory of ["cold", "known"] as const) {
+    for (const roomKind of REPO_ROOM_KINDS) {
+      for (const principal of PRINCIPALS) {
+        for (const site of memory === "cold" ? CALL_SITES : readSites) {
+          const answer = async (run: (call: () => Promise<string>) => Promise<string>) => {
+            const world = await buildWorld(roomKind, principal);
+            if (memory === "known") await access!.requireGitRoomParticipant(personRequest(world), recordingResponse().res, world.project);
+            const cell = await run(() => callSite(site, world));
+            // Strict callers only need the throw; its class is not part of the contract.
+            return site === "participant_strict" ? cell.replace(/^throw:.*/, "throw") : cell;
+          };
+          const expected = await answer((call) => withGitHub("503", call));
+          for (const [name, failure] of Object.entries(failures)) {
+            const actual = await answer(async (call) => {
+              githubUnreachable = failure;
+              try { return await call(); } finally { githubUnreachable = null; }
+            });
+            if (site === "tracker_admin_stored_row" && actual === "true") storedRowAnswers.push(`${roomKind} ${principal} ${name}`);
+            // Authority revalidation throws on any network failure, so doubt never revokes.
+            if (site === "participant_strict" && actual === "throw") continue;
+            // The stored admin row has no age limit: it decides during a 503, never while GitHub cannot be reached.
+            if (site === "tracker_admin_stored_row" && actual === "throw:GitHubAccessUnavailableError") continue;
+            if (actual !== expected) differences.push(`${memory} ${roomKind} ${principal} ${site}: 503=${expected} ${name}=${actual}`);
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual(differences, []);
+  assert.deepEqual(storedRowAnswers, [], "no stored admin row decided while GitHub could not be reached");
+});
+
 // ------------------------------------------------ gap fix A: activity stream
 
 /** A real activity stream route over the real room list and leases, for one world's person. */
-async function openActivityStream(world: World, options: { ownerToken?: boolean } = {}) {
+async function openActivityStream(world: World, options: { ownerToken?: boolean; undecidedRetryMs?: number } = {}) {
   const express = (await import("express")).default;
   const { EventEmitter } = await import("node:events");
   const { AccountActivityHub } = await import("../account-activity/hub.js");
@@ -801,7 +861,7 @@ async function openActivityStream(world: World, options: { ownerToken?: boolean 
     Object.assign(req, { authKind: options.ownerToken ? "owner_token" : "session", sessionAccount: world.sessionAccount, agentSession: null });
     next();
   });
-  registerAccountActivityStreamRoute(app, { hub, getAccountRoomsForAccount: roomList!.getAccountRoomsForAccount });
+  registerAccountActivityStreamRoute(app, { hub, getAccountRoomsForAccount: roomList!.getAccountRoomsForAccount, undecidedRetryMs: options.undecidedRetryMs });
   const http = app.listen(0);
   await new Promise((resolve) => http.once("listening", resolve));
   const { port } = http.address() as import("node:net").AddressInfo;
@@ -869,6 +929,38 @@ function useFakeClock() {
   Date.now = () => realNow() + offset;
   return { advance(ms: number) { offset += ms; }, restore() { Date.now = realNow; } };
 }
+
+test("the activity snapshot leaves out a repo room GitHub cannot decide, and the stream closes when GitHub answers", { skip, concurrency: false }, async () => {
+  originMode = "stored";
+  const snapshotRooms = (text: string) => (JSON.parse(/event: snapshot\ndata: (.+)/.exec(text)![1]!) as { rooms: Array<{ room_id: string }> }).rooms.map((room) => room.room_id);
+  for (const outage of ["503", "network"] as const) {
+    for (const [principal, after] of [["gh_admin", "back"], ["stale_admin", "gone"]] as const) {
+      const world = await buildWorld("repo_focus", principal);
+      if (outage === "503") githubDown = true;
+      else githubUnreachable = () => new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+      let first: Awaited<ReturnType<typeof openActivityStream>> | null = null;
+      try {
+        first = await openActivityStream(world, { undecidedRetryMs: 50 });
+        assert.deepEqual(snapshotRooms(first.stream.text), [], `${outage} ${principal}: nothing about the room`);
+        await first.settle();
+        assert.equal(first.stream.ended, false, "the stream stays open during the outage");
+      } finally {
+        githubDown = false;
+        githubUnreachable = null;
+        repoAccessModule!.resetGitHubRepoVisibilityBackoffForTests();
+      }
+      try {
+        // The unanswered visibility is remembered for a few seconds; a webhook or that time clears it.
+        repoAccessModule!.clearGitHubRepoAccessCacheForRoom(world.accessRoomId);
+        await first.until(() => first!.stream.ended, `${outage} ${principal}: the stream closes`);
+      } finally { await first.close(); }
+      const second = await openActivityStream(world);
+      try {
+        assert.deepEqual(snapshotRooms(second.stream.text), after === "back" ? [world.accessRoomId, world.project.id] : [], `${outage} ${principal}: after recovery`);
+      } finally { await second.close(); }
+    }
+  }
+});
 
 test("the account activity stream drops a repo room after a GitHub webhook clears the cache, and shows it again when access returns", { skip, concurrency: false }, async () => {
   const { clearGitHubRepoAccessCacheForRoom } = await import("../github/repo-access.js");

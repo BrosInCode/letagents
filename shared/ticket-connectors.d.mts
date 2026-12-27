@@ -1,3 +1,5 @@
+import type { AgentAvatar } from "./agent-avatar.mjs";
+
 export type TicketState = "todo" | "in_progress" | "in_review" | "done";
 export type TrackerProvider = "jira" | "linear" | "github";
 /** `github_app`: no stored token; reads use the LetAgents GitHub App installation. */
@@ -326,6 +328,8 @@ export interface MyWorkCard {
     status: string | null;
     status_text: string | null;
     last_heartbeat_at: string | null;
+    /** The agent's chosen picture (a robot character, initials or a small image); absent when none is set or on older servers. */
+    avatar?: AgentAvatar | null;
   } | null;
   threads: { count: number; last_activity_at: string | null };
   pull_requests: MyWorkPullRequest[];
@@ -344,4 +348,42 @@ export interface MyWorkPage {
   has_connections: boolean;
   /** The trackers the account has connected. */
   providers: TrackerProvider[];
+}
+
+/** The app that owns a session read from this computer. */
+export type MyWorkSessionProvider = "claude-code" | "codex";
+
+/**
+ * Working: the session changed in the last few minutes. Needs you: the app
+ * stopped the turn for the person (a question or an error). Idle: neither.
+ */
+export type MyWorkSessionState = "working" | "needs_you" | "idle";
+
+/** A pull request that a local session opened or works on. */
+export interface MyWorkSessionPullRequest {
+  url: string;
+  number: number;
+  /** `OPEN`, `CLOSED` or `MERGED`, as the app last saw it. */
+  state: string | null;
+  branch: string | null;
+}
+
+/**
+ * A Claude Code session or Codex thread on this computer, in a folder bound
+ * to a LetAgents project. Desktop only: an index read on the computer and
+ * never sent to the server. It holds no prompts, answers or tool output.
+ */
+export interface MyWorkLocalSession {
+  provider: MyWorkSessionProvider;
+  /** The app's own id: `local_<uuid>` for Claude Code, the thread id for Codex. */
+  id: string;
+  title: string | null;
+  /** The bound project folder that holds the session's folder. */
+  projectRoot: string;
+  /** The project room of that folder, e.g. `github.com/owner/repo`. */
+  projectRoomId: string | null;
+  branch: string | null;
+  lastActivityAt: string;
+  state: MyWorkSessionState;
+  pullRequests: MyWorkSessionPullRequest[];
 }

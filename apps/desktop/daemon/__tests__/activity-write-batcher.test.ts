@@ -44,7 +44,10 @@ function event(sequence: number, status: DaemonActivityEvent["status"] = "workin
   };
 }
 
-/** Real store, real authority lanes and coordinator; the batch timer is driven by hand. */
+/**
+ * Real store, real authority lanes and coordinator; the batch timer is driven by hand. The retry budget runs on
+ * a clock that stands still, so a slow disk cannot spend it: only a test that passes its own `now` does.
+ */
 async function harness(options: {
   closeTimeoutMs?: number;
   retryBudgetMs?: number;
@@ -85,7 +88,7 @@ async function harness(options: {
     clearTimeout: (handle) => { (handle as { cleared: boolean }).cleared = true; },
     ...(options.closeTimeoutMs === undefined ? {} : { closeTimeoutMs: options.closeTimeoutMs }),
     ...(options.retryBudgetMs === undefined ? {} : { retryBudgetMs: options.retryBudgetMs }),
-    ...(options.now ? { now: options.now } : {}),
+    now: options.now ?? (() => 0),
   });
   authority.setPendingWriteFlush(() => batcher.flushInLane());
   const coordinator = new ManifestAdministrationCoordinator({

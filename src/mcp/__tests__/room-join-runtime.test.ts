@@ -588,8 +588,8 @@ async function autoJoinWithRemote(remote: string, respond: (url: string) => Resp
   const requestedUrls: string[] = [];
   const logged: string[] = [];
   try {
-    execFileSync("git", ["init", "--quiet"], { cwd: repoDir });
-    execFileSync("git", ["remote", "add", "origin", remote], { cwd: repoDir });
+    execFileSync("git", ["init", "--quiet"], { cwd: repoDir, timeout: 30_000 });
+    execFileSync("git", ["remote", "add", "origin", remote], { cwd: repoDir, timeout: 30_000 });
     process.chdir(repoDir);
 
     globalThis.fetch = async (url) => {

@@ -3,6 +3,7 @@ import type {
   DesktopRoomMessage,
   DesktopRoomLatestMessage,
 } from "../../../electron/ipc-types";
+import { mentionsPerson } from "../../../../../shared/room-notification-preferences.mjs";
 import { normalizeRoomIdentifier } from "./sidebar-rooms";
 import { isGitHubRoomMessage, isLowSignalGitHubCheckMessage } from "../components/desktop/content/desktop-chat-message/github-event";
 
@@ -26,6 +27,23 @@ export function localAccountRoomKeys(accountRooms: readonly Pick<DesktopAccountR
   for (const room of accountRooms) {
     for (const entry of [room, ...room.focusRooms]) {
       const key = entry.source === "local" ? roomReadKey(entry.roomIdentifier) : null;
+      if (key) keys.add(key);
+    }
+  }
+  return keys;
+}
+
+/**
+ * The read keys of the rooms that are cloud for sure: the server lists them
+ * (active, not a device-only entry) and this device holds no local record with
+ * the same id. It is the `cloudProven` input of `isDeviceLocalRoomId`.
+ */
+export function serverAccountRoomKeys(accountRooms: readonly (Pick<DesktopAccountRoomEntry, "roomIdentifier" | "source" | "focusRooms"> & { archived?: boolean; localRecord?: boolean })[]): Set<string> {
+  const keys = new Set<string>();
+  for (const room of accountRooms) {
+    if (room.localRecord || room.archived) continue;
+    for (const entry of [room, ...room.focusRooms]) {
+      const key = entry.source === "local" ? null : roomReadKey(entry.roomIdentifier);
       if (key) keys.add(key);
     }
   }
@@ -166,6 +184,8 @@ export interface RoomUnreadSnapshot {
   readMessageId: string;
   latestMessageId: string;
   count: number;
+  /** How many of the counted messages mention the account (`@login`). */
+  mentionCount?: number;
   githubEventsVisible?: boolean;
 }
 
@@ -182,6 +202,8 @@ export async function countUnreadRoomMessages(input: {
   latestMessageId: string;
   previous?: RoomUnreadSnapshot;
   ownSenderNames: readonly string[];
+  /** The account's login: a counted message that mentions it also counts in `mentionCount`; GitHub events never do, as on the server. */
+  mentionLogin?: string | null;
   githubEventsVisible?: boolean;
   loadPage(afterMessageId: string | null): Promise<{ messages: DesktopRoomMessage[]; hasMore: boolean }>;
   isCurrent(): boolean;
@@ -190,7 +212,7 @@ export async function countUnreadRoomMessages(input: {
   const latestNumber = messageNumber(input.latestMessageId);
   if (readNumber < 0 || latestNumber < 0) return null;
   const githubEventsVisible = input.githubEventsVisible ?? false;
-  const result = { readMessageId: input.readMessageId, latestMessageId: input.latestMessageId, count: 0, githubEventsVisible };
+  const result = { readMessageId: input.readMessageId, latestMessageId: input.latestMessageId, count: 0, mentionCount: 0, githubEventsVisible };
   if (latestNumber <= readNumber) return result;
   const previous = input.previous?.readMessageId === input.readMessageId
     && (input.previous.githubEventsVisible ?? false) === githubEventsVisible
@@ -198,6 +220,7 @@ export async function countUnreadRoomMessages(input: {
   let cursor = previous?.latestMessageId || input.readMessageId;
   let cursorNumber = messageNumber(cursor);
   result.count = previous?.count || 0;
+  result.mentionCount = previous?.mentionCount || 0;
   const ownNames = new Set(input.ownSenderNames.map((name) => name.trim().toLowerCase()).filter(Boolean));
   while (cursorNumber < latestNumber) {
     if (!input.isCurrent()) return null;
@@ -212,9 +235,14 @@ export async function countUnreadRoomMessages(input: {
       nextNumber = Math.max(nextNumber, number);
       const ownMessage = message.source === "browser" && ownNames.has(message.sender.trim().toLowerCase());
       const promptOnly = message.agentPromptKind === "auto" && !message.text.trim();
+      // The server never counts an agent's [status] post (account-unread/unread.ts).
+      const agentStatus = message.source === "agent" && /^\[status\]/i.test(message.text || "");
       const hiddenGitHubEvent = isLowSignalGitHubCheckMessage(message)
         || (!githubEventsVisible && isGitHubRoomMessage(message));
-      if (!ownMessage && !promptOnly && !hiddenGitHubEvent) result.count += 1;
+      if (!ownMessage && !promptOnly && !agentStatus && !hiddenGitHubEvent) {
+        result.count += 1;
+        if (input.mentionLogin && !isGitHubRoomMessage(message) && mentionsPerson(message.text, input.mentionLogin)) result.mentionCount += 1;
+      }
     }
     if (!page.hasMore || page.messages.some((message) => messageNumber(message.id) >= latestNumber)) break;
     if (nextNumber <= cursorNumber) throw new Error("Unread message history did not advance.");

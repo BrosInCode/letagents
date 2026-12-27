@@ -19,6 +19,7 @@ import {
   isHumanVisibleSupervisorActivity,
 } from "./managed-agents";
 import { ownerSetupStartHint, startRefusalReason } from "./agent-home-harness";
+import { openModelLaunchFailureReason } from "./open-model-launch-error";
 import { CLAUDE_USAGE_LIMIT_REASON, claudeUsageLimitReached } from "./claude-usage-limit";
 import { supervisedAgentDisplayLabel } from "./codenames";
 import { agentInspectorRuntimeControlMatchesFence, type AgentInspectorWorkResource } from "./agent-inspector-work";
@@ -450,7 +451,7 @@ function lifecycleDetail(entry: DesktopSupervisorManifestEntry): string | null {
     return `Agent startup needs attention. Review the startup error.${nextStep}`;
   }
   // A refused start leads with what the launch said, not with the scheduler's prefix.
-  const refusal = startRefusalReason(detail);
+  const refusal = startRefusalReason(detail) ?? openModelLaunchFailureReason(detail, entry.provider);
   if (refusal) return refusal;
   if (/saved OpenCode process is no longer running|previous provider runtime is unavailable/i.test(detail)) {
     return "The provider process stopped. Recover the agent to continue with the same identity and workspace.";
@@ -1195,6 +1196,8 @@ export function projectAgentInspector(
   const providerStopped = resourceFreshness === "fresh" && options.workResource?.status === "ready"
     && entry.deliveryMode === "daemon_inbox"
     && entry.desiredState === "running" && !entry.runtimeRecovery
+    // The daemon is already starting a replacement (for example to apply saved settings); the exited runtime is the old one.
+    && entry.observedState !== "starting" && entry.observedState !== "recovering"
     && detail?.entry_id === entry.id && detail.room_id === entry.roomId
     && detail.runtime_control?.runtime_state === "exited"
     && agentInspectorRuntimeControlMatchesFence(detail.runtime_control, entry.executionGenerationId,

@@ -392,26 +392,26 @@ export class OpenModelProviderAdapter extends OpenModelAdapterLaunch implements 
   }
 
   onExit(rawHandle: ProviderHandle, listener: (payload: ProviderTerminalPayload) => void): () => void {
-    const handle = this.required(rawHandle);
+    const handle = this.observable(rawHandle);
     if (handle.terminal) queueMicrotask(() => listener(handle.terminal!));
     else handle.exitListeners.add(listener);
     return () => handle.exitListeners.delete(listener);
   }
 
   onActivity(rawHandle: ProviderHandle, listener: (event: ProviderActivityEvent) => void): () => void {
-    const handle = this.required(rawHandle);
+    const handle = this.observable(rawHandle);
     handle.activityListeners.add(listener);
     return () => handle.activityListeners.delete(listener);
   }
 
   onStream(rawHandle: ProviderHandle, listener: (event: ProviderStreamEvent) => void): () => void {
-    const handle = this.required(rawHandle);
+    const handle = this.observable(rawHandle);
     handle.streamListeners.add(listener);
     return () => handle.streamListeners.delete(listener);
   }
 
   onExecution(rawHandle: ProviderHandle, listener: (event: NativeExecutionObservation) => void): NativeExecutionSubscription {
-    return this.required(rawHandle).execution.subscribe(listener);
+    return this.observable(rawHandle).execution.subscribe(listener);
   }
 
   async probeControl(rawHandle: ProviderHandle): Promise<ControlProbeResult> {

@@ -149,8 +149,8 @@ test("initial splash yields after auth while the first room refresh is still loa
   });
 
   const loadPromise = withDesktopBridge(state.windowBridge, () => state.onboarding.loadFirstRunSetup());
-  await Promise.resolve();
-  await Promise.resolve();
+  // Let the bridge reads settle; the pending refresh or preparation holds the rest.
+  await new Promise<void>((resolve) => setImmediate(resolve));
 
   assert.equal(state.mcpInstallState.value?.completed, true);
   assert.equal(state.onboarding.showFirstRunSplash.value, false);
@@ -172,8 +172,8 @@ test("project preparation runs alongside auth without blocking the shell or raci
     authBridge: { getStatus: async () => authStatusFixture() },
   });
   const pending = withDesktopBridge(state.windowBridge, () => state.onboarding.loadFirstRunSetup(preparation));
-  await Promise.resolve();
-  await Promise.resolve();
+  // Let the bridge reads settle; the pending refresh or preparation holds the rest.
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(state.onboarding.showFirstRunSplash.value, false);
   assert.equal(state.authStatus.value?.authenticated, true);
   assert.equal(refreshCount, 0, "room loading still waits for project identity checks");
@@ -192,8 +192,8 @@ test("signing out while project preparation is pending cancels the startup room 
     authBridge: { getStatus: async () => authStatusFixture() },
   });
   const pending = withDesktopBridge(state.windowBridge, () => state.onboarding.loadFirstRunSetup(preparation));
-  await Promise.resolve();
-  await Promise.resolve();
+  // Let the bridge reads settle; the pending refresh or preparation holds the rest.
+  await new Promise<void>((resolve) => setImmediate(resolve));
   state.authStatus.value = authStatusFixture({ authenticated: false });
   finishPreparation();
   await pending;

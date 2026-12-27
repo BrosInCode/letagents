@@ -166,6 +166,7 @@ import { desktopIpc } from "../../../../ipc/index.js";
 import { roomInvites } from "../../../../composables/useRoomInvites";
 import { inviteRoomListFades, inviteRoomMeta, inviteRoomScrollToReveal, useInviteRoomPicker } from "./invite-room-picker";
 import { prefersReducedMotion } from "./room-gif-search";
+import { safeUserVisibleErrorDetail } from "../../../../domain/user-visible-error";
 
 /** The room whose composer opened the panel. */
 export interface RoomInviteBotContext {
@@ -346,7 +347,7 @@ async function newRoom(): Promise<void> {
     picker.setQuery("");
     pickRoom(room);
   } catch (error) {
-    newRoomError.value = error instanceof Error && error.message ? error.message : "The room could not be made. Try again.";
+    newRoomError.value = safeUserVisibleErrorDetail(error, "The room could not be made. Try again.");
   } finally {
     creatingRoom.value = false;
   }

@@ -689,6 +689,94 @@ test('number keys choose a model without closing the popover; Escape closes it',
   assert.deepEqual(events.at(-1), ['dismiss']);
 });
 
+const chipProps = (extra: Record<string, unknown> = {}) => reactive({ chip: { providerId: 'claude-code', model: null, effort: '', access: 'read_only', fellBack: false }, providerName: 'Claude', readiness: { state: 'ready' }, models: [], efforts: [], accessStops: [], worksIn: '', worktrees: [], repoRootPath: null, openModelHost: null, launching: false, coachVisible: false, wantedAccessLabel: null, ...extra });
+
+/** A menu whose heights follow the inline caps. */
+function fakeMenu(vm: any, fixedHeight: number, listHeight: number | null) {
+  const px = (value: string) => value ? Number.parseFloat(value) : Infinity;
+  const list = listHeight === null ? null : { scrollTop: 0, style: { maxHeight: '' }, get offsetHeight() { return Math.min(listHeight, px(this.style.maxHeight)); } };
+  const attributes = new Set<string>();
+  const menu = { scrollTop: 0, style: { maxHeight: '' }, fixedHeight, contains: () => false, querySelector: () => list, querySelectorAll: () => [],
+    hasAttribute: (name: string) => attributes.has(name), setAttribute: (name: string) => { attributes.add(name); }, removeAttribute: (name: string) => { attributes.delete(name); },
+    get offsetHeight() { return Math.min(this.fixedHeight + (list?.offsetHeight ?? 0), px(this.style.maxHeight)); } };
+  vm.menu.value = menu;
+  const fit = (space: number, keepRow = false) => {
+    vm.root.value = { parentElement: null, contains: () => true, getBoundingClientRect: () => ({ top: space + 6 + 12 }) };
+    vm.fitMenu(keepRow);
+    return { list: list?.style.maxHeight ?? null, menu: menu.style.maxHeight, modelRow: attributes.has('data-compact') };
+  };
+  return { fit, menu };
+}
+
+test('one part of the agent menu scrolls at a time: the list while three rows fit, otherwise the menu', t => {
+  const { vm } = setup(Chip, chipProps(), t);
+  const main = fakeMenu(vm, 254, 358);
+  assert.deepEqual(main.fit(651), { list: '', menu: '', modelRow: false }, 'everything fits');
+  assert.deepEqual(main.fit(451), { list: '197px', menu: '', modelRow: false }, 'only the list scrolls');
+  assert.deepEqual(main.fit(350), { list: '96px', menu: '', modelRow: false }, 'the last height with a list');
+  assert.deepEqual(main.fit(349), { list: '', menu: '349px', modelRow: true }, 'the Model row stands in for the list, and only the menu can scroll');
+  assert.deepEqual(main.fit(350), { list: '96px', menu: '', modelRow: false }, 'the layout depends on the space, not on the way there');
+  assert.deepEqual(fakeMenu(vm, 236, null).fit(231), { list: null, menu: '231px', modelRow: false }, 'Open Model before setup has no list');
+
+  for (const view of ['where', 'models']) {
+    vm.view.value = view;
+    assert.deepEqual(fakeMenu(vm, 59, 430).fit(155), { list: '96px', menu: '', modelRow: false }, view);
+    assert.deepEqual(fakeMenu(vm, 59, 430).fit(151), { list: '', menu: '151px', modelRow: false }, `${view}: the full list, in a menu that scrolls`);
+  }
+});
+
+test('content that comes and goes in an open menu cannot flip the Model row back to the list', async t => {
+  const props = chipProps({ chip: { providerId: 'open-model', model: null, effort: '', access: 'ask_before_write', fellBack: false } });
+  const { vm } = setup(Chip, props, t);
+  const { fit, menu } = fakeMenu(vm, 300, 358);
+  vm.open.value = true;
+  assert.equal(fit(420).modelRow, false);
+  menu.fixedHeight = 358;
+  (props.chip as any).access = 'auto_review';
+  await nextTick();
+  assert.equal(menu.hasAttribute('data-compact'), true, 'the Auto note refits the open menu');
+  menu.fixedHeight = 300;
+  (props.chip as any).access = 'full_access';
+  await nextTick();
+  assert.equal(menu.hasAttribute('data-compact'), true);
+  assert.equal(fit(420).modelRow, false, 'a resize or a new opening measures again');
+});
+
+test('the Model row opens the list in its own view, and Escape goes back to the row', async t => {
+  const { vm, events } = setup(Chip, chipProps({ models: [{ id: null, label: 'Default' }, { id: 'opus', label: 'Opus 5.5' }] }), t);
+  const focused: string[] = [];
+  const item = (name: string, checked = false, shown = true) => ({ dataset: { item: name }, getAttribute: () => String(checked), getClientRects: () => shown ? [{}] : [],
+    focus() { focused.push(name); }, scrollIntoView() {} });
+  const row = item('models');
+  vm.menu.value = { querySelectorAll: () => [item('model:', true, false), row] };
+  assert.equal(vm.checkedOrFirst().dataset.item, 'models', 'the hidden list never takes focus');
+  vm.handleMenuKey(key('ArrowRight', { target: row }));
+  assert.equal(vm.view.value, 'models');
+  vm.menu.value = { querySelectorAll: () => [item('back'), item('model:', true), item('model:opus')] };
+  await flush();
+  assert.equal(focused.at(-1), 'model:', 'the selected model has focus');
+  vm.handleMenuKey(key('2'));
+  assert.deepEqual(events.at(-1), ['set-model', 'opus']);
+  vm.handleMenuKey(key('Escape'));
+  assert.equal(vm.view.value, 'main');
+  vm.menu.value = { querySelectorAll: () => [item('model:', true, false), row] };
+  await flush();
+  assert.equal(focused.at(-1), 'models');
+});
+
+test('keyboard focus scrolls to every control of the agent menu, not only to rows in its list', t => {
+  const { vm } = setup(Chip, chipProps(), t);
+  const scrolled: any[] = [];
+  const outsideList = { dataset: { item: 'where' }, focus() {}, scrollIntoView: (options: unknown) => scrolled.push(options) };
+  vm.menu.value = { querySelectorAll: () => [outsideList] };
+  vm.handleMenuKey(key('End'));
+  assert.deepEqual(scrolled, [{ block: 'nearest' }]);
+
+  const css = readFileSync(new URL('../src/styles/composer-agent-reasoning/composer-agent-chip.css', import.meta.url), 'utf8');
+  assert.match(css, /\.desktop-composer-agent-menu \{[^}]*grid-auto-rows: max-content;[^}]*overflow-y: auto;/);
+  assert.match(css, /\[data-compact\] > \.desktop-composer-agent-group,[^}]*display: none;/);
+});
+
 /* ---------- composer wiring ---------- */
 
 let sequence = 0;

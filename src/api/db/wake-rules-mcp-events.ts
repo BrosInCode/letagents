@@ -104,7 +104,8 @@ export async function saveMcpEventSubscription(input: {
     }
     const [{ held }] = await tx.select({ held: sql<number>`count(*)::int` }).from(agent_wake_rules).where(and(
       eq(agent_wake_rules.owner_account_id, input.agent.owner_account_id),
-      sql`${agent_wake_rules.delivery_kind} IS NOT NULL`,
+      // Local rules send nothing out; the account budget is for targets outside.
+      sql`${agent_wake_rules.delivery_kind} IS NOT NULL AND ${agent_wake_rules.delivery_kind} <> 'local'`,
       inArray(agent_wake_rules.status, [...HELD_STATUSES]),
     ));
     if (held >= WAKE_RULE_LIMITS.deliveryRulesPerAccount) throw new McpEventSubscriptionCapError(WAKE_RULE_LIMITS.deliveryRulesPerAccount, "subscriptions");

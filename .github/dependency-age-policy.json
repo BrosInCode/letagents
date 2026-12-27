@@ -87,14 +87,14 @@
       "reason": "Exact patched release required to remediate GHSA-4528-x5fx-h6hg (high: quadratic-time split in string().email({ multiple: true })) before the normal cooldown expires; development dependency of wait-on only. Remove when it passes the normal cooldown."
     },
     {
-      "name": "minimatch",
-      "version": "11.0.3",
-      "reason": "Exact patched release required to remediate GHSA-g3hv-75wg-m249 (moderate: denial of service via globparts amplification, published 2026-10-30) before the normal cooldown expires; development dependency of eslint, typescript-estree and vue-tsc only. Remove when it passes the normal cooldown."
+      "name": "cross-spawn",
+      "version": "7.1.2",
+      "reason": "Exact patched release required to remediate GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f (Windows cmd.exe argument injection) before the normal cooldown expires; no fixed version is older than seven days. Owner-approved 2026-12-04. Same publisher (satazor) as 7.0.6, no install scripts, and the diff against 7.0.6 was reviewed: Windows cmd.exe quoting and batch-file handling, PATHEXT from the child environment, and a file-handle close in readShebang; no new requires and no network code. In production only @modelcontextprotocol/sdk installs it, for a stdio client LetAgents does not use. Remove after 2026-12-06 when the cooldown is naturally satisfied."
     },
     {
-      "name": "@isaacs/nonrecursive-glob-match",
-      "version": "1.0.3",
-      "reason": "Dependency of the patched minimatch 11.0.3 (GHSA-g3hv-75wg-m249), same author, no install scripts; development dependency only. Remove when it passes the normal cooldown."
+      "name": "minimatch",
+      "version": "11.0.10",
+      "reason": "Exact patched release required to remediate GHSA-3924-r96c-gp9w (low: a proto key bypasses cache-key weighting in the shared matcher cache) before the normal cooldown expires; 11.0.10 is the first fixed version. Owner-approved 2026-12-05. Published by GitHub Actions trusted publishing with SLSA provenance for the same maintainer (isaacs) as 11.0.8, same dependencies, no install scripts. Development dependency only (eslint, typescript-estree and @vue/language-core in src/web and apps/desktop); nothing ships it. Remove after 2026-12-07 when the cooldown is naturally satisfied."
     }
   ]
 }

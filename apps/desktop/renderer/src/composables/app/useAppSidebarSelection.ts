@@ -14,6 +14,7 @@ import {
 } from "../../domain/sidebar-room-selection";
 import { applySidebarRoomOrder } from "../../domain/sidebar-room-order";
 import type { AppContextOf } from "./context";
+import { safeUserVisibleErrorDetail } from "../../domain/user-visible-error";
 
 /** Sidebar entry selection, multi-select, and batch room actions. */
 export function useAppSidebarSelection(context: unknown) {
@@ -68,7 +69,15 @@ export function useAppSidebarSelection(context: unknown) {
     sidebarSelectedEntryIds.value = [...next];
   }
 
-  function openFocusRoomFromRoomsTab(roomIdentifier: string): void {
+  /**
+   * Opens a focus room by its id. One the sidebar does not list yet opens from
+   * what the caller knows of it; `known.parentRoomIdentifier` defaults to the
+   * open room, which is where the Rooms tab made it.
+   */
+  function openFocusRoomFromRoomsTab(
+    roomIdentifier: string,
+    known: { parentRoomIdentifier?: string | null; displayName?: string; focusKey?: string | null } = {},
+  ): void {
     const normalizedIdentifier = normalizeRoomIdentifier(roomIdentifier);
     if (!normalizedIdentifier) return;
     const existingFocusRoom = app.projectEntries.value
@@ -84,9 +93,12 @@ export function useAppSidebarSelection(context: unknown) {
       type: "room",
       kind: "focus",
       // Opened from the current room: its focus room belongs there until the sidebar lists it.
-      parentRoomIdentifier: app.currentParentRoom.value.roomIdentifier ?? null,
+      parentRoomIdentifier: known.parentRoomIdentifier !== undefined
+        ? known.parentRoomIdentifier
+        : app.currentParentRoom.value.roomIdentifier ?? null,
+      ...(known.focusKey ? { focusKey: known.focusKey, focusStatus: "active" as const } : {}),
       roomIdentifier,
-      title: roomIdentifier,
+      title: known.displayName || roomIdentifier,
       meta: "Focus room",
       sectionLabel: "Focus room",
       headline: "Focused work",
@@ -183,9 +195,7 @@ export function useAppSidebarSelection(context: unknown) {
         : await app.batchHideSidebarRooms(targets);
     } catch (caught) {
       sidebarBatchActionBusy.value = null;
-      sidebarBatchDialogError.value = caught instanceof Error
-        ? caught.message
-        : `The selected rooms could not be ${action === "conclude" ? "concluded" : "hidden"}.`;
+      sidebarBatchDialogError.value = safeUserVisibleErrorDetail(caught, `The selected rooms could not be ${action === "conclude" ? "concluded" : "hidden"}.`);
       return;
     }
     sidebarBatchActionBusy.value = null;
@@ -287,7 +297,7 @@ export function useAppSidebarEntries(context: unknown) {
     selectedSnapshot, sidebarRoomIdentifiers, sidebarRoomOrder, sidebarSelectedEntryIds,
     sidebarSelectionActive, withRoomUnreadState,
   } = app;
-  const { roomCounts: unreadRoomCounts, refresh: refreshUnreadCounts } = useDesktopUnreadCounts({
+  const { roomCounts: unreadRoomCounts, roomMentionCounts: unreadRoomMentionCounts, refresh: refreshUnreadCounts } = useDesktopUnreadCounts({
     account: computed(() => authStatus.value?.authenticated ? authStatus.value.account : null),
     rooms: computed(() => flattenSidebarRoomEntries(projectEntries.value).flatMap((entry) =>
       entry.roomIdentifier ? [{
@@ -314,7 +324,7 @@ export function useAppSidebarEntries(context: unknown) {
     },
     legacyReadMarkers: () => (app as { legacyReadMarkers?: { value: Record<string, string> } }).legacyReadMarkers?.value ?? {},
   });
-  Object.assign(app, { unreadRoomCounts, refreshUnreadCounts });
+  Object.assign(app, { unreadRoomCounts, unreadRoomMentionCounts, refreshUnreadCounts });
 
   const sidebarProjectEntries = computed(() =>
     applySidebarRoomOrder(companyProjectGroups(projectEntries.value, app.company.activeId.value, app.company.rooms.value).map((project) => ({
@@ -362,7 +372,7 @@ export function useAppSidebarEntries(context: unknown) {
     }
   );
   return {
-    unreadRoomCounts, refreshUnreadCounts, sidebarProjectEntries, sidebarSelectedEntries,
+    unreadRoomCounts, unreadRoomMentionCounts, refreshUnreadCounts, sidebarProjectEntries, sidebarSelectedEntries,
     selectedRoomRenderKey, selectedRoomStorage,
   };
 }

@@ -48,7 +48,13 @@ async function pickProjectFolder(title: string, buttonLabel: string): Promise<El
   try {
     focusMainWindow();
     const parent = getMainWindow();
-    const options: Electron.OpenDialogOptions = { title, buttonLabel, properties: ["openDirectory"] };
+    // macOS hides its New Folder button unless asked, so a project could only
+    // go in a folder made beforehand in Finder. Windows and Linux show it anyway.
+    const options: Electron.OpenDialogOptions = {
+      title,
+      buttonLabel,
+      properties: ["openDirectory", "createDirectory"],
+    };
     // A sheet belongs to its window, so macOS cannot leave the picker behind
     // the renderer's modal. Cancellation is returned without any room work.
     return await (parent && !parent.isDestroyed()

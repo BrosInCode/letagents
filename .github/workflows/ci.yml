@@ -141,6 +141,15 @@ jobs:
       - name: Run verified dependency lifecycle scripts
         run: npm rebuild
 
+      # A test file under src/ or shared/ that no step names is run by
+      # run-remaining-server-tests.mjs, here or in integration-db-tests. This
+      # check fails when a file runs in neither. Needs the yaml package.
+      - name: Test the server test coverage check
+        run: node --test scripts/verify-server-test-coverage.test.mjs scripts/run-remaining-server-tests.test.mjs
+
+      - name: Require every server test file to run in a CI job
+        run: node scripts/verify-server-test-coverage.mjs
+
       - name: Type check (server)
         run: npx tsc --noEmit
 
@@ -213,6 +222,10 @@ jobs:
 
       - name: Test ticket connectors and the workflow effect broker
         run: node --import tsx --test src/api/__tests__/connector-crypto.test.ts src/api/__tests__/connector-providers.test.ts src/api/__tests__/github-issues-provider.test.ts src/api/__tests__/connector-routes.test.ts src/api/__tests__/tracker-effect-broker.test.ts src/api/__tests__/tracker-webhooks.test.ts src/api/__tests__/workflow-effect-broker.test.ts src/api/__tests__/github-review-effect-provider.test.ts src/api/__tests__/tracker-rules.test.ts src/api/__tests__/tracker-rule-routes.test.ts src/api/__tests__/tracker-jev.test.ts src/api/__tests__/tracker-jev-routes.test.ts
+
+      - name: Test every other server file that needs no database
+        timeout-minutes: 10
+        run: node scripts/run-remaining-server-tests.mjs --without-database
 
       - name: Build Vue app
         run: npm run build:web
@@ -470,6 +483,18 @@ jobs:
         shell: bash
         run: node apps/desktop/native/win-daemon-pipe/build.mjs --check
 
+      # Kept so that a new build can be compared with the last sealed one, also
+      # when --check refused it: that is when the comparison is needed. Nothing
+      # downloads this artifact; the release builds and checks its own.
+      - name: Keep the built addon
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: letagents-daemon-pipe-x64
+          path: apps/desktop/native/win-daemon-pipe/build/x64/letagents-daemon-pipe.node
+          if-no-files-found: error
+          retention-days: 14
+
       # Each suite below runs once the build passed, whether or not an earlier
       # suite failed, so one run reports every failure. The job still fails
       # when any step fails.
@@ -481,6 +506,9 @@ jobs:
       - name: Test MCP helpers
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
+        # The step takes under two minutes. A test file that hangs is ended and
+        # named after five (--test-timeout in test:mcp); this limit is the backstop.
+        timeout-minutes: 10
         run: npm run test:mcp
 
       # The build gate above has just built this checkout; the test packs it
@@ -982,6 +1010,10 @@ jobs:
         if: matrix.group == 3
         run: node --import tsx --test --test-concurrency=1 src/api/__tests__/polled-read-queries-db.test.ts
 
+      - name: Test GitHub artifact status query and indexes
+        if: matrix.group == 3
+        run: node --import tsx --test --test-concurrency=1 src/api/__tests__/github-artifact-status-db.test.ts
+
       - name: Test room memory and human request persistence
         if: matrix.group == 1
         run: node --import tsx --test --test-concurrency=1 src/api/__tests__/room-knowledge-routes.test.ts src/api/__tests__/room-knowledge-db.test.ts
@@ -1020,7 +1052,7 @@ jobs:
 
       - name: Test agent wake rules and room resource invalidation
         if: matrix.group == 2
-        run: node --import tsx --test --test-concurrency=1 src/api/__tests__/wake-rules-contract.test.ts src/api/__tests__/wake-rules-evaluate.test.ts src/api/__tests__/wake-rules-db.test.ts src/api/__tests__/wake-webhooks.test.ts src/api/__tests__/wake-webhooks-db.test.ts src/api/__tests__/wake-email.test.ts src/api/__tests__/wake-email-db.test.ts src/api/__tests__/room-event-broker.test.ts
+        run: node --import tsx --test --test-concurrency=1 src/api/__tests__/wake-rules-contract.test.ts src/api/__tests__/wake-rules-evaluate.test.ts src/api/__tests__/wake-rules-db.test.ts src/api/__tests__/wake-webhooks.test.ts src/api/__tests__/wake-webhooks-db.test.ts src/api/__tests__/wake-email.test.ts src/api/__tests__/wake-email-db.test.ts src/api/__tests__/wake-local-db.test.ts src/api/__tests__/wake-rules-jev-db.test.ts src/api/__tests__/room-event-broker.test.ts
 
       - name: Test LetAgents API v1 routes
         if: matrix.group == 4
@@ -1032,7 +1064,7 @@ jobs:
 
       - name: Test message link previews
         if: matrix.group == 4
-        run: node --import tsx --test --test-concurrency=1 src/api/__tests__/message-link-previews.test.ts src/api/__tests__/message-link-previews-routes.test.ts src/api/__tests__/message-link-previews-db.test.ts src/api/__tests__/room-message-routes.test.ts
+        run: node --import tsx --test --test-concurrency=1 src/api/__tests__/message-link-previews.test.ts src/api/__tests__/message-link-previews-routes.test.ts src/api/__tests__/message-link-previews-db.test.ts
 
       - name: Test legacy project message routes contract
         if: matrix.group == 3
@@ -1061,7 +1093,7 @@ jobs:
 
       - name: Test ephemeral room typing and stream isolation
         if: matrix.group == 4
-        run: node --import tsx --test --test-concurrency=1 src/api/__tests__/room-typing.test.ts src/api/__tests__/room-message-routes.test.ts src/api/__tests__/sse.test.ts src/api/__tests__/event-bridge.test.ts src/api/__tests__/event-bridge-domains.test.ts src/api/__tests__/event-bridge-pg.test.ts
+        run: node --import tsx --test --test-concurrency=1 src/api/__tests__/room-typing.test.ts src/api/__tests__/sse.test.ts src/api/__tests__/event-bridge.test.ts src/api/__tests__/event-bridge-domains.test.ts src/api/__tests__/event-bridge-pg.test.ts
 
       - name: Test organization identity, onboarding and repo-room discovery
         if: matrix.group == 4
@@ -1088,7 +1120,7 @@ jobs:
           --import ./node_modules/tsx/dist/loader.mjs
           --test
           --test-concurrency=1
-          src/api/__tests__/thread-inbox-parity-db.test.ts
+          src/api/__tests__/thread-inbox-*-db.test.ts
           src/api/__tests__/human-thread-audience-db.test.ts
 
       - name: Run desktop push worker database tests
@@ -1234,7 +1266,8 @@ jobs:
           node
           --import ./node_modules/tsx/dist/loader.mjs
           --test
-          src/api/__tests__/worker-session-auth-integration.test.ts
+          --test-concurrency=1
+          src/api/__tests__/worker-session-auth-*-integration.test.ts
 
       - name: Run worker bearer auth tests
         if: matrix.group == 3
@@ -1328,6 +1361,11 @@ jobs:
           --import ./node_modules/tsx/dist/loader.mjs
           --test
           src/api/__tests__/focus-lineage-repair.test.ts
+
+      - name: Test every other server file that needs a database
+        if: matrix.group == 2
+        timeout-minutes: 10
+        run: node scripts/run-remaining-server-tests.mjs --with-database
 
   # The required "integration-tests" check, gated like "build" above.
   integration-tests:

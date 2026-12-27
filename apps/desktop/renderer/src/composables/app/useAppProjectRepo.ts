@@ -6,6 +6,7 @@ import { activeRepoRoomContext, resolveActiveProjectRootPath } from "../../domai
 import { openManagedAgentWorktree } from "../../domain/managed-agent-worktrees";
 import { desktopIpc } from "../../ipc/index.js";
 import type { AppContextOf } from "./context";
+import { safeUserVisibleErrorDetail } from "../../domain/user-visible-error";
 
 /** The local project behind the active room: bindings, Git status watch, and opening its Git Room. */
 export function useAppProjectRepo(context: unknown) {
@@ -190,7 +191,7 @@ export function useAppProjectRepo(context: unknown) {
       if (repoStatus.value?.rootPath === binding.rootPath) repoStatus.value = null;
       await refreshProjectBindings();
       app.pushActionToast("Project disconnected. Repository files were kept.", "success");
-    } catch (error) { app.pushActionToast(error instanceof Error ? error.message : "Project could not be disconnected.", "error"); }
+    } catch (error) { app.pushActionToast(safeUserVisibleErrorDetail(error, "Project could not be disconnected."), "error"); }
   }
 
   async function connectActiveRoomProject(): Promise<void> {
@@ -207,7 +208,7 @@ export function useAppProjectRepo(context: unknown) {
       canceled: false,
       binding: null,
       repoStatus: null,
-      error: error instanceof Error ? error.message : "LetAgents could not connect that project.",
+      error: safeUserVisibleErrorDetail(error, "LetAgents could not connect that project."),
     }));
     if (result.canceled) return;
     if (result.error || !result.binding) {
