@@ -1,5 +1,6 @@
 import type { Response } from "express";
 import { isRoomDeleted } from "../db/content-deletion.js";
+import { getRoomWithAccessFactsByExactId } from "../db/room-access-read.js";
 import { getRoomWithTombstoneByExactId } from "../db/rooms.js";
 import { RoomDeletedError } from "../db/utils.js";
 
@@ -13,6 +14,8 @@ import {
 import { getOrCreateGitHubRefRoomFromLocator } from "../github/git-room-routing.js";
 import { classifyRoomLocator, isDeviceLocalRoomIdShape, LOCAL_ROOM_NAME_REFUSAL, isFocusRoomIdShape, isJoinCodeShape, parseFocusRoomLocator } from "./room-nature.js";
 import { normalizeRoomId } from "./routing.js";
+import type { AuthenticatedRequest } from "../http/helpers.js";
+import { rememberRoomAccessFacts } from "./request-access-facts.js";
 import type { ResolvedRoomRequest } from "./request-room.js";
 
 export function isReservedRoomId(roomId: string): boolean {
@@ -145,6 +148,9 @@ export async function resolveCanonicalRoomRequestId(roomId: string): Promise<str
  * never canonicalizes). Every other locator (alias, focus locator, an id that
  * is not normalized, an unknown or deleted id) takes the two-step path
  * unchanged.
+ *
+ * For a signed-in person the same statement also reads what the entry check
+ * (requireGitRoomParticipant) needs, and leaves it on the request for it.
  */
 export async function resolveRoomRequestOrReply(
   roomId: string,
@@ -153,11 +159,15 @@ export async function resolveRoomRequestOrReply(
   const locatorType = classifyRoomLocator(roomId).type;
   if ((locatorType === "room_name" || locatorType === "reserved" || locatorType === "join_code")
     && normalizeRoomId(roomId) === roomId) {
-    const found = await getRoomWithTombstoneByExactId(roomId);
+    const req = res.req as AuthenticatedRequest | undefined;
+    const accountId = req?.sessionAccount?.account_id;
+    const withAccess = accountId ? await getRoomWithAccessFactsByExactId(roomId, accountId) : undefined;
+    const found = accountId ? withAccess : await getRoomWithTombstoneByExactId(roomId);
     if (found?.deleted) {
       replyRoomDeleted(res, roomId);
       return { roomId, project: null };
     }
+    if (req && withAccess) rememberRoomAccessFacts(req, withAccess.project, withAccess.access);
     if (found) return { roomId, project: found.project };
   }
   const canonicalRoomId = await resolveCanonicalRoomRequestId(roomId);

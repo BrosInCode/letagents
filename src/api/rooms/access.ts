@@ -36,6 +36,7 @@ import {
   type RoomAccessTarget,
   type RoomRole,
 } from "./access-decision.js";
+import { takeRoomAccessFacts } from "./request-access-facts.js";
 import { isRepoBackedRoomId } from "./room-ids.js";
 import { isRepoAccessRoom } from "./room-nature.js";
 import type { LiveAuthorizationDenial } from "./live-authorization.js";
@@ -393,8 +394,10 @@ export async function requireGitRoomParticipant(
   // Every room needs a sign-in, so no lookup admits a caller without one. A
   // repo-shaped id on a host other than github.com keeps its own 403: no
   // sign-in could open it, so a sign-in request would mislead.
+  const facts = takeRoomAccessFacts(req, project, req.sessionAccount?.account_id);
   const decision = await decideRoomRead({
     project,
+    facts: options.freshCollaboratorCheck ? undefined : facts,
     principal: req.authKind === "agent_session"
       ? { kind: "worker", roomId: req.agentSession?.room_id ?? null }
       : roomAccessPrincipal(req.sessionAccount),
