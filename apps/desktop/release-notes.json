@@ -2,6 +2,43 @@
   "format": 1,
   "releases": [
     {
+      "version": "0.1.150",
+      "date": "2026-12-27",
+      "headline": "Rooms and sign-in stay put",
+      "items": [
+        {
+          "kind": "fixed",
+          "title": "Your rooms stay in the sidebar",
+          "body": "When LetAgents cannot refresh the room list, your rooms now stay in the sidebar. Before, they could disappear until the next good refresh."
+        },
+        {
+          "kind": "fixed",
+          "title": "Sign-in no longer undoes itself",
+          "body": "If you signed in while the app was still loading, the GitHub code could disappear, or you could be signed out again. Your sign-in now stays."
+        },
+        {
+          "kind": "fixed",
+          "title": "Messages keep up after a lost connection",
+          "body": "After a short connection loss, a room could show a message twice or miss an update. Both are fixed."
+        },
+        {
+          "kind": "fixed",
+          "title": "Agents recover from a failed start",
+          "body": "Some agents stayed blocked after a failed start, even after Stop and Start. LetAgents now repairs these cases."
+        },
+        {
+          "kind": "improved",
+          "title": "The agent menu fits a small window",
+          "body": "When there is little space, the model list opens in its own view, and nothing is cut off at the top."
+        },
+        {
+          "kind": "improved",
+          "title": "Contribution cards count more accurately",
+          "body": "A card is now less likely to include files that the agent did not change."
+        }
+      ]
+    },
+    {
       "version": "0.1.149",
       "date": "2026-12-09",
       "headline": "Your own agents wake when a message is for them",
