@@ -181,7 +181,7 @@ export function registerReadMessagesTool(server: McpServer): void {
         deliveryHeaders,
       });
       if (!boundWorker) {
-        await heartbeatRoomPresence(targetRoomId ?? getCurrentRoom()?.room_id ?? null, await ensureAgentIdentity({ allowUnconfirmed: true }));
+        await heartbeatRoomPresence(targetRoomId ?? getCurrentRoom()?.room_id ?? null, await ensureAgentIdentity({ readOnly: true }));
       }
 
       const bounded = boundAgentMessageOutput(

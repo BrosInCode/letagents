@@ -103,7 +103,7 @@ test("a git that does not answer saves no worker, and the next try finds the rig
     await assert.rejects(registerMcpWorker(input), /Git did not answer in time.*Try again.*start_device_auth.*LETAGENTS_AGENT_OWNER_LABEL/);
     await assert.rejects(ensureAgentIdentity(), /Try again/);
     await assert.rejects(ensureLocalWorkerAgentSession("room_local"), /Try again/);
-    const passing = await ensureAgentIdentity({ allowUnconfirmed: true });
+    const passing = await ensureAgentIdentity({ readOnly: true });
     assert.ok(passing.owner_label, "a read-only use still has a name to show");
   });
   const untouched = readLocalState();
@@ -119,7 +119,7 @@ test("a git that does not answer saves no worker, and the next try finds the rig
   // The same worker while git is silent: a call to try again, never "Unknown worker_id".
   await withGit(unanswered, async () => {
     await assert.rejects(runMcpWorkerCall(worker.worker_id, "room_local", () => "ran"), /Try again/);
-    assert.equal((await ensureAgentIdentity({ allowUnconfirmed: true })).owner_label, "Git Person", "the saved identity");
+    assert.equal((await ensureAgentIdentity({ readOnly: true })).owner_label, "Git Person", "the saved identity");
   });
   // Git finished and only its pipe was held: nothing is different for the caller.
   assert.equal(await withGit(heldPipe, () => runMcpWorkerCall(worker.worker_id, "room_local", () => "ran")), "ran");

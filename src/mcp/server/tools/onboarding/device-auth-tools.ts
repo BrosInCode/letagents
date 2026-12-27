@@ -198,7 +198,7 @@ function registerPollDeviceAuthTool(server: McpServer): void {
         }
       }
 
-      const agentIdentity = await ensureAgentIdentity({ allowUnconfirmed: true });
+      const agentIdentity = await ensureAgentIdentity({ readOnly: true });
 
       return jsonTextResponse({
         success: true,
