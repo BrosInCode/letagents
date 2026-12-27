@@ -165,7 +165,7 @@ export function registerTaskBoardTools(server: McpServer): void {
         afterCursor = lastTask.id;
       }
 
-      await heartbeatRoomPresence(target.effectiveRoomId, await ensureAgentIdentity({ allowUnconfirmed: true }));
+      await heartbeatRoomPresence(target.effectiveRoomId, await ensureAgentIdentity({ readOnly: true }));
 
       return jsonToolResponse({
         success: true,

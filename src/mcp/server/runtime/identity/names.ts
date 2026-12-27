@@ -52,17 +52,22 @@ export async function resolveAgentName(input: {
   authAvailable: boolean;
   identityKey: string;
   currentIdentity: StoredAgentIdentityState | null;
+  /** The name is about to be registered, so another agent must not have it. */
+  registering: boolean;
 }): Promise<{ name: string; display_name: string }> {
   const explicit = resolveExplicitAgentIdentity();
   if (explicit) {
     return explicit;
   }
 
-  if (shouldReuseStoredIdentity(input.currentIdentity, input.identityKey)) {
-    return {
-      name: input.currentIdentity!.name,
-      display_name: input.currentIdentity!.display_name,
-    };
+  const stored = shouldReuseStoredIdentity(input.currentIdentity, input.identityKey)
+    ? { name: input.currentIdentity!.name, display_name: input.currentIdentity!.display_name }
+    : null;
+  // A name that was only shown is not reserved: another process may have
+  // registered it since, and registering it again would share its identity.
+  const mayBeTaken = input.registering && input.authAvailable && input.currentIdentity?.source !== "api";
+  if (stored && !mayBeTaken) {
+    return stored;
   }
 
   if (!input.authAvailable) {
@@ -75,6 +80,10 @@ export async function resolveAgentName(input: {
       .map((agent) => normalizeAgentBaseName(agent.name || ""))
       .filter(Boolean)
   );
+
+  if (stored && !existingNames.has(normalizeAgentBaseName(stored.name))) {
+    return stored;
+  }
 
   for (let offset = 0; offset < AGENT_CODENAME_SPACE; offset += 1) {
     const candidate = pickLocalCodename(input.identityKey, offset);
