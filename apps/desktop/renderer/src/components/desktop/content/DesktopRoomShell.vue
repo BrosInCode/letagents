@@ -22,7 +22,7 @@
       @toggle-search="toggleSearchTool"
       @toggle-action-panel="toggleActionPanel"
       @select-tab="selectTab"
-      @connect-project="emit('connect-project')"
+      @connect-project="emit('connect-project')" @shared="emit('refresh-room', $event ?? undefined)"
     />
 
     <DesktopRoomControlRail
@@ -59,7 +59,7 @@
       @toggle-github-events-visible="toggleGitHubEventsVisible"
       @set-room-storage-mode="setRoomStorageMode"
       @fork-room-to-local="forkRoomToLocal"
-      @publish-local-room="publishLocalRoom"
+      @publish-local-room="publishLocalRoom" @shared="emit('refresh-room', $event ?? undefined)"
       @rename-room="renameRoom"
       @refresh-github="refreshGitHubIntegration"
       @install-github="installGitHubIntegration"

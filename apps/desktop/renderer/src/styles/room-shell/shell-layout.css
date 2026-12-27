@@ -50,7 +50,19 @@
 }
 .desktop-room-sidebar-reveal { width: 34px; min-width: 34px; min-height: 34px; height: 34px; padding: 0; }
 .desktop-room-toolbar-title { flex: 0 1 auto; min-width: 0; max-width: 200px; margin: 0 8px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 13px; font-weight: 600; letter-spacing: -.015em; }
-.desktop-room-local-label { color: var(--text-secondary); font-size: 11px; padding: 0 4px; }
+.desktop-room-local-label { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; min-height: 30px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; transition: color 140ms ease, background 140ms ease, transform 160ms cubic-bezier(0.23, 1, 0.32, 1); }
+.desktop-room-local-label svg { width: 14px; height: 14px; }
+.desktop-room-local-label[aria-expanded="true"] { background: var(--accent-hover); color: var(--text); }
+.desktop-room-local-label:active { transform: scale(0.97); }
+/* Teleported to body, so these stay global. */
+.desktop-room-local-popover { position: fixed; z-index: 30; width: 288px; padding: 14px; border: 1px solid var(--border-strong); border-radius: 11px; background: var(--bg-elevated); color: var(--text); box-shadow: 0 18px 48px rgb(0 0 0 / 40%); font-size: 12px; line-height: 1.55; transform-origin: top right; transition: opacity 160ms cubic-bezier(0.23, 1, 0.32, 1), transform 160ms cubic-bezier(0.23, 1, 0.32, 1); }
+@starting-style { .desktop-room-local-popover { opacity: 0; transform: translateY(-4px) scale(0.97); } }
+.desktop-room-local-popover p { margin: 0 0 12px; color: var(--text-secondary); }
+.desktop-room-local-popover .desktop-room-local-popover-title { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; color: var(--text); font-size: 13px; font-weight: 600; }
+.desktop-room-local-popover-title svg { width: 15px; height: 15px; }
+.desktop-room-local-share { width: 100%; min-height: 34px; border: 0; border-radius: 8px; background: var(--text); color: var(--bg); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: opacity 140ms ease, transform 160ms cubic-bezier(0.23, 1, 0.32, 1); }
+.desktop-room-local-share:active { transform: scale(0.97); }
+.desktop-room-local-share:focus-visible { outline: 2px solid var(--text-secondary); outline-offset: 2px; }
 .desktop-room-project-connect { min-height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: 7px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; }
 .desktop-room-tools { display: flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: auto; }
 .desktop-room-find,
@@ -63,6 +75,8 @@
 .desktop-room-header .room-attention-button:focus-visible { outline-color: #33240f; outline-offset: -4px; }
 @media (hover: hover) and (pointer: fine) {
   .desktop-room-find:hover, .desktop-room-settings-button:hover, .desktop-room-project-connect:hover { background: var(--accent-hover); color: var(--text); }
+  .desktop-room-local-label:hover { background: var(--accent-hover); color: var(--text); }
+  .desktop-room-local-share:hover { opacity: .88; }
 }
 @media (max-width: 900px) {
   .desktop-room-header { padding: 0 12px 0 6px; gap: 4px; }
@@ -132,4 +146,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .desktop-room-release-widget { transition: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .desktop-room-local-label, .desktop-room-local-popover, .desktop-room-local-share { transition: none; }
 }

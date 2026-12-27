@@ -843,6 +843,29 @@ export interface DesktopLocalChatSyncResult {
   skippedTaskCount: number;
 }
 
+/** What Share must do for a local project room, read before anything changes. */
+export interface DesktopShareProjectContext {
+  /** ready: Share can run. no_project: no folder is connected. published: already linked to a cloud room.
+   * nested_repository: the folder is inside another Git repository. foreign_origin: origin is not on GitHub. */
+  status: "ready" | "no_project" | "published" | "nested_repository" | "foreign_origin";
+  rootPath: string | null;
+  suggestedName: string;
+  gitRepository: boolean;
+  /** owner/name when the folder's origin already points at GitHub. */
+  githubRepository: string | null;
+  detail: string | null;
+}
+
+export interface DesktopShareRepositoryInput {
+  owner: string;
+  name: string;
+}
+
+export interface DesktopShareRepositoryResult {
+  fullName: string;
+  htmlUrl: string;
+}
+
 export interface DesktopLocalRoomMutationResult {
   roomIdentifier: string;
   snapshot: DesktopRoomSnapshot;

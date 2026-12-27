@@ -64,6 +64,16 @@ export function useAppRoomShellActions(context: unknown) {
     if (identityChanged) {
       await app.refreshProjectBindings();
       await app.refreshSidebarRoomMetadata();
+      // Shared or published: the selected local project now lives under its
+      // repository room. Keep that project selected in the sidebar.
+      const active = app.activeEntry.value;
+      const stillListed = app.sidebarProjectEntries.value.some((project) => project.parent.id === active.id);
+      const nextProject = previousProject && app.sidebarProjectEntries.value.find((project) =>
+        normalizeRoomIdentifier(project.parent.roomIdentifier) === normalizeRoomIdentifier(snapshot.roomIdentifier));
+      if (nextProject && active.type === "room" && (active.id === previousProject.parent.id || !stillListed)
+        && generation === sessionGeneration.value) {
+        app.selectSidebarEntry(nextProject.parent);
+      }
     }
     if (storageChanged) await app.refreshSidebarLatestMessages();
   }

@@ -28,6 +28,7 @@
       @set-room-storage-mode="emit('setRoomStorageMode', $event)"
       @fork-room-to-local="emit('forkRoomToLocal')"
       @publish-local-room="emit('publishLocalRoom')"
+      @shared="emit('shared', $event)"
       @rename-room="emit('renameRoom', $event)"
       @refresh-github="emit('refreshGithub')"
       @install-github="emit('installGithub')"
@@ -133,6 +134,7 @@ const emit = defineEmits<{
   setRoomStorageMode: [mode: DesktopRoomStorageState["overrideMode"]];
   forkRoomToLocal: [];
   publishLocalRoom: [];
+  shared: [snapshot: import("../../../../../../electron/ipc-types").DesktopRoomSnapshot | null];
   renameRoom: [displayName: string];
   refreshGithub: [];
   installGithub: [];

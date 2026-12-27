@@ -561,6 +561,13 @@ const api: DesktopApi = {
       ipcRenderer.invoke("desktop:repos:connect-project", context),
     createWorktree: (repoRoot, branch) =>
       ipcRenderer.invoke("desktop:repos:create-worktree", repoRoot, branch),
+    getShareContext: (roomIdentifier: string) => ipcRenderer.invoke("desktop:repos:share-context", roomIdentifier),
+    prepareShareGit: (roomIdentifier: string) => ipcRenderer.invoke("desktop:repos:share-prepare-git", roomIdentifier),
+    createShareRepository: (input) => ipcRenderer.invoke("desktop:repos:share-create-repository", input),
+    connectShareOrigin: (roomIdentifier: string, repository: string) =>
+      ipcRenderer.invoke("desktop:repos:share-connect-origin", roomIdentifier, repository),
+    undoShareOrigin: (roomIdentifier: string, repository: string) =>
+      ipcRenderer.invoke("desktop:repos:share-undo-origin", roomIdentifier, repository),
   },
   workers: {
     list: () => ipcRenderer.invoke("desktop:workers:list"),
