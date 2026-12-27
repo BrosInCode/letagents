@@ -18,23 +18,23 @@
         },
         {
           "kind": "fixed",
-          "title": "Messages keep up after a lost connection",
-          "body": "After a short connection loss, a room could show a message twice or miss an update. Both are fixed."
+          "title": "Rooms catch up after a lost connection",
+          "body": "After a lost connection, some rooms could miss a change, such as a task update. LetAgents now reads the room again."
         },
         {
           "kind": "fixed",
-          "title": "Agents recover from a failed start",
-          "body": "Some agents stayed blocked after a failed start, even after Stop and Start. LetAgents now repairs these cases."
+          "title": "Agents recover from more failed starts",
+          "body": "After some failed starts, an agent stayed blocked, even after Stop and Start. LetAgents now recovers from more of these failures."
         },
         {
           "kind": "improved",
-          "title": "The agent menu fits a small window",
-          "body": "When there is little space, the model list opens in its own view, and nothing is cut off at the top."
+          "title": "The agent menu fits when you zoom in",
+          "body": "When you zoomed in, the top of the agent menu could be cut off. The whole menu now stays in the window. If space is short, the model list opens in its own view."
         },
         {
           "kind": "improved",
-          "title": "Contribution cards count more accurately",
-          "body": "A card is now less likely to include files that the agent did not change."
+          "title": "Fewer extra files on an agent's changes",
+          "body": "When an agent moves to a newer branch, its list of changed files is now less likely to include files that it did not change."
         }
       ]
     },
